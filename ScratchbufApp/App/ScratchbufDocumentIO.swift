@@ -149,23 +149,50 @@ public struct ScratchbufArchiveSnapshot: Codable, Sendable, Equatable, Identifia
         self.id = UUID().uuidString.lowercased()
         self.schemaVersion = 1
         self.createdAt = ScratchbufCodec.rfc3339UTC()
-        self.bufferModifiedAt = bufferModifiedAt
+        let trimmedMod = bufferModifiedAt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.bufferModifiedAt = (trimmedMod?.isEmpty == false) ? trimmedMod : nil
         self.reason = reason
         self.reasonLabel = reason.displayLabel
         self.sourceOrigin = sourceOrigin
-        self.sourceFilename = sourceFilename
+        let trimmedFilename = sourceFilename?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.sourceFilename = (trimmedFilename?.isEmpty == false) ? trimmedFilename : nil
         self.sourceAppVersion = PendingAppendItem.currentVersionLabel()
-        self.parentSnapshotID = parentSnapshotID
+        let trimmedParent = parentSnapshotID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.parentSnapshotID = (trimmedParent?.isEmpty == false) ? trimmedParent : nil
         self.content = content
         self.contentSHA256 = ScratchbufCodec.sha256Hex(content)
         self.byteCount = Data(content.utf8).count
-        let lines = content.isEmpty ? [] : content.components(separatedBy: .newlines)
+        let normalizedNewlines = content.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalizedNewlines.isEmpty ? [] : normalizedNewlines.components(separatedBy: "\n")
         self.lineCount = lines.count
         self.wordCount = content.split(whereSeparator: \.isWhitespace).count
-        self.charCount = content.count
+        self.charCount = content.unicodeScalars.count
         let firstNonEmpty = lines.first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
         self.previewExcerpt = ScratchbufCodec.truncateUTF8(firstNonEmpty.trimmingCharacters(in: .whitespaces), maxBytes: 160)
         self.writingModeFlags = ScratchbufModeFlags(markdownEnabled: markdownEnabled, orgModeEnabled: orgModeEnabled)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(bufferModifiedAt, forKey: .bufferModifiedAt)
+        try c.encode(reason, forKey: .reason)
+        try c.encode(reasonLabel, forKey: .reasonLabel)
+        try c.encode(sourceOrigin, forKey: .sourceOrigin)
+        try c.encode(sourceFilename, forKey: .sourceFilename)
+        try c.encode(sourceAppVersion, forKey: .sourceAppVersion)
+        try c.encode(parentSnapshotID, forKey: .parentSnapshotID)
+        try c.encode(content, forKey: .content)
+        try c.encode(contentSHA256, forKey: .contentSHA256)
+        try c.encode(byteCount, forKey: .byteCount)
+        try c.encode(lineCount, forKey: .lineCount)
+        try c.encode(wordCount, forKey: .wordCount)
+        try c.encode(charCount, forKey: .charCount)
+        try c.encode(previewExcerpt, forKey: .previewExcerpt)
+        try c.encode(writingModeFlags, forKey: .writingModeFlags)
     }
 }
 
@@ -272,6 +299,35 @@ public struct ScratchbufFoldStateDocument: Codable, Sendable, Equatable {
         self.orgModeEnabledAtSave = orgModeEnabledAtSave
         self.foldedHeadings = foldedHeadings
     }
+
+    public func sanitized() -> ScratchbufFoldStateDocument {
+        var copy = self
+        copy.bufferByteCount = max(0, bufferByteCount)
+        copy.bufferUtf16Len = max(0, bufferUtf16Len)
+        copy.cursorUtf16Location = max(0, cursorUtf16Location)
+        copy.cursorUtf16Length = max(0, cursorUtf16Length)
+        copy.scrollContentOffsetY = scrollContentOffsetY.isFinite ? max(0, scrollContentOffsetY) : 0
+        copy.foldedHeadings = Array(
+            foldedHeadings
+                .filter { $0.foldVisibility != .expanded && $0.lineIndex >= 0 && (1...6).contains($0.headingLevel) }
+                .prefix(5_000)
+        )
+        return copy
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encode(bufferSHA256, forKey: .bufferSHA256)
+        try c.encode(bufferByteCount, forKey: .bufferByteCount)
+        try c.encode(bufferUtf16Len, forKey: .bufferUtf16Len)
+        try c.encode(cursorUtf16Location, forKey: .cursorUtf16Location)
+        try c.encode(cursorUtf16Length, forKey: .cursorUtf16Length)
+        try c.encode(scrollContentOffsetY, forKey: .scrollContentOffsetY)
+        try c.encode(orgModeEnabledAtSave, forKey: .orgModeEnabledAtSave)
+        try c.encode(foldedHeadings, forKey: .foldedHeadings)
+    }
 }
 
 public enum SyncStatus: String, Codable, Sendable {
@@ -294,17 +350,21 @@ public struct ScratchbufSyncStateDocument: Codable, Sendable, Equatable {
     public var updatedAt: String
     public var bookmarkDataBase64: String?
     public var bookmarkCreatedAt: String?
+    public var bookmarkRefreshedAt: String?
     public var linkedFilename: String?
+    public var linkedUTI: String?
     public var linkedIsUbiquitous: Bool?
     public var lastSyncedSHA256: String?
     public var lastLocalSHA256: String?
     public var lastRemoteSHA256: String?
     public var lastSyncedAt: String?
     public var lastSyncDirection: String?
+    public var lastLocalModifiedAt: String?
     public var lastRemoteModifiedAt: String?
     public var syncRevision: Int64
     public var lastConflictArchiveID: String?
     public var lastErrorMessage: String?
+    public var lastErrorAt: String?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -313,17 +373,21 @@ public struct ScratchbufSyncStateDocument: Codable, Sendable, Equatable {
         case updatedAt = "updated_at"
         case bookmarkDataBase64 = "bookmark_data_base64"
         case bookmarkCreatedAt = "bookmark_created_at"
+        case bookmarkRefreshedAt = "bookmark_refreshed_at"
         case linkedFilename = "linked_filename"
+        case linkedUTI = "linked_uti"
         case linkedIsUbiquitous = "linked_is_ubiquitous"
         case lastSyncedSHA256 = "last_synced_sha256"
         case lastLocalSHA256 = "last_local_sha256"
         case lastRemoteSHA256 = "last_remote_sha256"
         case lastSyncedAt = "last_synced_at"
         case lastSyncDirection = "last_sync_direction"
+        case lastLocalModifiedAt = "last_local_modified_at"
         case lastRemoteModifiedAt = "last_remote_modified_at"
         case syncRevision = "sync_revision"
         case lastConflictArchiveID = "last_conflict_archive_id"
         case lastErrorMessage = "last_error_message"
+        case lastErrorAt = "last_error_at"
     }
 
     public init() {
@@ -373,6 +437,13 @@ public struct ScratchbufDocumentIO: Sendable {
     private var foldStateURL: URL { baseDirectory.appendingPathComponent("fold_state.json") }
     private var syncStateURL: URL { baseDirectory.appendingPathComponent("sync_state.json") }
 
+    public func loadBufferModificationDate() -> Date? {
+        guard let values = try? bufferURL.resourceValues(forKeys: [.contentModificationDateKey]) else {
+            return nil
+        }
+        return values.contentModificationDate
+    }
+
     public func loadBuffer() -> String {
         guard let data = try? Data(contentsOf: bufferURL),
               let text = String(data: data, encoding: .utf8) else {
@@ -408,11 +479,12 @@ public struct ScratchbufDocumentIO: Sendable {
               let doc = try? JSONDecoder().decode(ScratchbufFoldStateDocument.self, from: data) else {
             return ScratchbufFoldStateDocument()
         }
-        return doc
+        return doc.sanitized()
     }
 
     public func saveFoldState(_ doc: ScratchbufFoldStateDocument) {
-        guard let data = try? ScratchbufCodec.makeSortedEncoder().encode(doc) else { return }
+        let clean = doc.sanitized()
+        guard let data = try? ScratchbufCodec.makeSortedEncoder().encode(clean) else { return }
         try? data.write(to: foldStateURL, options: .atomic)
     }
 

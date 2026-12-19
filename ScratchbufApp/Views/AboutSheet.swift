@@ -37,6 +37,7 @@ public struct AboutSheet: View {
                                     .frame(width: 5, height: 34)
                             }
                         }
+                        .accessibilityHidden(true)
 
                         Text(ScratchbufBranding.appDisplayName)
                             .font(.system(.title2, design: .monospaced, weight: .bold))

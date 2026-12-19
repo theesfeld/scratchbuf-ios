@@ -4,6 +4,80 @@
 import Foundation
 import ScratchbufCore
 
+// MARK: - Typed Forward-Compatible Rust FFI Enums
+
+public enum ScratchbufGhostKind: String, Codable, Sendable, Equatable {
+    case arithmetic
+    case percent
+    case variable
+    case unitConversion = "unit_conversion"
+    case currencyConversion = "currency_conversion"
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "unknown"
+        self = ScratchbufGhostKind(rawValue: raw) ?? .unknown
+    }
+}
+
+public enum ScratchbufSpanKind: String, Codable, Sendable, Equatable {
+    case mdHeading1 = "md_heading1"
+    case mdHeading2 = "md_heading2"
+    case mdHeading3 = "md_heading3"
+    case mdHeading4 = "md_heading4"
+    case mdHeading5 = "md_heading5"
+    case mdHeading6 = "md_heading6"
+    case mdBold = "md_bold"
+    case mdItalic = "md_italic"
+    case mdCodeInline = "md_code_inline"
+    case mdCodeBlock = "md_code_block"
+    case mdBlockquote = "md_blockquote"
+    case mdLink = "md_link"
+    case mdSyntaxDim = "md_syntax_dim"
+    case mdCheckboxUnchecked = "md_checkbox_unchecked"
+    case mdCheckboxChecked = "md_checkbox_checked"
+    case orgHeading1 = "org_heading1"
+    case orgHeading2 = "org_heading2"
+    case orgHeading3 = "org_heading3"
+    case orgHeading4 = "org_heading4"
+    case orgHeading5 = "org_heading5"
+    case orgHeading6 = "org_heading6"
+    case orgTodo = "org_todo"
+    case orgDone = "org_done"
+    case orgSyntaxDim = "org_syntax_dim"
+    case orgCheckboxUnchecked = "org_checkbox_unchecked"
+    case orgCheckboxChecked = "org_checkbox_checked"
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "unknown"
+        self = ScratchbufSpanKind(rawValue: raw) ?? .unknown
+    }
+}
+
+public enum ScratchbufOrgTodoState: String, Codable, Sendable, Equatable {
+    case todo = "todo"
+    case done = "done"
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "unknown"
+        self = ScratchbufOrgTodoState(rawValue: raw) ?? .unknown
+    }
+}
+
+public enum ScratchbufCheckboxSource: String, Codable, Sendable, Equatable {
+    case markdown
+    case orgCheckbox = "org_checkbox"
+    case orgTodo = "org_todo"
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "unknown"
+        self = ScratchbufCheckboxSource(rawValue: raw) ?? .unknown
+    }
+}
+
 // MARK: - Rust FFI DTOs (Strict CodingKeys matching snake_case wire contract)
 
 public struct ScratchbufAnalyzeOptionsDTO: Codable, Sendable {
@@ -66,7 +140,7 @@ public struct ScratchbufMathGhostDTO: Codable, Sendable, Equatable, Identifiable
     public let formattedResult: String
     public let numericValue: Double
     public let unit: String?
-    public let kind: String
+    public let kind: ScratchbufGhostKind
     public let isApproximate: Bool
 
     public var id: String { "\(line):\(utf16Offset):\(formattedResult)" }
@@ -91,7 +165,7 @@ public struct ScratchbufMathGhostDTO: Codable, Sendable, Equatable, Identifiable
 public struct ScratchbufHighlightSpanDTO: Codable, Sendable, Equatable {
     public let utf16Start: Int
     public let utf16Len: Int
-    public let kind: String
+    public let kind: ScratchbufSpanKind
 
     enum CodingKeys: String, CodingKey {
         case utf16Start = "utf16_start"
@@ -114,7 +188,7 @@ public struct ScratchbufOrgHeadingDTO: Codable, Sendable, Equatable, Identifiabl
     public let subtreeUtf16Len: Int
     public let directChildrenLines: [Int]
     public let childCount: Int
-    public let todoState: String?
+    public let todoState: ScratchbufOrgTodoState?
     public let foldedSummary: String?
     public let headingFingerprint: String
 
@@ -145,7 +219,7 @@ public struct ScratchbufCheckboxDTO: Codable, Sendable, Equatable, Identifiable 
     public let utf16Start: Int
     public let utf16Len: Int
     public let checked: Bool
-    public let source: String
+    public let source: ScratchbufCheckboxSource
 
     public var id: String { "\(line):\(utf16Start)" }
 

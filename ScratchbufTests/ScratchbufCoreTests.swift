@@ -87,9 +87,9 @@ struct ScratchbufCoreTests {
                 thousandsSep: .none
             )
         )
-        #expect(dto.spans.contains(where: { $0.kind == "md_heading1" }))
-        #expect(dto.spans.contains(where: { $0.kind == "md_bold" }))
-        #expect(dto.spans.contains(where: { $0.kind == "md_code_inline" }))
+        #expect(dto.spans.contains(where: { $0.kind == .mdHeading1 }))
+        #expect(dto.spans.contains(where: { $0.kind == .mdBold }))
+        #expect(dto.spans.contains(where: { $0.kind == .mdCodeInline }))
         #expect(dto.checkboxes.count == 2)
         #expect(dto.checkboxes[0].checked == false)
         #expect(dto.checkboxes[1].checked == true)
@@ -121,6 +121,6 @@ struct ScratchbufCoreTests {
         #expect(on.orgHeadings.count == 2)
         #expect(on.orgHeadings[0].level == 1)
         #expect(on.orgHeadings[0].childCount == 1)
-        #expect(on.checkboxes.contains(where: { $0.source == "org_todo" }))
+        #expect(on.checkboxes.contains(where: { $0.source == .orgTodo }))
     }
 }

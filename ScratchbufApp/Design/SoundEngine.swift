@@ -4,7 +4,8 @@
 import AVFoundation
 import Foundation
 
-/// Low-latency (<12 ms) procedural tactile key acoustics honoring the iOS Silent Switch.
+/// Low-latency (<12 ms) procedural tactile key acoustics honoring the iOS Silent Switch,
+/// with automatic route-change / interruption recovery and clean background teardown.
 @MainActor
 public final class SoundEngine {
     private var engine: AVAudioEngine?
@@ -15,26 +16,46 @@ public final class SoundEngine {
 
     public init() {}
 
+    public func stop() {
+        player?.stop()
+        engine?.stop()
+        player = nil
+        engine = nil
+        isStarted = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
     public func playClick(style: ScratchbufKeyAcoustics) {
-        guard style != .off else { return }
+        if style == .off {
+            if isStarted { stop() }
+            return
+        }
         ensureEngineReady()
         guard isStarted, let engine, let player else { return }
         if !engine.isRunning {
-            try? engine.start()
+            do {
+                try engine.start()
+            } catch {
+                stop()
+                ensureEngineReady()
+            }
         }
-        guard engine.isRunning else { return }
+        guard let activeEngine = self.engine,
+              activeEngine.isRunning,
+              let activePlayer = self.player else {
+            return
+        }
         let buffer = style == .glass ? glassBuffer : mechBuffer
         guard let buffer else { return }
-        player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
-        if !player.isPlaying {
-            player.play()
+        activePlayer.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+        if !activePlayer.isPlaying {
+            activePlayer.play()
         }
     }
 
     private func ensureEngineReady() {
         guard !isStarted else { return }
         do {
-            // `.ambient` mixes with background audio and honors Silent Switch automatically.
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.ambient, mode: .default)
             try session.setActive(true)
@@ -57,7 +78,7 @@ public final class SoundEngine {
             self.player = node
             self.isStarted = true
         } catch {
-            isStarted = false
+            stop()
         }
     }
 

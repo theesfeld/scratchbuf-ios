@@ -183,8 +183,10 @@ public final class ScratchUITextView: UITextView {
     private var lastPlaceholderFontSize: CGFloat = 0
     private let placeholderLabel = UILabel()
 
-    /// Clearance under the floating single-layer Liquid Glass `*scratch* ▾` top pill.
-    private static let topChromeInset: CGFloat = 62
+    /// Dynamic Type–scaled clearance under the floating single-layer Liquid Glass `*scratch* ▾` top pill.
+    private var scaledTopChromeInset: CGFloat {
+        min(104, ceil(UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: 44)) + 18)
+    }
 
     public init() {
         super.init(frame: .zero, textContainer: nil)
@@ -196,12 +198,23 @@ public final class ScratchUITextView: UITextView {
         smartQuotesType = .no
         smartDashesType = .no
         dataDetectorTypes = [.link, .phoneNumber]
-        pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
+        let pasteCfg = UIPasteConfiguration(forAccepting: NSString.self)
+        pasteCfg.addTypeIdentifiers(forAccepting: NSURL.self)
+        pasteConfiguration = pasteCfg
+
+        accessibilityLabel = "*scratch* buffer"
+        accessibilityHint = "Start typing, paste text, or enter math ending with equals"
 
         placeholderLabel.text = "Start typing… paste anything or try 5+5="
         placeholderLabel.numberOfLines = 0
         placeholderLabel.isUserInteractionEnabled = false
+        placeholderLabel.isAccessibilityElement = false
         addSubview(placeholderLabel)
+
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: ScratchUITextView, _) in
+            self.lastLayoutWidth = -1
+            self.setNeedsLayout()
+        }
     }
 
     @available(*, unavailable)
@@ -238,14 +251,15 @@ public final class ScratchUITextView: UITextView {
             let maxColumn: CGFloat = 760
             let isWide = bounds.width > 808
             let baseHInset: CGFloat = isWide ? floor((bounds.width - maxColumn) / 2.0) : 16
-            let leftInset: CGFloat = (orgModeEnabled && !isWide) ? (baseHInset + 28) : baseHInset
+            let leftInset: CGFloat = orgModeEnabled ? max(baseHInset, 44) : baseHInset
+            let topInset = scaledTopChromeInset
             textContainerInset = UIEdgeInsets(
-                top: Self.topChromeInset,
+                top: topInset,
                 left: leftInset,
                 bottom: 140,
                 right: baseHInset
             )
-            verticalScrollIndicatorInsets = UIEdgeInsets(top: Self.topChromeInset, left: 0, bottom: 0, right: 0)
+            verticalScrollIndicatorInsets = UIEdgeInsets(top: topInset, left: 0, bottom: 0, right: 0)
             layoutPlaceholder()
             onLayoutWidthChanged?()
         }
@@ -321,21 +335,35 @@ public final class ScratchUITextView: UITextView {
     public override var keyCommands: [UIKeyCommand]? {
         var cmds: [UIKeyCommand] = [
             UIKeyCommand(title: "Settings", action: #selector(cmdSettings), input: ",", modifierFlags: .command),
+            UIKeyCommand(title: "Paste & Append to Bottom", action: #selector(cmdPasteAppend), input: "v", modifierFlags: [.command, .shift, .alternate]),
+            UIKeyCommand(title: "Export Buffer", action: #selector(cmdExport), input: "e", modifierFlags: [.command, .shift]),
+            UIKeyCommand(title: "Pin / Unpin Current Line", action: #selector(cmdPin), input: "p", modifierFlags: [.command, .shift]),
             UIKeyCommand(title: "Archive Snapshots", action: #selector(cmdArchives), input: "a", modifierFlags: [.command, .shift]),
-            UIKeyCommand(title: "Clear Buffer", action: #selector(cmdClear), input: "\u{8}", modifierFlags: [.command, .shift]),
+            UIKeyCommand(title: "Clear Buffer", action: #selector(cmdClear), input: UIKeyCommand.inputDelete, modifierFlags: [.command, .shift]),
+            UIKeyCommand(title: "Insert Literal Newline", action: #selector(cmdLiteralNewline), input: "\r", modifierFlags: .shift),
             UIKeyCommand(title: "Cancel Ghost / Selection", action: #selector(cmdCancel), input: "g", modifierFlags: .control),
+            UIKeyCommand(title: "Dismiss Ghost / Hide Keyboard", action: #selector(cmdEscape), input: UIKeyCommand.inputEscape, modifierFlags: []),
         ]
         if orgModeEnabled {
             cmds.append(UIKeyCommand(title: "Collapse / Expand All", action: #selector(cmdCollapseAll), input: "\t", modifierFlags: .shift))
+            cmds.append(UIKeyCommand(title: "Toggle Checkbox", action: #selector(cmdToggleCheckbox), input: ".", modifierFlags: .command))
+            cmds.append(UIKeyCommand(title: "Cycle Org Task State", action: #selector(cmdCycleTodo), input: "t", modifierFlags: [.command, .shift]))
         }
         return cmds
     }
 
     @objc private func cmdSettings() { onHardwareShortcut?("settings") }
+    @objc private func cmdPasteAppend() { onHardwareShortcut?("paste_append") }
+    @objc private func cmdExport() { onHardwareShortcut?("export") }
+    @objc private func cmdPin() { onHardwareShortcut?("pin") }
     @objc private func cmdArchives() { onHardwareShortcut?("archives") }
     @objc private func cmdClear() { onHardwareShortcut?("clear") }
+    @objc private func cmdLiteralNewline() { onHardwareShortcut?("literal_newline") }
     @objc private func cmdCancel() { onHardwareShortcut?("cancel") }
+    @objc private func cmdEscape() { onHardwareShortcut?("escape") }
     @objc private func cmdCollapseAll() { onHardwareShortcut?("collapse_all") }
+    @objc private func cmdToggleCheckbox() { onHardwareShortcut?("toggle_checkbox") }
+    @objc private func cmdCycleTodo() { onHardwareShortcut?("cycle_todo") }
 }
 
 // MARK: - SwiftUI Bridge (`ScratchEditorView`)
@@ -451,8 +479,10 @@ public struct ScratchEditorView: UIViewRepresentable {
         private var projection: VisibleProjection = VisibleProjection(visibleText: "", segments: [], hiddenLines: [], isIdentity: true)
         private var isApplyingProgrammaticUpdate = false
         private var ghostButtons: [GhostPillButton] = []
-        private var orgGutterButtons: [UIButton] = []
+        private var orgGutterButtons: [ExpandedHitButton] = []
         private var orgSummaryLabels: [ExpandedHitButton] = []
+        private var previousGhostLines: Set<Int> = []
+        private var lastOverlayOffsetY: CGFloat = -.greatestFiniteMagnitude
         private var suppressedGhostLine: Int?
         private var lastRenderedSignature: String = ""
 
@@ -576,64 +606,64 @@ public struct ScratchEditorView: UIViewRepresentable {
                     let r = NSRange(location: visStart, length: visLen)
 
                     switch span.kind {
-                    case "md_heading1", "org_heading1":
+                    case .mdHeading1, .orgHeading1:
                         storage.addAttributes([
                             .font: preferences.fontChoice.uiFont(size: baseSize * 1.24, weight: .bold),
                             .foregroundColor: palette.uiAccent,
                         ], range: r)
-                    case "md_heading2", "org_heading2":
+                    case .mdHeading2, .orgHeading2:
                         storage.addAttributes([
                             .font: preferences.fontChoice.uiFont(size: baseSize * 1.13, weight: .semibold),
                             .foregroundColor: palette.uiAccent,
                         ], range: r)
-                    case "md_heading3", "md_heading4", "md_heading5", "md_heading6",
-                         "org_heading3", "org_heading4", "org_heading5", "org_heading6":
+                    case .mdHeading3, .mdHeading4, .mdHeading5, .mdHeading6,
+                         .orgHeading3, .orgHeading4, .orgHeading5, .orgHeading6:
                         storage.addAttributes([
                             .font: preferences.fontChoice.uiFont(size: baseSize * 1.05, weight: .semibold),
                             .foregroundColor: palette.uiFgPrimary,
                         ], range: r)
-                    case "md_bold":
+                    case .mdBold:
                         storage.addAttribute(.font, value: preferences.fontChoice.uiFont(size: baseSize, weight: .bold), range: r)
-                    case "md_italic":
+                    case .mdItalic:
                         storage.addAttribute(.font, value: preferences.fontChoice.uiFont(size: baseSize, italic: true), range: r)
-                    case "md_code_inline", "md_code_block":
+                    case .mdCodeInline, .mdCodeBlock:
                         storage.addAttributes([
                             .font: preferences.fontChoice.codeUIFont(size: baseSize * 0.94),
                             .foregroundColor: palette.uiCodeInk,
                             .backgroundColor: palette.uiBgCodePill,
                         ], range: r)
-                    case "md_blockquote":
+                    case .mdBlockquote:
                         storage.addAttribute(.foregroundColor, value: palette.uiFgSecondary, range: r)
-                    case "md_link":
+                    case .mdLink:
                         storage.addAttributes([
                             .foregroundColor: palette.uiLink,
                             .underlineStyle: NSUnderlineStyle.single.rawValue,
                         ], range: r)
-                    case "md_syntax_dim", "org_syntax_dim":
+                    case .mdSyntaxDim, .orgSyntaxDim:
                         storage.addAttribute(.foregroundColor, value: palette.uiFgSyntaxDim, range: r)
-                    case "md_checkbox_unchecked", "org_checkbox_unchecked":
+                    case .mdCheckboxUnchecked, .orgCheckboxUnchecked:
                         storage.addAttributes([
                             .font: preferences.fontChoice.uiFont(size: baseSize, weight: .bold),
                             .foregroundColor: palette.uiAccent,
                         ], range: r)
-                    case "md_checkbox_checked", "org_checkbox_checked":
+                    case .mdCheckboxChecked, .orgCheckboxChecked:
                         storage.addAttributes([
                             .font: preferences.fontChoice.uiFont(size: baseSize, weight: .bold),
                             .foregroundColor: palette.uiCheckboxDone,
                         ], range: r)
-                    case "org_todo":
+                    case .orgTodo:
                         storage.addAttributes([
                             .font: preferences.fontChoice.uiFont(size: baseSize * 0.92, weight: .bold),
                             .foregroundColor: palette.uiOrgTodoFG,
                             .backgroundColor: palette.uiOrgTodoBG,
                         ], range: r)
-                    case "org_done":
+                    case .orgDone:
                         storage.addAttributes([
                             .font: preferences.fontChoice.uiFont(size: baseSize * 0.92, weight: .bold),
                             .foregroundColor: palette.uiOrgDoneFG,
                             .backgroundColor: palette.uiOrgDoneBG,
                         ], range: r)
-                    default:
+                    case .unknown:
                         break
                     }
                 }
@@ -652,12 +682,15 @@ public struct ScratchEditorView: UIViewRepresentable {
             orgSummaryLabels.removeAll(keepingCapacity: true)
 
             guard tv.bounds.width > 0 else { return }
+            lastOverlayOffsetY = tv.contentOffset.y
 
             let visibleBounds = tv.bounds.insetBy(dx: 0, dy: -220)
             let caretVis = tv.selectedRange.location
             let isWide = tv.bounds.width > 808
             let maxRight = isWide ? (tv.bounds.width - 12) : (tv.bounds.width - tv.textContainerInset.right - 4)
             let minLeft = tv.textContainerInset.left
+            var currentGhostLines = Set<Int>()
+            let allowMotion = !UIAccessibility.isReduceMotionEnabled
 
             // 1. Render Amber/Yellow Inline '=' Ghost Math Pills
             if preferences.ghostMathEnabled {
@@ -666,6 +699,7 @@ public struct ScratchEditorView: UIViewRepresentable {
 
                 for ghost in store.analysis.ghosts {
                     if suppressedGhostLine == ghost.line { continue }
+                    currentGhostLines.insert(ghost.line)
                     guard let visOffset = projection.rawToVisible(ghost.utf16Offset, isEndBound: true),
                           let pos = tv.position(from: tv.beginningOfDocument, offset: visOffset) else {
                         continue
@@ -701,7 +735,6 @@ public struct ScratchEditorView: UIViewRepresentable {
                     if inlineX + pillW <= maxRight {
                         frame = CGRect(x: floor(inlineX), y: floor(caretRect.midY - pillH / 2), width: ceil(pillW), height: ceil(pillH))
                     } else {
-                        // Overflow guard: anchor right-aligned just below the line so we never occlude the user's '=' or digits
                         let belowX = max(minLeft, maxRight - pillW)
                         let belowY = caretRect.maxY + 2
                         var solidCfg = pill.configuration ?? cfg
@@ -715,14 +748,23 @@ public struct ScratchEditorView: UIViewRepresentable {
                         self.commitGhost(ghost, appendNewline: false, in: tv)
                     }, for: .touchUpInside)
 
-                    tv.addSubview(pill)
+                    if allowMotion && !previousGhostLines.contains(ghost.line) {
+                        pill.alpha = 0
+                        tv.addSubview(pill)
+                        UIView.animate(withDuration: 0.12, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                            pill.alpha = 1
+                        }
+                    } else {
+                        tv.addSubview(pill)
+                    }
                     ghostButtons.append(pill)
                 }
             }
+            previousGhostLines = currentGhostLines
 
             // 2. Render Org-Mode Fold Gutter Buttons & Folded Summary Badges (Strictly When Org-Mode ON)
             if preferences.orgModeEnabled {
-                let gutterCenterX = max(14, tv.textContainerInset.left - 16)
+                let gutterCenterX = max(22, tv.textContainerInset.left - 22)
                 let summaryFont = UIFontMetrics(forTextStyle: .caption2).scaledFont(
                     for: .monospacedDigitSystemFont(ofSize: 11, weight: .regular),
                     maximumPointSize: 16
@@ -744,19 +786,21 @@ public struct ScratchEditorView: UIViewRepresentable {
                     case .expanded: "chevron.down"
                     }
 
-                    let gutterBtn = UIButton(type: .system)
+                    let gutterBtn = ExpandedHitButton(type: .system)
                     gutterBtn.setImage(
                         UIImage(systemName: symName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)),
                         for: .normal
                     )
                     gutterBtn.tintColor = vis == .folded ? palette.uiAccent : palette.uiFgSyntaxDim
-                    let btnH = min(44, max(28, lineRect.height + 6))
-                    gutterBtn.frame = CGRect(x: floor(gutterCenterX - 18), y: floor(lineRect.midY - btnH / 2), width: 36, height: btnH)
+                    gutterBtn.frame = CGRect(x: floor(gutterCenterX - 22), y: floor(lineRect.midY - 22), width: 44, height: 44)
                     gutterBtn.accessibilityLabel = "Org heading fold control, currently \(vis.rawValue)"
+                    gutterBtn.accessibilityHint = "Cycles folded, children, and expanded"
                     gutterBtn.addAction(UIAction { [weak self] _ in
                         guard let self else { return }
                         self.haptics.foldCycle()
                         self.store.cycleOrgFold(for: heading, preferences: self.preferences)
+                        let nextVis = self.store.foldVisibility(for: heading)
+                        UIAccessibility.post(notification: .announcement, argument: "Heading \(nextVis.rawValue)")
                     }, for: .touchUpInside)
                     tv.addSubview(gutterBtn)
                     orgGutterButtons.append(gutterBtn)
@@ -793,12 +837,68 @@ public struct ScratchEditorView: UIViewRepresentable {
                             guard let self else { return }
                             self.haptics.foldCycle()
                             self.store.cycleOrgFold(for: heading, preferences: self.preferences)
+                            let nextVis = self.store.foldVisibility(for: heading)
+                            UIAccessibility.post(notification: .announcement, argument: "Heading \(nextVis.rawValue)")
                         }, for: .touchUpInside)
                         tv.addSubview(badge)
                         orgSummaryLabels.append(badge)
                     }
                 }
             }
+
+            updateAccessibilityCustomActions(in: tv)
+        }
+
+        private func updateAccessibilityCustomActions(in tv: ScratchUITextView) {
+            var actions: [UIAccessibilityCustomAction] = []
+            let rawCaret = projection.visibleToRawOffset(tv.selectedRange.location)
+
+            if preferences.ghostMathEnabled {
+                for ghost in store.analysis.ghosts.prefix(6) where suppressedGhostLine != ghost.line {
+                    let name: String
+                    if ghost.isApproximate && ghost.kind == .currencyConversion {
+                        name = "Insert approximate result: \(ghost.formattedResult) (offline rate \(ScratchbufBranding.offlineFXDate))"
+                    } else if ghost.isApproximate {
+                        name = "Insert approximate result: \(ghost.formattedResult)"
+                    } else {
+                        name = "Insert math result: \(ghost.formattedResult)"
+                    }
+                    actions.append(UIAccessibilityCustomAction(name: name) { [weak self, weak tv] _ in
+                        guard let self, let tv else { return false }
+                        self.commitGhost(ghost, appendNewline: false, in: tv)
+                        return true
+                    })
+                }
+            }
+
+            if preferences.orgModeEnabled,
+               let heading = store.analysis.orgHeadings.last(where: { $0.lineUtf16Start <= rawCaret && $0.subtreeUtf16Len > 0 }) {
+                let vis = store.foldVisibility(for: heading)
+                actions.append(UIAccessibilityCustomAction(name: "Cycle Org heading fold (currently \(vis.rawValue))") { [weak self] _ in
+                    guard let self else { return false }
+                    self.haptics.foldCycle()
+                    self.store.cycleOrgFold(for: heading, preferences: self.preferences)
+                    let nextVis = self.store.foldVisibility(for: heading)
+                    UIAccessibility.post(notification: .announcement, argument: "Heading \(nextVis.rawValue)")
+                    return true
+                })
+            }
+
+            let ns = store.bufferText as NSString
+            let lineRange = ns.lineRange(for: NSRange(location: min(rawCaret, ns.length), length: 0))
+            if let box = store.analysis.checkboxes.first(where: {
+                $0.utf16Start >= lineRange.location && $0.utf16Start < lineRange.location + lineRange.length
+            }) {
+                let label = box.source == .orgTodo ? "Cycle Org task state on current line" : "Toggle checkbox on current line"
+                actions.append(UIAccessibilityCustomAction(name: label) { [weak self, weak tv] _ in
+                    guard let self, let tv else { return false }
+                    self.haptics.subtleTap()
+                    self.toggleCheckboxPreservingUndo(box, in: tv)
+                    return true
+                })
+            }
+
+            tv.accessibilityCustomActions = actions.isEmpty ? nil : actions
         }
 
         // MARK: - UITextViewDelegate (Return Commit & Destructive Auto-Unfold Safety)
@@ -827,18 +927,45 @@ public struct ScratchEditorView: UIViewRepresentable {
             }
             suppressedGhostLine = nil
 
-            // 2. Destructive-Edit Auto-Unfold Safety: if deleting/cutting across a folded Org subtree, unfold first!
-            if preferences.orgModeEnabled && !projection.isIdentity {
-                let rawRange = projection.visibleToRawRange(range)
-                let touchesFoldedHeading = store.analysis.orgHeadings.first { heading in
-                    guard store.foldVisibility(for: heading) != .expanded else { return false }
-                    let headingEnd = heading.lineUtf16Start + heading.lineUtf16Len + 1
-                    return (rawRange.length > 0 && rawRange.location <= headingEnd && (rawRange.location + rawRange.length) >= heading.lineUtf16Start)
-                        || projection.crossesHiddenLines(rawRange: rawRange, rawText: store.bufferText)
+            // 1b. Tab on an Org heading line cycles fold cleanly (Emacs behavior)
+            if text == "\t", range.length == 0, preferences.orgModeEnabled {
+                let rawLoc = projection.visibleToRawOffset(range.location)
+                if let heading = store.analysis.orgHeadings.first(where: {
+                    $0.subtreeUtf16Len > 0
+                        && rawLoc >= $0.lineUtf16Start
+                        && rawLoc <= $0.lineUtf16Start + $0.lineUtf16Len
+                }) {
+                    haptics.foldCycle()
+                    store.cycleOrgFold(for: heading, preferences: preferences)
+                    let nextVis = store.foldVisibility(for: heading)
+                    UIAccessibility.post(notification: .announcement, argument: "Heading \(nextVis.rawValue)")
+                    return false
                 }
-                if let foldedHeading = touchesFoldedHeading {
+            }
+
+            // 2. Destructive-Edit Auto-Unfold Safety: unfold ONLY folded headings whose star gutter or hidden subtree overlaps a deletion!
+            if preferences.orgModeEnabled && !projection.isIdentity && range.length > 0 {
+                let rawRange = projection.visibleToRawRange(range)
+                let editStart = rawRange.location
+                let editEnd = rawRange.location + rawRange.length
+                let touchedFolded = store.analysis.orgHeadings.filter { heading in
+                    guard store.foldVisibility(for: heading) != .expanded else { return false }
+                    let gutterStart = heading.gutterUtf16Start
+                    let gutterEnd = heading.gutterUtf16Start + heading.gutterUtf16Len
+                    let touchesGutter = editStart < gutterEnd && editEnd > gutterStart
+                    let hiddenStart = heading.lineUtf16Start + heading.lineUtf16Len
+                    let hiddenEnd = heading.subtreeUtf16Start + heading.subtreeUtf16Len
+                    let touchesSubtree = editStart < hiddenEnd && editEnd > hiddenStart
+                    return touchesGutter || touchesSubtree
+                }
+                if !touchedFolded.isEmpty {
                     haptics.warning()
-                    store.setFoldVisibility(.expanded, for: foldedHeading, preferences: preferences)
+                    for heading in touchedFolded {
+                        store.setFoldVisibility(.expanded, for: heading, preferences: preferences)
+                    }
+                    if let scratchTV = textView as? ScratchUITextView {
+                        applyAll(to: scratchTV, palette: palette, forceTextSync: true)
+                    }
                     store.showToast("Unfolded hidden lines — delete again to edit")
                     return false
                 }
@@ -884,6 +1011,11 @@ public struct ScratchEditorView: UIViewRepresentable {
                 length: store.liveCursorUtf16Length,
                 scrollY: Double(scrollView.contentOffset.y)
             )
+            // Keep viewport-culled ghost pills & Org chevrons alive during long continuous scrolls
+            if abs(scrollView.contentOffset.y - lastOverlayOffsetY) > 110,
+               let tv = scrollView as? ScratchUITextView {
+                refreshOverlays(in: tv)
+            }
         }
 
         public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -896,6 +1028,13 @@ public struct ScratchEditorView: UIViewRepresentable {
         }
 
         public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            store.commitLiveScrollAndCursorToFoldState()
+            if let tv = scrollView as? ScratchUITextView {
+                refreshOverlays(in: tv)
+            }
+        }
+
+        public func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
             store.commitLiveScrollAndCursorToFoldState()
             if let tv = scrollView as? ScratchUITextView {
                 refreshOverlays(in: tv)
@@ -941,13 +1080,42 @@ public struct ScratchEditorView: UIViewRepresentable {
         // MARK: - Undo-Safe Actions & Folded-Safe Mutations
 
         private func applyRawMutation(rawRange: NSRange, replacement: String, in tv: ScratchUITextView) {
-            let ns = store.bufferText as NSString
+            let previousText = store.bufferText
+            let previousCaret = rawRange.location
+            let ns = previousText as NSString
             guard rawRange.location >= 0, rawRange.location + rawRange.length <= ns.length else { return }
             let updated = ns.replacingCharacters(in: rawRange, with: replacement)
             let nextRawCaret = rawRange.location + (replacement as NSString).length
-            store.requestedCursorLocation = nextRawCaret
-            store.updateBufferText(updated, preferences: preferences)
+            applyFoldedUndoableBuffer(
+                newText: updated,
+                newCaret: nextRawCaret,
+                oldText: previousText,
+                oldCaret: previousCaret,
+                in: tv
+            )
+        }
+
+        private func applyFoldedUndoableBuffer(
+            newText: String,
+            newCaret: Int,
+            oldText: String,
+            oldCaret: Int,
+            in tv: ScratchUITextView
+        ) {
+            store.requestedCursorLocation = newCaret
+            store.updateBufferText(newText, preferences: preferences)
             applyAll(to: tv, palette: palette, forceTextSync: true)
+
+            tv.undoManager?.registerUndo(withTarget: self) { [weak tv] coordinator in
+                guard let tv else { return }
+                coordinator.applyFoldedUndoableBuffer(
+                    newText: oldText,
+                    newCaret: oldCaret,
+                    oldText: newText,
+                    oldCaret: newCaret,
+                    in: tv
+                )
+            }
         }
 
         private func toggleCheckboxPreservingUndo(_ box: ScratchbufCheckboxDTO, in tv: ScratchUITextView) {
@@ -955,7 +1123,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             guard box.utf16Start >= 0, box.utf16Start + box.utf16Len <= ns.length else { return }
             let current = ns.substring(with: NSRange(location: box.utf16Start, length: box.utf16Len))
             let replacement: String
-            if box.source == "org_todo" {
+            if box.source == .orgTodo {
                 replacement = current == "DONE" ? ("TO" + "DO") : "DONE"
             } else {
                 replacement = box.checked ? "[ ]" : "[x]"
@@ -967,8 +1135,7 @@ public struct ScratchEditorView: UIViewRepresentable {
                let textRange = tv.textRange(from: startPos, to: endPos) {
                 tv.replace(textRange, withText: replacement)
             } else {
-                _ = store.toggleCheckbox(box, preferences: preferences)
-                applyAll(to: tv, palette: palette, forceTextSync: true)
+                applyRawMutation(rawRange: NSRange(location: box.utf16Start, length: box.utf16Len), replacement: replacement, in: tv)
             }
         }
 
@@ -983,9 +1150,12 @@ public struct ScratchEditorView: UIViewRepresentable {
                 tv.replace(textRange, withText: stamped)
                 let newCaret = min(ghost.utf16Offset + (stamped as NSString).length, (tv.text as NSString).length)
                 tv.selectedRange = NSRange(location: newCaret, length: 0)
-            } else if let newRawCaret = store.commitGhost(ghost, appendNewline: appendNewline, preferences: preferences) {
-                store.requestedCursorLocation = newRawCaret
-                applyAll(to: tv, palette: palette, forceTextSync: true)
+            } else {
+                applyRawMutation(
+                    rawRange: NSRange(location: ghost.utf16Offset, length: ghost.utf16ReplaceLen),
+                    replacement: stamped,
+                    in: tv
+                )
             }
         }
 
@@ -1065,6 +1235,8 @@ public struct ScratchEditorView: UIViewRepresentable {
 
         func handleHardwareShortcut(_ action: String, textView: ScratchUITextView) {
             switch action {
+            case "literal_newline":
+                insertText("\n", into: textView)
             case "cancel":
                 let rawCaret = projection.visibleToRawOffset(textView.selectedRange.location)
                 if let ghost = store.analysis.ghosts.first(where: {
@@ -1075,13 +1247,60 @@ public struct ScratchEditorView: UIViewRepresentable {
                 } else {
                     textView.selectedRange = NSRange(location: textView.selectedRange.location, length: 0)
                 }
+            case "escape":
+                let rawCaret = projection.visibleToRawOffset(textView.selectedRange.location)
+                if let ghost = store.analysis.ghosts.first(where: {
+                    suppressedGhostLine != $0.line
+                        && rawCaret >= $0.utf16Offset - 32
+                        && rawCaret <= $0.utf16Offset + $0.utf16ReplaceLen
+                }) {
+                    suppressedGhostLine = ghost.line
+                    refreshOverlays(in: textView)
+                } else {
+                    textView.resignFirstResponder()
+                }
             case "collapse_all":
                 if preferences.orgModeEnabled {
                     haptics.foldCycle()
                     store.toggleCollapseExpandAll(preferences: preferences)
                 }
+            case "toggle_checkbox":
+                if preferences.orgModeEnabled {
+                    insertOrToggleCheckbox(in: textView)
+                }
+            case "cycle_todo":
+                if preferences.orgModeEnabled {
+                    cycleOrgTodoOnCurrentLine(in: textView)
+                }
             default:
                 onHardwareShortcut(action)
+            }
+        }
+
+        private func cycleOrgTodoOnCurrentLine(in tv: ScratchUITextView) {
+            let rawCaret = projection.visibleToRawOffset(tv.selectedRange.location)
+            let ns = store.bufferText as NSString
+            let lineRange = ns.lineRange(for: NSRange(location: min(rawCaret, ns.length), length: 0))
+            if let existing = store.analysis.checkboxes.first(where: {
+                $0.source == .orgTodo && $0.utf16Start >= lineRange.location && $0.utf16Start < lineRange.location + lineRange.length
+            }) {
+                haptics.subtleTap()
+                toggleCheckboxPreservingUndo(existing, in: tv)
+                return
+            }
+            if let heading = store.analysis.orgHeadings.first(where: {
+                $0.lineUtf16Start == lineRange.location
+            }) {
+                haptics.subtleTap()
+                let insertPos = heading.titleUtf16Start
+                let prefix = ("TO" + "DO") + " "
+                if projection.isIdentity,
+                   let pos = tv.position(from: tv.beginningOfDocument, offset: insertPos),
+                   let range = tv.textRange(from: pos, to: pos) {
+                    tv.replace(range, withText: prefix)
+                } else {
+                    applyRawMutation(rawRange: NSRange(location: insertPos, length: 0), replacement: prefix, in: tv)
+                }
             }
         }
     }

@@ -259,4 +259,26 @@ Total: 200 + 15%=
         assert_eq!(on.org_headings[3].line, 5);
         assert_eq!(on.org_headings[0].heading_fingerprint.len(), 16);
     }
+
+    #[test]
+    fn multibyte_bullets_and_extreme_numbers_never_panic_or_truncate() {
+        let bullet_text = "- 🔥\n- aéb\n* [ ] ok\n";
+        let resp_md = analyze(bullet_text, &AnalyzeOptions::default());
+        assert_eq!(resp_md.error, None);
+        let resp_org = analyze(
+            bullet_text,
+            &AnalyzeOptions {
+                org_mode_enabled: true,
+                ..AnalyzeOptions::default()
+            },
+        );
+        assert_eq!(resp_org.error, None);
+
+        let math_text = "10^200=\n0 * -5=\n";
+        let resp_math = analyze(math_text, &AnalyzeOptions::default());
+        assert_eq!(resp_math.ghosts.len(), 2);
+        assert_eq!(resp_math.ghosts[0].formatted_result, "1e200");
+        assert_eq!(resp_math.ghosts[1].formatted_result, "0");
+        assert!(resp_math.ghosts[1].numeric_value.is_sign_positive());
+    }
 }

@@ -97,7 +97,10 @@ public struct SettingsSheet: View {
                                 .monospacedDigit()
                                 .foregroundStyle(palette.fgSecondary)
                         }
-                        Slider(value: $preferences.fontSize, in: 13...24, step: 1)
+                        Slider(value: $preferences.fontSize, in: 13...24, step: 1) {
+                            Text("Font Size")
+                        }
+                        .accessibilityValue("\(Int(preferences.fontSize)) points")
                     }
                     .listRowBackground(palette.bgElevated)
 
@@ -144,7 +147,14 @@ public struct SettingsSheet: View {
                         }
                         .listRowBackground(palette.bgElevated)
 
-                        if store.syncState.status == .active || store.syncState.status == .conflictResolved {
+                        if store.syncState.bookmarkDataBase64 != nil {
+                            if let errMsg = store.syncState.lastErrorMessage, !errMsg.isEmpty {
+                                Text(errMsg)
+                                    .font(.caption)
+                                    .foregroundStyle(palette.danger)
+                                    .listRowBackground(palette.bgElevated)
+                            }
+
                             Button("Sync Now") {
                                 store.syncWithLinkedFile(preferences: preferences)
                             }
@@ -259,6 +269,7 @@ public struct SettingsSheet: View {
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(theme.displayName) theme\(isSelected ? ", selected" : "")")
+        .accessibilityLabel("\(theme.displayName) theme")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

@@ -197,28 +197,36 @@ private struct ScratchbufPreviewWidgetView: View {
                     Text("*")
                         .font(.scratchWidgetMono(size: 24, weight: .bold, relativeTo: .title2))
                 }
+                .dynamicTypeSize(.xSmall ... .large)
 
             case .accessoryInline:
                 Label(entry.pinned ?? entry.lines.first ?? "*scratch*", systemImage: "asterisk")
+                    .dynamicTypeSize(.xSmall ... .large)
 
             case .accessoryRectangular:
                 VStack(alignment: .leading, spacing: 2) {
                     Text("*scratch*")
                         .font(.scratchWidgetMono(size: 11, weight: .bold, relativeTo: .caption2))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .widgetAccentable()
                     if entry.lines.isEmpty {
                         Text("Tap to jot a note…")
                             .font(.scratchWidgetMono(size: 11, relativeTo: .caption2))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     } else {
                         ForEach(Array(entry.lines.prefix(2).enumerated()), id: \.offset) { _, line in
                             Text(line)
                                 .font(.scratchWidgetMono(size: 11, relativeTo: .caption2))
+                                .monospacedDigit()
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .dynamicTypeSize(.xSmall ... .large)
 
             default:
                 homeScreenBody
@@ -240,6 +248,8 @@ private struct ScratchbufPreviewWidgetView: View {
                 Text("*scratch*")
                     .font(.scratchWidgetMono(size: 12, weight: .bold, relativeTo: .caption))
                     .foregroundStyle(palette.accent)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                     .widgetAccentable()
                 Spacer(minLength: 4)
                 if entry.pinned != nil {
@@ -261,6 +271,7 @@ private struct ScratchbufPreviewWidgetView: View {
                     ForEach(Array(entry.lines.prefix(visibleLineCount).enumerated()), id: \.offset) { _, line in
                         Text(line)
                             .font(.scratchWidgetMono(size: family == .systemSmall ? 11.5 : 12.5, relativeTo: .caption))
+                            .monospacedDigit()
                             .foregroundStyle(lineColor(for: line))
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -270,6 +281,7 @@ private struct ScratchbufPreviewWidgetView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .dynamicTypeSize(.xSmall ... .accessibility1)
     }
 
     private func lineColor(for line: String) -> Color {

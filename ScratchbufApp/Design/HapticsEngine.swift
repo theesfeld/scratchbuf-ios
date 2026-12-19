@@ -53,6 +53,10 @@ public final class HapticsEngine {
         #endif
     }
 
+    public func stopAudio() {
+        sound.stop()
+    }
+
     public func warning() {
         guard preferences.hapticsEnabled else { return }
         #if canImport(UIKit)

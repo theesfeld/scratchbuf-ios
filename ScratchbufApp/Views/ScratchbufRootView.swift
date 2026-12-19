@@ -59,7 +59,7 @@ public struct ScratchbufRootView: View {
                         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(reduceMotion ? .default : .spring(response: 0.28, dampingFraction: 0.86), value: store.toast?.id)
+            .animation(reduceMotion ? .easeInOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.86), value: store.toast?.id)
         }
         .preferredColorScheme(preferences.preferredColorScheme)
         .tint(palette.accent)
@@ -89,6 +89,11 @@ public struct ScratchbufRootView: View {
         }
         .onChange(of: preferences.matchIconToTheme) { _, match in
             AppIconManager.syncIfNeeded(theme: preferences.themeID, matchIconToTheme: match)
+        }
+        .onChange(of: preferences.keyAcoustics) { _, style in
+            if style == .off {
+                haptics.stopAudio()
+            }
         }
         .sheet(isPresented: $showSettingsSheet) {
             SettingsSheet(
@@ -224,6 +229,13 @@ public struct ScratchbufRootView: View {
                     Section {
                         Button {
                             haptics.subtleTap()
+                            store.pasteAndAppendFromClipboard(preferences: preferences)
+                        } label: {
+                            Label("Paste & Append to Bottom", systemImage: "doc.on.clipboard")
+                        }
+
+                        Button {
+                            haptics.subtleTap()
                             #if canImport(UIKit)
                             UIPasteboard.general.string = store.bufferText
                             #endif
@@ -249,8 +261,12 @@ public struct ScratchbufRootView: View {
                                     showFileExporter = true
                                 }
                             }
+                            Divider()
+                            ShareLink(item: store.bufferText) {
+                                Label("Share Plain Text…", systemImage: "square.and.arrow.up.on.square")
+                            }
                         } label: {
-                            Label("Export Buffer…", systemImage: "square.and.arrow.up")
+                            Label("Export / Share…", systemImage: "square.and.arrow.up")
                         }
                         .disabled(store.bufferText.isEmpty)
 
@@ -277,7 +293,7 @@ public struct ScratchbufRootView: View {
                     }
 
                     Section {
-                        if store.liveActivity.isPinned {
+                        if store.liveActivity.isPinned || store.pinnedLine != nil {
                             Button {
                                 store.unpinDynamicIsland(preferences: preferences)
                             } label: {
@@ -411,7 +427,23 @@ public struct ScratchbufRootView: View {
         switch action {
         case "settings": showSettingsSheet = true
         case "archives": showArchivesSheet = true
-        case "clear": store.clearBufferWithAutoArchive(preferences: preferences)
+        case "clear":
+            haptics.warning()
+            store.clearBufferWithAutoArchive(preferences: preferences)
+        case "paste_append":
+            haptics.subtleTap()
+            store.pasteAndAppendFromClipboard(preferences: preferences)
+        case "export":
+            guard !store.bufferText.isEmpty else { return }
+            exportFormat = preferences.orgModeEnabled ? .org : .txt
+            exportDocument = ScratchbufExportDocument(content: store.bufferText)
+            showFileExporter = true
+        case "pin":
+            if store.liveActivity.isPinned || store.pinnedLine != nil {
+                store.unpinDynamicIsland(preferences: preferences)
+            } else {
+                store.pinCurrentLineToDynamicIsland(preferences: preferences)
+            }
         default: break
         }
     }

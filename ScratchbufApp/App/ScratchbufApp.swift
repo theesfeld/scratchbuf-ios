@@ -58,6 +58,9 @@ private struct ScratchbufSceneContainer: View {
                 store.reanalyze(preferences: preferences)
             case .inactive, .background:
                 store.flushPersistence(preferences: preferences)
+                if phase == .background {
+                    haptics.stopAudio()
+                }
             @unknown default:
                 break
             }

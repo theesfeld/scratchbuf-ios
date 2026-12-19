@@ -143,31 +143,31 @@ pub fn scan_org(
         let is_list = trimmed.starts_with("- ")
             || trimmed.starts_with("+ ")
             || (indent_bytes > 0 && trimmed.starts_with("* "));
-        if is_list && trimmed.len() >= 5 {
-            let box_slice = &trimmed[2..5];
-            if matches!(box_slice, "[ ]" | "[x]" | "[X]") {
-                let checked = box_slice != "[ ]";
-                let box_u16_start = line
-                    .utf16_start
-                    .saturating_add(byte_to_utf16(s, indent_bytes + 2));
-                if checkboxes.len() < MAX_CHECKBOXES {
-                    checkboxes.push(CheckboxToken {
-                        line: line.index,
-                        utf16_start: box_u16_start,
-                        utf16_len: 3,
-                        checked,
-                        source: CheckboxSource::OrgCheckbox,
-                    });
-                } else {
-                    truncated = true;
-                }
-                let kind = if checked {
-                    SpanKind::OrgCheckboxChecked
-                } else {
-                    SpanKind::OrgCheckboxUnchecked
-                };
-                truncated |= push_span(&mut spans, box_u16_start, 3, kind);
+        if is_list
+            && let Some(box_bytes) = trimmed.as_bytes().get(2..5)
+            && matches!(box_bytes, b"[ ]" | b"[x]" | b"[X]")
+        {
+            let checked = box_bytes != b"[ ]";
+            let box_u16_start = line
+                .utf16_start
+                .saturating_add(byte_to_utf16(s, indent_bytes + 2));
+            if checkboxes.len() < MAX_CHECKBOXES {
+                checkboxes.push(CheckboxToken {
+                    line: line.index,
+                    utf16_start: box_u16_start,
+                    utf16_len: 3,
+                    checked,
+                    source: CheckboxSource::OrgCheckbox,
+                });
+            } else {
+                truncated = true;
             }
+            let kind = if checked {
+                SpanKind::OrgCheckboxChecked
+            } else {
+                SpanKind::OrgCheckboxUnchecked
+            };
+            truncated |= push_span(&mut spans, box_u16_start, 3, kind);
         }
     }
 

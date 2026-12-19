@@ -25,36 +25,44 @@ struct ScratchbufLiveActivity: Widget {
                         .foregroundStyle(accent)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
+                        .dynamicTypeSize(.xSmall ... .xLarge)
                         .padding(.leading, 4)
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         Text("L\(state.lineNumber)")
                             .font(.custom("IntelOneMono-Medium", size: 10.5, relativeTo: .caption2))
+                            .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
 
                         Button(intent: DismissPinnedSnippetIntent()) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 24, height: 24)
-                                .background(Color.white.opacity(0.14), in: Circle())
-                                .contentShape(Circle())
+                            ZStack {
+                                Circle()
+                                    .fill(Color.white.opacity(0.14))
+                                    .frame(width: 26, height: 26)
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(minWidth: 36, minHeight: 36)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Dismiss pinned line")
                     }
-                    .padding(.trailing, 4)
+                    .dynamicTypeSize(.xSmall ... .xLarge)
+                    .padding(.trailing, 2)
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 6) {
                         Text(state.pinnedText)
                             .font(.custom("IntelOneMono-Medium", size: 14, relativeTo: .subheadline))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
+                            .minimumScaleFactor(0.85)
                             .truncationMode(.tail)
 
                         HStack(spacing: 8) {
@@ -71,6 +79,8 @@ struct ScratchbufLiveActivity: Widget {
                                     in: Capsule()
                                 )
                                 .foregroundStyle(state.didCopy ? ghost : accent)
+                                .frame(minWidth: 44, minHeight: 36, alignment: .leading)
+                                .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
 
@@ -78,6 +88,7 @@ struct ScratchbufLiveActivity: Widget {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .dynamicTypeSize(.xSmall ... .xLarge)
                     .padding(.horizontal, 4)
                     .padding(.top, 2)
                 }
@@ -85,19 +96,24 @@ struct ScratchbufLiveActivity: Widget {
                 Text("*")
                     .font(.custom("IntelOneMono-Bold", size: 15, relativeTo: .subheadline))
                     .foregroundStyle(accent)
+                    .dynamicTypeSize(.xSmall ... .large)
                     .padding(.leading, 3)
             } compactTrailing: {
                 Text(state.pinnedText.trimmingCharacters(in: .whitespacesAndNewlines))
                     .font(.custom("IntelOneMono-Medium", size: 11.5, relativeTo: .caption2))
+                    .monospacedDigit()
                     .foregroundStyle(ghost)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.80)
                     .truncationMode(.tail)
                     .frame(maxWidth: 56, alignment: .trailing)
+                    .dynamicTypeSize(.xSmall ... .large)
                     .padding(.trailing, 3)
             } minimal: {
                 Text("*")
                     .font(.custom("IntelOneMono-Bold", size: 13, relativeTo: .caption))
                     .foregroundStyle(accent)
+                    .dynamicTypeSize(.xSmall ... .large)
             }
             .widgetURL(URL(string: "scratchbuf://open"))
             .keylineTint(accent.opacity(0.85))
@@ -130,9 +146,11 @@ private struct ScratchbufLockScreenPinView: View {
                     Text("*scratch*")
                         .font(.custom("IntelOneMono-Bold", size: 10.5, relativeTo: .caption2))
                         .foregroundStyle(accent)
+                        .lineLimit(1)
                     Text(state.pinnedText)
                         .font(.custom("IntelOneMono-Medium", size: 13, relativeTo: .footnote))
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10)
@@ -181,6 +199,8 @@ private struct ScratchbufLockScreenPinView: View {
                                 (state.didCopy ? ghost.opacity(0.20) : accent.opacity(0.14)),
                                 in: Capsule()
                             )
+                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         Spacer(minLength: 0)

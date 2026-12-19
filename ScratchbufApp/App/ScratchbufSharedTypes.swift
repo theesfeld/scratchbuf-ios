@@ -199,6 +199,28 @@ public struct ScratchbufKeychainSnapshot: Codable, Sendable, Equatable {
         self.orgModeEnabled = orgModeEnabled
         self.lastDrainedAppendIDs = Array(lastDrainedAppendIDs.suffix(ScratchbufBranding.maxPendingAppends))
     }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encode(snapshotID, forKey: .snapshotID)
+        try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encode(bufferSHA256, forKey: .bufferSHA256)
+        try c.encode(bufferRevision, forKey: .bufferRevision)
+        try c.encode(topLines, forKey: .topLines)
+        try c.encode(pinnedLine, forKey: .pinnedLine)
+        try c.encode(pinnedLineIndex, forKey: .pinnedLineIndex)
+        try c.encode(pinnedAt, forKey: .pinnedAt)
+        try c.encode(themeID, forKey: .themeID)
+        try c.encode(oledBlack, forKey: .oledBlack)
+        try c.encode(totalLines, forKey: .totalLines)
+        try c.encode(totalWords, forKey: .totalWords)
+        try c.encode(totalChars, forKey: .totalChars)
+        try c.encode(isTruncated, forKey: .isTruncated)
+        try c.encode(markdownEnabled, forKey: .markdownEnabled)
+        try c.encode(orgModeEnabled, forKey: .orgModeEnabled)
+        try c.encode(lastDrainedAppendIDs, forKey: .lastDrainedAppendIDs)
+    }
 }
 
 public enum PendingAppendSource: String, Codable, Sendable {
@@ -295,6 +317,24 @@ public struct PendingAppendItem: Codable, Sendable, Equatable, Identifiable {
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "\(ver) (\(build))"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(sourceTarget, forKey: .sourceTarget)
+        try c.encode(sourceBundleID, forKey: .sourceBundleID)
+        try c.encode(sourceAppVersion, forKey: .sourceAppVersion)
+        try c.encode(contentKind, forKey: .contentKind)
+        try c.encode(text, forKey: .text)
+        try c.encode(textSHA256, forKey: .textSHA256)
+        try c.encode(byteCount, forKey: .byteCount)
+        try c.encode(sourceURL, forKey: .sourceURL)
+        try c.encode(sourceTitle, forKey: .sourceTitle)
+        try c.encode(sourceUTI, forKey: .sourceUTI)
+        try c.encode(truncated, forKey: .truncated)
     }
 }
 
@@ -500,6 +540,15 @@ public struct ScratchbufPinAttributes: ActivityAttributes, Sendable {
         public var themeID: ScratchbufThemeID
         public var oledBlack: Bool
         public var didCopy: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case pinnedText = "pinned_text"
+            case lineNumber = "line_number"
+            case pinnedAt = "pinned_at"
+            case themeID = "theme_id"
+            case oledBlack = "oled_black"
+            case didCopy = "did_copy"
+        }
 
         public init(
             pinnedText: String,

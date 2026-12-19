@@ -476,9 +476,26 @@ fn eval_conversion(
     Some((out, dst.canonical, kind))
 }
 
-/// Format a finite float cleanly (exact integers have no decimals; rounded values flag `is_approx`).
+/// Format a finite float cleanly (exact integers have no decimals; extreme magnitudes use compact scientific notation).
 fn format_number(val: f64, max_decimals: usize, sep: ThousandsSep) -> (String, bool) {
-    let cleaned = if val.abs() < 1e-12 { 0.0 } else { val };
+    let cleaned = if val == 0.0 || val.abs() < 1e-300 { 0.0 } else { val };
+    if cleaned == 0.0 {
+        return ("0".to_string(), false);
+    }
+
+    if cleaned.abs() >= 1e15 || cleaned.abs() < 1e-6 {
+        let raw_sci = format!("{cleaned:.max_decimals$e}");
+        let formatted = if let Some((mantissa, exp)) = raw_sci.split_once('e') {
+            let trimmed_m = mantissa.trim_end_matches('0').trim_end_matches('.');
+            format!("{trimmed_m}e{exp}")
+        } else {
+            raw_sci
+        };
+        let parsed_back = formatted.parse::<f64>().unwrap_or(cleaned);
+        let rel_err = (cleaned - parsed_back).abs() / cleaned.abs().max(1e-300);
+        return (formatted, rel_err > 1e-9);
+    }
+
     let rounded_int = cleaned.round();
     if (cleaned - rounded_int).abs() < 1e-9 && rounded_int.abs() < 1e15 {
         let int_str = format!("{rounded_int:.0}");
@@ -618,7 +635,8 @@ pub fn evaluate_lines(lines: &[LineSlice<'_>], sep: ThousandsSep) -> (Vec<MathGh
 
             for clause in candidate_clauses(lhs) {
                 // 1. Check unit / currency conversion first
-                if let Some((num, unit_label, kind)) = eval_conversion(clause, &vars) {
+                if let Some((raw_num, unit_label, kind)) = eval_conversion(clause, &vars) {
+                    let num = if raw_num == 0.0 { 0.0 } else { raw_num };
                     let (num_str, _) = format_number(num, 2, sep);
                     let formatted = truncate_utf8(&format!("{num_str} {unit_label}"), 128);
                     ghosts.push(MathGhost {
@@ -641,7 +659,8 @@ pub fn evaluate_lines(lines: &[LineSlice<'_>], sep: ThousandsSep) -> (Vec<MathGh
                     if !(eval.used_op || eval.used_var || eval.used_percent) {
                         continue;
                     }
-                    let num = eval.val.as_scalar();
+                    let raw_num = eval.val.as_scalar();
+                    let num = if raw_num == 0.0 { 0.0 } else { raw_num };
                     let (formatted, was_rounded) = format_number(num, 6, sep);
                     let kind = if eval.used_percent {
                         GhostKind::Percent

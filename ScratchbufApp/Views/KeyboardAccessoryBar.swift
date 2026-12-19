@@ -71,6 +71,8 @@ public final class KeyboardAccessoryBar: UIInputView {
         let pasteConfig = UIPasteControl.Configuration()
         pasteConfig.displayMode = .iconAndLabel
         pasteConfig.cornerStyle = .medium
+        pasteConfig.baseBackgroundColor = .secondarySystemFill
+        pasteConfig.baseForegroundColor = .label
         self.pasteControl = UIPasteControl(configuration: pasteConfig)
         self.pasteControl.target = pasteTarget
         super.init(frame: CGRect(x: 0, y: 0, width: 390, height: 48), inputViewStyle: .keyboard)
@@ -113,7 +115,7 @@ public final class KeyboardAccessoryBar: UIInputView {
 
         pasteControl.translatesAutoresizingMaskIntoConstraints = false
         pasteControl.accessibilityLabel = "Paste plain text"
-        pasteControl.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        pasteControl.heightAnchor.constraint(equalToConstant: 40).isActive = true
 
         configurePill(equalsButton, title: "=", symbol: nil, accessibility: "Insert equals for inline math") { [weak self] in
             self?.callbacks.onInsertEquals()
@@ -265,8 +267,7 @@ public final class KeyboardAccessoryBar: UIInputView {
             btn.configuration = cfg
         }
 
-        // Update UIPasteControl theme colors cleanly
-        pasteControl.tintColor = palette.uiFgPrimary
+        // Match UIPasteControl to light/dark palette via system semantic colors (zero white-on-white contrast loss)
         overrideUserInterfaceStyle = palette.isDark ? .dark : .light
 
         undoButton.tintColor = palette.uiFgPrimary
