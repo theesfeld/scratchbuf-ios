@@ -47,7 +47,12 @@ public final class LiveActivityManager {
         }
         if let existing {
             activeActivity = existing
-            Task { await existing.update(content) }
+            let targetID = existing.id
+            Task.detached {
+                if let live = Activity<ScratchbufPinAttributes>.activities.first(where: { $0.id == targetID }) {
+                    await live.update(content)
+                }
+            }
             return true
         }
         do {
@@ -67,10 +72,11 @@ public final class LiveActivityManager {
 
     public func dismiss() {
         #if canImport(ActivityKit)
-        let all = Activity<ScratchbufPinAttributes>.activities
         activeActivity = nil
-        for act in all {
-            Task { await act.end(nil, dismissalPolicy: .immediate) }
+        Task.detached {
+            for act in Activity<ScratchbufPinAttributes>.activities {
+                await act.end(nil, dismissalPolicy: .immediate)
+            }
         }
         #endif
     }
