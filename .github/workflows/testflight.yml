@@ -1,0 +1,253 @@
+name: TestFlight Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      marketing_version:
+        description: "Optional SemVer marketing version (defaults to tag or 1.0.0)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  testflight:
+    name: Build, Sign & Upload to TestFlight
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate required signing secrets & App Store Connect API preflight
+        shell: sh
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
+        run: |
+          set -eu
+          for VAR_NAME in APPLE_TEAM_ID ASC_ISSUER_ID ASC_KEY_ID ASC_PRIVATE_KEY_P8; do
+            eval "VAL=\${$VAR_NAME:-}"
+            if [ -z "$VAL" ]; then
+              echo "ERROR: Missing required repository secret: $VAR_NAME" >&2
+              exit 1
+            fi
+          done
+
+          CLEAN_TEAM="$(printf '%s' "$APPLE_TEAM_ID" | tr -d '[:space:]')"
+          CLEAN_KEY_ID="$(printf '%s' "$ASC_KEY_ID" | tr -d '[:space:]')"
+          CLEAN_ISSUER="$(printf '%s' "$ASC_ISSUER_ID" | tr -d '[:space:]')"
+          echo "Secret shape check: team_len=$(printf '%s' "$CLEAN_TEAM" | wc -c | tr -d ' '), key_id_len=$(printf '%s' "$CLEAN_KEY_ID" | wc -c | tr -d ' '), issuer_len=$(printf '%s' "$CLEAN_ISSUER" | wc -c | tr -d ' ')"
+
+          PRE_KEY="${RUNNER_TEMP}/preflight.p8"
+          trap 'rm -f "$PRE_KEY" "${RUNNER_TEMP}/asc_resp.json"' EXIT
+          umask 077
+          case "$ASC_PRIVATE_KEY_P8" in
+            *"BEGIN PRIVATE KEY"*)
+              printf '%s\n' "$ASC_PRIVATE_KEY_P8" | tr -d '\r' > "$PRE_KEY"
+              ;;
+            *)
+              printf '%s' "$ASC_PRIVATE_KEY_P8" | tr -d '[:space:]' | (base64 -d 2>/dev/null || base64 -D) > "$PRE_KEY"
+              ;;
+          esac
+          chmod 600 "$PRE_KEY"
+          openssl pkey -in "$PRE_KEY" -noout >/dev/null 2>&1 || {
+            echo "ERROR: ASC_PRIVATE_KEY_P8 is not a valid PEM private key." >&2
+            exit 1
+          }
+
+          b64u() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          NOW="$(date +%s)"
+          EXP="$((NOW + 300))"
+          HDR="$(printf '{"alg":"ES256","kid":"%s","typ":"JWT"}' "$CLEAN_KEY_ID" | b64u)"
+          PAY="$(printf '{"iss":"%s","iat":%s,"exp":%s,"aud":"appstoreconnect-v1"}' "$CLEAN_ISSUER" "$NOW" "$EXP" | b64u)"
+          SIG_HEX="$(printf '%s.%s' "$HDR" "$PAY" | openssl dgst -sha256 -sign "$PRE_KEY" | openssl asn1parse -inform DER | awk -F: '/INTEGER/{print $4}' | while read -r h; do
+            h="${h#00}"
+            while [ "${#h}" -lt 64 ]; do h="0$h"; done
+            printf '%s' "$h"
+          done)"
+          SIG="$(printf '%s' "$SIG_HEX" | xxd -r -p | b64u)"
+          JWT="${HDR}.${PAY}.${SIG}"
+
+          asc_probe() {
+            LABEL="$1"
+            URL="$2"
+            HTTP_CODE="$(curl -g -sS -o "${RUNNER_TEMP}/asc_resp.json" -w '%{http_code}' -H "Authorization: Bearer ${JWT}" "$URL")"
+            echo "ASC API [$LABEL] -> HTTP $HTTP_CODE"
+            if [ "$HTTP_CODE" -ge 400 ]; then
+              jq -r '.errors[]? | "  error: status=\(.status) code=\(.code) title=\(.title) detail=\(.detail)"' "${RUNNER_TEMP}/asc_resp.json" 2>/dev/null || cat "${RUNNER_TEMP}/asc_resp.json"
+            else
+              jq -r 'if .data then "  count=\(.data | length) items=\([.data[].attributes | (.bundleId // .identifier // .name // .certificateType // "ok")] | join(", "))" else "  ok" end' "${RUNNER_TEMP}/asc_resp.json" 2>/dev/null || true
+            fi
+          }
+
+          asc_probe "apps" "https://api.appstoreconnect.apple.com/v1/apps?filter[bundleId]=com.theesfeld.scratchbuf"
+          asc_probe "bundleIds" "https://api.appstoreconnect.apple.com/v1/bundleIds?filter[identifier]=com.theesfeld.scratchbuf"
+          asc_probe "certificates" "https://api.appstoreconnect.apple.com/v1/certificates?limit=10"
+          asc_probe "profiles" "https://api.appstoreconnect.apple.com/v1/profiles?limit=10"
+          rm -f "$PRE_KEY" "${RUNNER_TEMP}/asc_resp.json"
+
+      - name: Resolve marketing version & build number
+        id: version
+        shell: sh
+        env:
+          INPUT_VERSION: ${{ inputs.marketing_version }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -eu
+          if [ -n "$INPUT_VERSION" ]; then
+            MVER="$INPUT_VERSION"
+          else
+            case "$GITHUB_REF_NAME" in
+              v[0-9]*.[0-9]*.[0-9]*)
+                MVER="${GITHUB_REF_NAME#v}"
+                ;;
+              *)
+                MVER="$(sed -n 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' project.yml | head -n 1)"
+                MVER="${MVER:-1.0.0}"
+                ;;
+            esac
+          fi
+          BVER="$GITHUB_RUN_NUMBER"
+          echo "Marketing Version: $MVER"
+          echo "Build Number:      $BVER"
+          printf 'marketing_version=%s\n' "$MVER" >> "$GITHUB_OUTPUT"
+          printf 'build_number=%s\n' "$BVER" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust iOS targets & build ScratchbufCore.xcframework
+        shell: sh
+        run: |
+          set -eu
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          cd Core/scratchbuf-core
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cd ../..
+          chmod +x ./scripts/build-xcframework.sh
+          ./scripts/build-xcframework.sh
+          test -d Core/ScratchbufCore.xcframework
+
+      - name: Generate Xcode project with Development Team
+        shell: sh
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MARKETING_VERSION: ${{ steps.version.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          set -eu
+          CLEAN_TEAM="$(printf '%s' "$APPLE_TEAM_ID" | tr -d '[:space:]')"
+          brew install xcodegen
+          awk -v team="$CLEAN_TEAM" -v mver="$MARKETING_VERSION" -v bver="$BUILD_NUMBER" '
+            /^[[:space:]]*DEVELOPMENT_TEAM:/ { sub(/:.*/, ": \"" team "\"") }
+            /^[[:space:]]*MARKETING_VERSION:/ { sub(/:.*/, ": \"" mver "\"") }
+            /^[[:space:]]*CURRENT_PROJECT_VERSION:/ { sub(/:.*/, ": \"" bver "\"") }
+            { print }
+          ' project.yml > "${RUNNER_TEMP}/project.release.yml"
+          mv "${RUNNER_TEMP}/project.release.yml" project.yml
+          xcodegen generate
+          test -d scratchbuf.xcodeproj
+
+      - name: Archive, Cloud-Sign & Upload to TestFlight
+        shell: sh
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
+          MARKETING_VERSION: ${{ steps.version.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          set -eu
+          CLEAN_TEAM="$(printf '%s' "$APPLE_TEAM_ID" | tr -d '[:space:]')"
+          CLEAN_KEY_ID="$(printf '%s' "$ASC_KEY_ID" | tr -d '[:space:]')"
+          CLEAN_ISSUER="$(printf '%s' "$ASC_ISSUER_ID" | tr -d '[:space:]')"
+
+          KEY_PATH="${RUNNER_TEMP}/AuthKey_${CLEAN_KEY_ID}.p8"
+          umask 077
+          case "$ASC_PRIVATE_KEY_P8" in
+            *"BEGIN PRIVATE KEY"*)
+              printf '%s\n' "$ASC_PRIVATE_KEY_P8" | tr -d '\r' > "$KEY_PATH"
+              ;;
+            *)
+              printf '%s' "$ASC_PRIVATE_KEY_P8" | tr -d '[:space:]' | (base64 -d 2>/dev/null || base64 -D) > "$KEY_PATH"
+              ;;
+          esac
+          chmod 600 "$KEY_PATH"
+          openssl pkey -in "$KEY_PATH" -noout >/dev/null 2>&1 || {
+            echo "ERROR: ASC_PRIVATE_KEY_P8 is not a valid PEM private key." >&2
+            exit 1
+          }
+
+          xcodebuild archive \
+            -project scratchbuf.xcodeproj \
+            -scheme ScratchbufApp \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "${RUNNER_TEMP}/scratchbuf.xcarchive" \
+            DEVELOPMENT_TEAM="$CLEAN_TEAM" \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO
+
+          APP_BUNDLE="${RUNNER_TEMP}/scratchbuf.xcarchive/Products/Applications/scratchbuf.app"
+          sed "s|\$(AppIdentifierPrefix)|${CLEAN_TEAM}.|g" ScratchbufApp/Scratchbuf.entitlements > "${RUNNER_TEMP}/Scratchbuf.entitlements"
+          sed "s|\$(AppIdentifierPrefix)|${CLEAN_TEAM}.|g" ScratchbufWidgets/ScratchbufWidgets.entitlements > "${RUNNER_TEMP}/ScratchbufWidgets.entitlements"
+          sed "s|\$(AppIdentifierPrefix)|${CLEAN_TEAM}.|g" ScratchbufShareExtension/ScratchbufShareExtension.entitlements > "${RUNNER_TEMP}/ScratchbufShareExtension.entitlements"
+          if [ -d "$APP_BUNDLE/PlugIns/ScratchbufWidgets.appex" ]; then
+            codesign --entitlements "${RUNNER_TEMP}/ScratchbufWidgets.entitlements" --force --sign "-" "$APP_BUNDLE/PlugIns/ScratchbufWidgets.appex"
+          fi
+          if [ -d "$APP_BUNDLE/PlugIns/ScratchbufShareExtension.appex" ]; then
+            codesign --entitlements "${RUNNER_TEMP}/ScratchbufShareExtension.entitlements" --force --sign "-" "$APP_BUNDLE/PlugIns/ScratchbufShareExtension.appex"
+          fi
+          codesign --entitlements "${RUNNER_TEMP}/Scratchbuf.entitlements" --force --sign "-" "$APP_BUNDLE"
+
+          EXPORT_PLIST="${RUNNER_TEMP}/ExportOptions.plist"
+          cat > "$EXPORT_PLIST" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>destination</key>
+            <string>upload</string>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>${CLEAN_TEAM}</string>
+            <key>uploadSymbols</key>
+            <true/>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath "${RUNNER_TEMP}/scratchbuf.xcarchive" \
+            -exportPath "${RUNNER_TEMP}/export" \
+            -exportOptionsPlist "$EXPORT_PLIST" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" \
+            -authenticationKeyID "$CLEAN_KEY_ID" \
+            -authenticationKeyIssuerID "$CLEAN_ISSUER"
+
+          rm -f "$KEY_PATH"
+          echo "Uploaded scratchbuf ${MARKETING_VERSION} (build ${BUILD_NUMBER}) to TestFlight!"
+
+      - name: Scrub temporary App Store Connect API key & signing artifacts
+        if: always()
+        shell: sh
+        run: |
+          set -eu
+          rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 "${RUNNER_TEMP}/ExportOptions.plist" "${RUNNER_TEMP}/Scratchbuf.entitlements" "${RUNNER_TEMP}/ScratchbufWidgets.entitlements" "${RUNNER_TEMP}/ScratchbufShareExtension.entitlements"
+          rm -rf "${RUNNER_TEMP}/scratchbuf.xcarchive" "${RUNNER_TEMP}/export"

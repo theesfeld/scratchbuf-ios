@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// COPYLEFT 2027 william@theesfeld.net — scratchbuf for iOS & iPadOS
+
+import Foundation
+import Testing
+@testable import ScratchbufApp
+
+@Suite("ScratchbufStore Persistence, Archives, Org Folding & IPC")
+@MainActor
+struct ScratchbufStoreTests {
+    private func makeIsolatedStore() -> (store: ScratchbufStore, prefs: ScratchbufPreferences, dir: URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scratchbuf-test-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let suiteName = "com.theesfeld.scratchbuf.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        let prefs = ScratchbufPreferences(defaults: defaults)
+        let io = ScratchbufDocumentIO(baseDirectory: dir)
+        let store = ScratchbufStore(documentIO: io)
+        return (store, prefs, dir)
+    }
+
+    @Test("Auto-archives buffer on clear and restores cleanly on undo")
+    func clearAutoArchivesAndUndoes() {
+        let (store, prefs, dir) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        store.updateBufferText("Important note\n5+5=", preferences: prefs)
+        store.clearBufferWithAutoArchive(preferences: prefs)
+
+        #expect(store.bufferText.isEmpty)
+        #expect(store.archiveStore.snapshots.count == 1)
+        #expect(store.archiveStore.snapshots[0].reason == .clearBuffer)
+        #expect(store.archiveStore.snapshots[0].content == "Important note\n5+5=")
+
+        store.undoLastClear(preferences: prefs)
+        #expect(store.bufferText == "Important note\n5+5=")
+    }
+
+    @Test("Enforces 50-snapshot FIFO cap with prunedCount accounting")
+    func archiveEnforcesFIFOCap() {
+        let (store, prefs, dir) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        for i in 1...55 {
+            _ = store.saveArchiveSnapshot(
+                content: "Snapshot #\(i)",
+                reason: .manual,
+                preferences: prefs
+            )
+        }
+        #expect(store.archiveStore.snapshots.count == ScratchbufBranding.maxArchives)
+        #expect(store.archiveStore.prunedCount == 5)
+        #expect(store.archiveStore.snapshots.first?.content == "Snapshot #55")
+    }
+
+    @Test("Commits inline ghost math with exact UTF-16 offset across emoji")
+    func commitsGhostMathCleanly() {
+        let (store, prefs, dir) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        store.updateBufferText("☕️ 12 * 4=", preferences: prefs)
+        #expect(store.analysis.mathGhosts.count == 1)
+        let ghost = store.analysis.mathGhosts[0]
+        let newCaret = store.commitGhost(ghost, appendNewline: true, preferences: prefs)
+
+        #expect(store.bufferText == "☕️ 12 * 4= 48\n")
+        #expect(newCaret == (store.bufferText as NSString).length)
+    }
+
+    @Test("Toggles Markdown checkboxes and Org task keywords in place")
+    func togglesCheckboxes() {
+        let (store, prefs, dir) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        store.updateBufferText("- [ ] Buy milk", preferences: prefs)
+        #expect(store.analysis.checkboxes.count == 1)
+        let ok = store.toggleCheckbox(store.analysis.checkboxes[0], preferences: prefs)
+        #expect(ok)
+        #expect(store.bufferText == "- [x] Buy milk")
+    }
+
+    @Test("Cycles Org fold visibility and hides expected subtree lines")
+    func cyclesOrgFoldVisibility() {
+        let (store, prefs, dir) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        prefs.orgModeEnabled = true
+        store.updateBufferText("* Project\n** Step 1\nDetail line\n* Next\n", preferences: prefs)
+        #expect(store.analysis.orgHeadings.count == 3)
+
+        let root = store.analysis.orgHeadings[0]
+        store.cycleOrgFold(for: root, preferences: prefs)
+        #expect(store.foldVisibility(for: root) == .folded)
+        #expect(store.hiddenOrgLines(preferences: prefs) == Set([1, 2]))
+
+        store.cycleOrgFold(for: root, preferences: prefs)
+        #expect(store.foldVisibility(for: root) == .children)
+        #expect(store.hiddenOrgLines(preferences: prefs) == Set([2]))
+
+        store.cycleOrgFold(for: root, preferences: prefs)
+        #expect(store.foldVisibility(for: root) == .expanded)
+        #expect(store.hiddenOrgLines(preferences: prefs).isEmpty)
+    }
+
+    @Test("Defaults to local-only persistence with iCloud/Files sync OFF, Markdown ON, Org-Mode OFF")
+    func verifiesLockedProductDefaults() {
+        let (store, prefs, dir) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        #expect(prefs.markdownEnabled == true)
+        #expect(prefs.orgModeEnabled == false)
+        #expect(prefs.ghostMathEnabled == true)
+        #expect(prefs.stripRichHTMLOnPaste == true)
+        #expect(prefs.icloudSyncEnabled == false)
+
+        store.updateBufferText("Local persistent note", preferences: prefs)
+        store.flushPersistence(preferences: prefs)
+
+        let reloaded = ScratchbufStore(documentIO: ScratchbufDocumentIO(baseDirectory: dir))
+        #expect(reloaded.bufferText == "Local persistent note")
+    }
+
+    @Test("Drains Keychain pending appends once without duplication")
+    func drainsPendingAppendsOnce() {
+        let (store, prefs, dir) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let unique = "shared-\(UUID().uuidString)"
+        let item = PendingAppendItem(sourceTarget: .shareExtension, text: unique)
+        let saved = ScratchbufKeychainStore.enqueueAppend(item)
+        #expect(saved)
+
+        let firstDrain = store.drainKeychainAppendQueue(preferences: prefs)
+        #expect(firstDrain >= 1)
+        #expect(store.bufferText.contains(unique))
+
+        let secondDrain = store.drainKeychainAppendQueue(preferences: prefs)
+        #expect(secondDrain == 0)
+    }
+}

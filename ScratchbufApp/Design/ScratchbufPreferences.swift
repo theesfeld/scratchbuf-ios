@@ -12,6 +12,7 @@ import SwiftUI
 /// - `orgModeEnabled == false` (default OFF)
 /// - `ghostMathEnabled == true` (default ON, Amber Yellow)
 /// - `stripRichHTMLOnPaste == true` (default ON)
+/// - `icloudSyncEnabled == false` (default OFF — local-only persistent buffer by default)
 @Observable
 @MainActor
 public final class ScratchbufPreferences {
@@ -62,6 +63,9 @@ public final class ScratchbufPreferences {
     public var keyAcoustics: ScratchbufKeyAcoustics {
         didSet { defaults.set(keyAcoustics.rawValue, forKey: Keys.keyAcoustics) }
     }
+    public var icloudSyncEnabled: Bool {
+        didSet { defaults.set(icloudSyncEnabled, forKey: Keys.icloudSyncEnabled) }
+    }
 
     private enum Keys {
         static let markdownEnabled = "scratchbuf.markdownEnabled"
@@ -79,6 +83,7 @@ public final class ScratchbufPreferences {
         static let stripRichHTMLOnPaste = "scratchbuf.stripRichHTMLOnPaste"
         static let hapticsEnabled = "scratchbuf.hapticsEnabled"
         static let keyAcoustics = "scratchbuf.keyAcoustics"
+        static let icloudSyncEnabled = "scratchbuf.icloudSyncEnabled"
     }
 
     public init(defaults: UserDefaults = .standard) {
@@ -99,6 +104,7 @@ public final class ScratchbufPreferences {
         self.stripRichHTMLOnPaste = defaults.object(forKey: Keys.stripRichHTMLOnPaste) as? Bool ?? true
         self.hapticsEnabled = defaults.object(forKey: Keys.hapticsEnabled) as? Bool ?? true
         self.keyAcoustics = (defaults.string(forKey: Keys.keyAcoustics)).flatMap(ScratchbufKeyAcoustics.init(rawValue:)) ?? .off
+        self.icloudSyncEnabled = defaults.object(forKey: Keys.icloudSyncEnabled) as? Bool ?? false
     }
 
     public func resolvedPalette(

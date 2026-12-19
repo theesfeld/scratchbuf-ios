@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Rust Core & iOS 26 Universal Build/Test
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify toolchain & install Rust iOS targets
+        shell: sh
+        run: |
+          set -eu
+          xcodebuild -version
+          rustc --version
+          cargo --version
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          if ! command -v jq >/dev/null 2>&1; then
+            brew install jq
+          fi
+
+      - name: Cache Cargo registry & Core build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            Core/scratchbuf-core/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Core/scratchbuf-core/Cargo.toml', 'Core/scratchbuf-core/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Lint & test Rust core
+        shell: sh
+        run: |
+          set -eu
+          cd Core/scratchbuf-core
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build ScratchbufCore.xcframework
+        shell: sh
+        run: |
+          set -eu
+          chmod +x ./scripts/build-xcframework.sh
+          ./scripts/build-xcframework.sh
+          test -d Core/ScratchbufCore.xcframework
+
+      - name: Generate Xcode project with XcodeGen
+        shell: sh
+        run: |
+          set -eu
+          brew install xcodegen
+          xcodegen generate
+          test -d scratchbuf.xcodeproj
+
+      - name: Resolve iOS 26 iPhone & iPad Simulators
+        id: sims
+        shell: sh
+        run: |
+          set -eu
+          SIM_JSON="$(xcrun simctl list devices available -j)"
+
+          IPHONE_UDID="$(printf '%s' "$SIM_JSON" | jq -r '
+            [ .devices | to_entries[]
+              | select(.key | test("iOS-26|iOS"))
+              | { runtime: .key, devs: .value }
+              | . as $r
+              | $r.devs[]
+              | select(.isAvailable == true and (.name | startswith("iPhone")))
+              | { udid: .udid, name: .name, is26: ($r.runtime | contains("iOS-26")) }
+            ]
+            | sort_by(.is26 | not)
+            | first
+            | .udid // empty
+          ')"
+
+          IPAD_UDID="$(printf '%s' "$SIM_JSON" | jq -r '
+            [ .devices | to_entries[]
+              | select(.key | test("iOS-26|iOS"))
+              | { runtime: .key, devs: .value }
+              | . as $r
+              | $r.devs[]
+              | select(.isAvailable == true and (.name | startswith("iPad")))
+              | { udid: .udid, name: .name, is26: ($r.runtime | contains("iOS-26")) }
+            ]
+            | sort_by(.is26 | not)
+            | first
+            | .udid // empty
+          ')"
+
+          if [ -z "$IPHONE_UDID" ]; then
+            echo "ERROR: No available iPhone Simulator found." >&2
+            xcrun simctl list devices available >&2
+            exit 1
+          fi
+          if [ -z "$IPAD_UDID" ]; then
+            echo "ERROR: No available iPad Simulator found." >&2
+            xcrun simctl list devices available >&2
+            exit 1
+          fi
+
+          echo "Selected iPhone Simulator: $IPHONE_UDID"
+          echo "Selected iPad Simulator:   $IPAD_UDID"
+          printf 'iphone_udid=%s\n' "$IPHONE_UDID" >> "$GITHUB_OUTPUT"
+          printf 'ipad_udid=%s\n' "$IPAD_UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Run Swift Testing suite on iOS 26 iPhone Simulator
+        shell: sh
+        env:
+          IPHONE_UDID: ${{ steps.sims.outputs.iphone_udid }}
+        run: |
+          set -eu
+          xcodebuild test \
+            -project scratchbuf.xcodeproj \
+            -scheme ScratchbufApp \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${IPHONE_UDID}" \
+            -resultBundlePath "${RUNNER_TEMP}/ScratchbufTests-iPhone.xcresult" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Universal targets for iPad Simulator
+        shell: sh
+        env:
+          IPAD_UDID: ${{ steps.sims.outputs.ipad_udid }}
+        run: |
+          set -eu
+          xcodebuild build-for-testing \
+            -project scratchbuf.xcodeproj \
+            -scheme ScratchbufApp \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${IPAD_UDID}" \
+            CODE_SIGNING_ALLOWED=NO

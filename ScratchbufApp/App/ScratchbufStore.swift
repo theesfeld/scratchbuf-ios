@@ -124,7 +124,7 @@ public final class ScratchbufStore {
         }
         persistFoldState(preferences: preferences)
         publishKeychainSnapshot(preferences: preferences)
-        pushToLinkedFileIfActive()
+        pushToLinkedFileIfActive(preferences: preferences)
     }
 
     private func scheduleDebouncedSave(preferences: ScratchbufPreferences) {
@@ -671,7 +671,8 @@ public final class ScratchbufStore {
     }
 
     public func syncWithLinkedFile(preferences: ScratchbufPreferences) {
-        guard syncState.status == .active || syncState.status == .conflictResolved,
+        guard preferences.icloudSyncEnabled,
+              syncState.status == .active || syncState.status == .conflictResolved,
               let bookmark = syncState.bookmarkDataBase64 else {
             return
         }
@@ -764,8 +765,9 @@ public final class ScratchbufStore {
         }
     }
 
-    private func pushToLinkedFileIfActive() {
-        guard syncState.status == .active || syncState.status == .conflictResolved,
+    private func pushToLinkedFileIfActive(preferences: ScratchbufPreferences) {
+        guard preferences.icloudSyncEnabled,
+              syncState.status == .active || syncState.status == .conflictResolved,
               let bookmark = syncState.bookmarkDataBase64,
               let url = try? documentIO.resolveBookmark(base64: bookmark) else {
             return

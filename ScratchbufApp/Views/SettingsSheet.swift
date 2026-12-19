@@ -89,7 +89,7 @@ public struct SettingsSheet: View {
                 }
 
                 // Section 3: Pasting, Feedback & Sync
-                Section("Pasting, Feedback & Sync") {
+                Section {
                     Toggle("Strip Rich HTML on Paste", isOn: $preferences.stripRichHTMLOnPaste)
                     Toggle("Haptic Feedback", isOn: $preferences.hapticsEnabled)
 
@@ -100,23 +100,27 @@ public struct SettingsSheet: View {
                     }
                     .pickerStyle(.segmented)
 
-                    Button {
-                        onLinkSyncFile()
-                    } label: {
-                        HStack {
-                            Label("Files / iCloud Drive Sync", systemImage: "icloud")
-                            Spacer()
-                            Text(store.syncState.linkedFilename ?? "Not Linked")
-                                .foregroundStyle(palette.fgSecondary)
-                        }
-                    }
+                    Toggle("iCloud / Files Sync", isOn: $preferences.icloudSyncEnabled)
 
-                    if store.syncState.status == .active || store.syncState.status == .conflictResolved {
-                        Button("Sync Now") {
-                            store.syncWithLinkedFile(preferences: preferences)
+                    if preferences.icloudSyncEnabled {
+                        Button {
+                            onLinkSyncFile()
+                        } label: {
+                            HStack {
+                                Label("Linked Sync File", systemImage: "icloud")
+                                Spacer()
+                                Text(store.syncState.linkedFilename ?? "Choose File…")
+                                    .foregroundStyle(palette.fgSecondary)
+                            }
                         }
-                        Button("Unlink Sync File", role: .destructive) {
-                            store.unlinkSyncFile()
+
+                        if store.syncState.status == .active || store.syncState.status == .conflictResolved {
+                            Button("Sync Now") {
+                                store.syncWithLinkedFile(preferences: preferences)
+                            }
+                            Button("Unlink Sync File", role: .destructive) {
+                                store.unlinkSyncFile()
+                            }
                         }
                     }
 
@@ -131,6 +135,10 @@ public struct SettingsSheet: View {
                                 .foregroundStyle(palette.fgSecondary)
                         }
                     }
+                } header: {
+                    Text("Pasting, Storage & Sync")
+                } footer: {
+                    Text("iCloud / Files Sync is off by default — *scratch* is stored locally on this device and always persists across launches. Turn sync on to link a .txt, .md, or .org file in iCloud Drive or Files.")
                 }
 
                 // Footer Copyleft attribution (vector symbol, zero tofu)

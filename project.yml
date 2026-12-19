@@ -1,0 +1,158 @@
+name: scratchbuf
+options:
+  bundleIdPrefix: com.theesfeld
+  deploymentTarget:
+    iOS: "26.0"
+  xcodeVersion: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    GENERATE_INFOPLIST_FILE: NO
+    DEAD_CODE_STRIPPING: YES
+
+targets:
+  ScratchbufApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ScratchbufApp
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+          - PrivacyInfo.xcprivacy
+      - path: ScratchbufApp/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: ScratchbufWidgets/ScratchbufIntents.swift
+      - path: Resources/Fonts
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theesfeld.scratchbuf
+        PRODUCT_NAME: scratchbuf
+        PRODUCT_MODULE_NAME: ScratchbufApp
+        INFOPLIST_FILE: ScratchbufApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ScratchbufApp/Scratchbuf.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SUPPORTS_LIVE_ACTIVITIES: YES
+        SWIFT_EMIT_LOC_STRINGS: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+    dependencies:
+      - framework: Core/ScratchbufCore.xcframework
+        embed: false
+      - target: ScratchbufWidgets
+        embed: true
+        codeSign: true
+      - target: ScratchbufShareExtension
+        embed: true
+        codeSign: true
+      - sdk: ActivityKit.framework
+      - sdk: WidgetKit.framework
+      - sdk: AppIntents.framework
+
+  ScratchbufWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ScratchbufWidgets
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+          - PrivacyInfo.xcprivacy
+      - path: ScratchbufWidgets/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: ScratchbufApp/App/ScratchbufSharedTypes.swift
+      - path: Resources/Fonts
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theesfeld.scratchbuf.widgets
+        PRODUCT_NAME: ScratchbufWidgets
+        PRODUCT_MODULE_NAME: ScratchbufWidgets
+        INFOPLIST_FILE: ScratchbufWidgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ScratchbufWidgets/ScratchbufWidgets.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: ActivityKit.framework
+      - sdk: AppIntents.framework
+
+  ScratchbufShareExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ScratchbufShareExtension
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+          - PrivacyInfo.xcprivacy
+      - path: ScratchbufShareExtension/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: ScratchbufApp/App/ScratchbufSharedTypes.swift
+      - path: Resources/Fonts
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theesfeld.scratchbuf.share
+        PRODUCT_NAME: ScratchbufShareExtension
+        PRODUCT_MODULE_NAME: ScratchbufShareExtension
+        INFOPLIST_FILE: ScratchbufShareExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ScratchbufShareExtension/ScratchbufShareExtension.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - sdk: SwiftUI.framework
+      - sdk: UIKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: WidgetKit.framework
+
+  ScratchbufTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ScratchbufTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theesfeld.scratchbuf.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/scratchbuf.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/scratchbuf"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: ScratchbufApp
+
+schemes:
+  ScratchbufApp:
+    build:
+      targets:
+        ScratchbufApp: all
+        ScratchbufWidgets: all
+        ScratchbufShareExtension: all
+        ScratchbufTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - ScratchbufTests
+    archive:
+      config: Release
