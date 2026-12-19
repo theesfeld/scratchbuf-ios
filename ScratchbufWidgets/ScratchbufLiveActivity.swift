@@ -7,49 +7,52 @@ import SwiftUI
 import WidgetKit
 
 /// Dynamic Island & Lock Screen Quick-Pin Live Activity for `*scratch*`.
-/// Pinned explicitly by the user via `Pin Line to Dynamic Island` in `*scratch* ▾`.
+/// Pinned explicitly by the user via `Pin Current Line` in `*scratch* ▾`.
 struct ScratchbufLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: ScratchbufPinAttributes.self) { context in
             ScratchbufLockScreenPinView(state: context.state)
-                .activitySystemActionForegroundColor(Color(red: 0.478, green: 0.635, blue: 0.969))
                 .widgetURL(URL(string: "scratchbuf://open"))
         } dynamicIsland: { context in
             let state = context.state
-            let accent = Color(red: 0.478, green: 0.635, blue: 0.969)
-            let ghost = Color(red: 0.878, green: 0.686, blue: 0.408)
+            let accent = Color(red: 0.510, green: 0.667, blue: 1.0)
+            let ghost = Color(red: 0.984, green: 0.749, blue: 0.141)
 
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    HStack(spacing: 5) {
-                        Text("*scratch*")
-                            .font(.custom("IntelOneMono-Bold", size: 12))
-                            .foregroundStyle(accent)
-                        Text("L\(state.lineNumber)")
-                            .font(.custom("IntelOneMono-Medium", size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.leading, 4)
+                    Text("*scratch*")
+                        .font(.custom("IntelOneMono-Bold", size: 12, relativeTo: .caption))
+                        .foregroundStyle(accent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .padding(.leading, 4)
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
-                    Button(intent: DismissPinnedSnippetIntent()) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
+                    HStack(spacing: 6) {
+                        Text("L\(state.lineNumber)")
+                            .font(.custom("IntelOneMono-Medium", size: 10.5, relativeTo: .caption2))
                             .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 24)
-                            .background(Color.white.opacity(0.12), in: Circle())
-                            .contentShape(Circle())
+                            .lineLimit(1)
+
+                        Button(intent: DismissPinnedSnippetIntent()) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 24)
+                                .background(Color.white.opacity(0.14), in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss pinned line")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss pinned line")
                     .padding(.trailing, 4)
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(state.pinnedText)
-                            .font(.custom("IntelOneMono-Medium", size: 14))
+                            .font(.custom("IntelOneMono-Medium", size: 14, relativeTo: .subheadline))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
                             .truncationMode(.tail)
@@ -60,9 +63,9 @@ struct ScratchbufLiveActivity: Widget {
                                     state.didCopy ? "Copied" : "Copy",
                                     systemImage: state.didCopy ? "checkmark" : "doc.on.doc"
                                 )
-                                .font(.custom("IntelOneMono-Medium", size: 11))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
+                                .font(.custom("IntelOneMono-Medium", size: 11, relativeTo: .caption))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
                                 .background(
                                     (state.didCopy ? ghost.opacity(0.28) : accent.opacity(0.20)),
                                     in: Capsule()
@@ -80,18 +83,20 @@ struct ScratchbufLiveActivity: Widget {
                 }
             } compactLeading: {
                 Text("*")
-                    .font(.custom("IntelOneMono-Bold", size: 15))
+                    .font(.custom("IntelOneMono-Bold", size: 15, relativeTo: .subheadline))
                     .foregroundStyle(accent)
                     .padding(.leading, 3)
             } compactTrailing: {
-                Text(compactSnippet(state.pinnedText))
-                    .font(.custom("IntelOneMono-Medium", size: 11.5))
+                Text(state.pinnedText.trimmingCharacters(in: .whitespacesAndNewlines))
+                    .font(.custom("IntelOneMono-Medium", size: 11.5, relativeTo: .caption2))
                     .foregroundStyle(ghost)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 56, alignment: .trailing)
                     .padding(.trailing, 3)
             } minimal: {
                 Text("*")
-                    .font(.custom("IntelOneMono-Bold", size: 13))
+                    .font(.custom("IntelOneMono-Bold", size: 13, relativeTo: .caption))
                     .foregroundStyle(accent)
             }
             .widgetURL(URL(string: "scratchbuf://open"))
@@ -99,80 +104,92 @@ struct ScratchbufLiveActivity: Widget {
         }
         .supplementalActivityFamilies([.small])
     }
-
-    private func compactSnippet(_ text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.count <= 9 { return trimmed }
-        return String(trimmed.prefix(8)) + "…"
-    }
 }
 
 private struct ScratchbufLockScreenPinView: View {
     let state: ScratchbufPinAttributes.ContentState
     @Environment(\.activityFamily) private var activityFamily
+    @Environment(\.colorScheme) private var colorScheme
 
-    private let accent = Color(red: 0.478, green: 0.635, blue: 0.969)
-    private let ghost = Color(red: 0.878, green: 0.686, blue: 0.408)
+    private var accent: Color {
+        colorScheme == .dark
+            ? Color(red: 0.510, green: 0.667, blue: 1.0)
+            : Color(red: 0.114, green: 0.306, blue: 0.847)
+    }
+
+    private var ghost: Color {
+        colorScheme == .dark
+            ? Color(red: 0.984, green: 0.749, blue: 0.141)
+            : Color(red: 0.541, green: 0.263, blue: 0.0)
+    }
 
     var body: some View {
-        if activityFamily == .small {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("*scratch*")
-                    .font(.custom("IntelOneMono-Bold", size: 10.5))
-                    .foregroundStyle(accent)
-                Text(state.pinnedText)
-                    .font(.custom("IntelOneMono-Medium", size: 13))
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-        } else {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
+        Group {
+            if activityFamily == .small {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("*scratch*")
-                        .font(.custom("IntelOneMono-Bold", size: 12.5))
+                        .font(.custom("IntelOneMono-Bold", size: 10.5, relativeTo: .caption2))
                         .foregroundStyle(accent)
-                    Text("Line \(state.lineNumber)")
-                        .font(.custom("IntelOneMono-Regular", size: 11))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    Button(intent: DismissPinnedSnippetIntent()) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
+                    Text(state.pinnedText)
+                        .font(.custom("IntelOneMono-Medium", size: 13, relativeTo: .footnote))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("*scratch*")
+                            .font(.custom("IntelOneMono-Bold", size: 12.5, relativeTo: .caption))
+                            .foregroundStyle(accent)
+                        Text("Line \(state.lineNumber)")
+                            .font(.custom("IntelOneMono-Regular", size: 11, relativeTo: .caption2))
                             .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 24)
-                            .background(Color.primary.opacity(0.08), in: Circle())
+                        Spacer(minLength: 4)
+                        Button(intent: DismissPinnedSnippetIntent()) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.primary.opacity(0.10))
+                                    .frame(width: 26, height: 26)
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss pinned line")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss pinned line")
-                }
 
-                Text(state.pinnedText)
-                    .font(.custom("IntelOneMono-Medium", size: 15))
-                    .lineLimit(2)
+                    Text(state.pinnedText)
+                        .font(.custom("IntelOneMono-Medium", size: 15, relativeTo: .body))
+                        .lineLimit(2)
 
-                HStack {
-                    Button(intent: CopyPinnedSnippetIntent()) {
-                        Label(
-                            state.didCopy ? "Copied" : "Copy",
-                            systemImage: state.didCopy ? "checkmark" : "doc.on.doc"
-                        )
-                        .font(.custom("IntelOneMono-Medium", size: 11))
-                        .foregroundStyle(state.didCopy ? ghost : accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            (state.didCopy ? ghost.opacity(0.24) : accent.opacity(0.16)),
-                            in: Capsule()
-                        )
+                    HStack {
+                        Button(intent: CopyPinnedSnippetIntent()) {
+                            Label(
+                                state.didCopy ? "Copied" : "Copy",
+                                systemImage: state.didCopy ? "checkmark" : "doc.on.doc"
+                            )
+                            .font(.custom("IntelOneMono-Medium", size: 11.5, relativeTo: .caption))
+                            .foregroundStyle(state.didCopy ? ghost : accent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                (state.didCopy ? ghost.opacity(0.20) : accent.opacity(0.14)),
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        Spacer(minLength: 0)
                     }
-                    .buttonStyle(.plain)
-                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
         }
+        .activitySystemActionForegroundColor(accent)
     }
 }

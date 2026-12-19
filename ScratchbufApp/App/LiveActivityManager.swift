@@ -15,7 +15,9 @@ public final class LiveActivityManager {
 
     public var isPinned: Bool {
         #if canImport(ActivityKit)
-        return activeActivity != nil || !Activity<ScratchbufPinAttributes>.activities.isEmpty
+        return Activity<ScratchbufPinAttributes>.activities.contains {
+            $0.activityState == .active || $0.activityState == .stale
+        }
         #else
         return false
         #endif
@@ -40,7 +42,10 @@ public final class LiveActivityManager {
             didCopy: false
         )
         let content = ActivityContent(state: state, staleDate: nil)
-        if let existing = activeActivity ?? Activity<ScratchbufPinAttributes>.activities.first {
+        let existing = Activity<ScratchbufPinAttributes>.activities.first {
+            $0.activityState == .active || $0.activityState == .stale
+        }
+        if let existing {
             activeActivity = existing
             Task { await existing.update(content) }
             return true

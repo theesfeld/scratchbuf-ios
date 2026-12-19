@@ -54,15 +54,15 @@ public struct ArchivesSheet: View {
                                 )
                             } label: {
                                 VStack(alignment: .leading, spacing: 5) {
-                                    HStack {
-                                        Text(snapshot.reasonLabel)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(palette.accent)
-                                        Spacer()
+                                    LabeledContent {
                                         Text(formattedDate(snapshot.createdAt))
                                             .font(.caption2)
                                             .monospacedDigit()
                                             .foregroundStyle(palette.fgSecondary)
+                                    } label: {
+                                        Text(snapshot.reasonLabel)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(palette.accent)
                                     }
                                     Text(snapshot.previewExcerpt.isEmpty ? "(blank)" : snapshot.previewExcerpt)
                                         .font(.system(.footnote, design: .monospaced))
@@ -71,10 +71,11 @@ public struct ArchivesSheet: View {
                                     Text("\(snapshot.lineCount) lines · \(snapshot.wordCount) words · \(snapshot.charCount) chars")
                                         .font(.caption2)
                                         .monospacedDigit()
-                                        .foregroundStyle(palette.fgSyntaxDim)
+                                        .foregroundStyle(palette.fgSecondary)
                                 }
                                 .padding(.vertical, 3)
                             }
+                            .listRowBackground(palette.bgElevated)
                         }
                         .onDelete { offsets in
                             let ids = offsets.map { store.archiveStore.snapshots[$0].id }
@@ -85,6 +86,7 @@ public struct ArchivesSheet: View {
                             Button("Delete All Snapshots", role: .destructive) {
                                 showClearAllConfirm = true
                             }
+                            .listRowBackground(palette.bgElevated)
                         }
                     }
                     .scrollContentBackground(.hidden)
@@ -95,9 +97,6 @@ public struct ArchivesSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Close") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         haptics.subtleTap()
                         _ = store.saveArchiveSnapshot(
@@ -110,6 +109,10 @@ public struct ArchivesSheet: View {
                     }
                     .disabled(store.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityLabel("Save snapshot now")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
             .confirmationDialog("Delete all archive snapshots?", isPresented: $showClearAllConfirm, titleVisibility: .visible) {
@@ -128,11 +131,12 @@ public struct ArchivesSheet: View {
 private struct ArchiveDetailView: View {
     let snapshot: ScratchbufArchiveSnapshot
     let palette: ScratchbufPalette
-    let onRestore: () -> Void
-    let onDelete: () -> Void
+    let onRestore: @MainActor () -> Void
+    let onDelete: @MainActor () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
+    @State private var showDeleteConfirm = false
 
     var body: some View {
         ScrollView {
@@ -159,21 +163,28 @@ private struct ArchiveDetailView: View {
 
                 Spacer()
 
-                Button("Restore to *scratch*") {
+                Button("Restore") {
                     onRestore()
                 }
                 .buttonStyle(.borderedProminent)
+                .accessibilityLabel("Restore snapshot to *scratch*")
 
                 Spacer()
 
                 Button(role: .destructive) {
-                    onDelete()
-                    dismiss()
+                    showDeleteConfirm = true
                 } label: {
                     Image(systemName: "trash")
                 }
                 .accessibilityLabel("Delete snapshot")
             }
+        }
+        .confirmationDialog("Delete this snapshot?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+            Button("Delete Snapshot", role: .destructive) {
+                onDelete()
+                dismiss()
+            }
+            Button("Cancel", role: .cancel) {}
         }
     }
 }

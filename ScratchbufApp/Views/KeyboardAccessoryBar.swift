@@ -4,22 +4,42 @@
 #if canImport(UIKit)
 import UIKit
 
-/// Slim 44pt adaptive keyboard accessory bar.
+/// Slim 48pt adaptive keyboard accessory bar with 44pt+ HIG hit targets and native `UIPasteControl`.
 ///
 /// Single outer glass/matte surface with plain translucent inner pills (zero nested `.glassEffect`).
+/// Uses `UIPasteControl` so 1-tap plain-text pasting never triggers repeated iOS "Allow Paste" prompts.
 /// Org-Mode pills (`*`, checkbox, fold) appear strictly when `orgModeEnabled == true`.
 @MainActor
 public final class KeyboardAccessoryBar: UIInputView {
     public struct Callbacks {
-        public var onPaste: () -> Void
-        public var onInsertEquals: () -> Void
-        public var onInsertTab: () -> Void
-        public var onInsertOrgHeading: () -> Void
-        public var onInsertCheckbox: () -> Void
-        public var onCycleFold: () -> Void
-        public var onUndo: () -> Void
-        public var onRedo: () -> Void
-        public var onDismissKeyboard: () -> Void
+        public var onInsertEquals: @MainActor () -> Void
+        public var onInsertTab: @MainActor () -> Void
+        public var onInsertOrgHeading: @MainActor () -> Void
+        public var onInsertCheckbox: @MainActor () -> Void
+        public var onCycleFold: @MainActor () -> Void
+        public var onUndo: @MainActor () -> Void
+        public var onRedo: @MainActor () -> Void
+        public var onDismissKeyboard: @MainActor () -> Void
+
+        public init(
+            onInsertEquals: @escaping @MainActor () -> Void,
+            onInsertTab: @escaping @MainActor () -> Void,
+            onInsertOrgHeading: @escaping @MainActor () -> Void,
+            onInsertCheckbox: @escaping @MainActor () -> Void,
+            onCycleFold: @escaping @MainActor () -> Void,
+            onUndo: @escaping @MainActor () -> Void,
+            onRedo: @escaping @MainActor () -> Void,
+            onDismissKeyboard: @escaping @MainActor () -> Void
+        ) {
+            self.onInsertEquals = onInsertEquals
+            self.onInsertTab = onInsertTab
+            self.onInsertOrgHeading = onInsertOrgHeading
+            self.onInsertCheckbox = onInsertCheckbox
+            self.onCycleFold = onCycleFold
+            self.onUndo = onUndo
+            self.onRedo = onRedo
+            self.onDismissKeyboard = onDismissKeyboard
+        }
     }
 
     private let callbacks: Callbacks
@@ -29,7 +49,7 @@ public final class KeyboardAccessoryBar: UIInputView {
     private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
     private let topHairline = UIView()
 
-    private let pasteButton = UIButton(type: .system)
+    private var pasteControl: UIPasteControl
     private let equalsButton = UIButton(type: .system)
     private let tabButton = UIButton(type: .system)
     private let orgHeadingButton = UIButton(type: .system)
@@ -39,9 +59,21 @@ public final class KeyboardAccessoryBar: UIInputView {
     private let redoButton = UIButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
-    public init(callbacks: Callbacks) {
+    public weak var pasteTarget: (any UIPasteConfigurationSupporting)? {
+        didSet {
+            pasteControl.target = pasteTarget
+        }
+    }
+
+    public init(callbacks: Callbacks, pasteTarget: (any UIPasteConfigurationSupporting)? = nil) {
         self.callbacks = callbacks
-        super.init(frame: CGRect(x: 0, y: 0, width: 390, height: 46), inputViewStyle: .keyboard)
+        self.pasteTarget = pasteTarget
+        let pasteConfig = UIPasteControl.Configuration()
+        pasteConfig.displayMode = .iconAndLabel
+        pasteConfig.cornerStyle = .medium
+        self.pasteControl = UIPasteControl(configuration: pasteConfig)
+        self.pasteControl.target = pasteTarget
+        super.init(frame: CGRect(x: 0, y: 0, width: 390, height: 48), inputViewStyle: .keyboard)
         allowsSelfSizing = true
         setupHierarchy()
     }
@@ -52,7 +84,7 @@ public final class KeyboardAccessoryBar: UIInputView {
     }
 
     public override var intrinsicContentSize: CGSize {
-        CGSize(width: UIView.noIntrinsicMetric, height: 46)
+        CGSize(width: UIView.noIntrinsicMetric, height: 48)
     }
 
     private func setupHierarchy() {
@@ -64,31 +96,32 @@ public final class KeyboardAccessoryBar: UIInputView {
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.showsHorizontalScrollIndicator = false
-        scrollView.alwaysBounceHorizontal = false
+        scrollView.alwaysBounceHorizontal = true
         addSubview(scrollView)
 
         leftStack.axis = .horizontal
-        leftStack.spacing = 6
+        leftStack.spacing = 4
         leftStack.alignment = .center
         leftStack.translatesAutoresizingMaskIntoConstraints = false
         scrollView.addSubview(leftStack)
 
         rightStack.axis = .horizontal
-        rightStack.spacing = 4
+        rightStack.spacing = 0
         rightStack.alignment = .center
         rightStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(rightStack)
 
-        configurePill(pasteButton, title: "Paste", symbol: "doc.on.clipboard", accessibility: "Paste plain text") { [weak self] in
-            self?.callbacks.onPaste()
-        }
+        pasteControl.translatesAutoresizingMaskIntoConstraints = false
+        pasteControl.accessibilityLabel = "Paste plain text"
+        pasteControl.heightAnchor.constraint(equalToConstant: 36).isActive = true
+
         configurePill(equalsButton, title: "=", symbol: nil, accessibility: "Insert equals for inline math") { [weak self] in
             self?.callbacks.onInsertEquals()
         }
         configurePill(tabButton, title: nil, symbol: "arrow.right.to.line", accessibility: "Indent") { [weak self] in
             self?.callbacks.onInsertTab()
         }
-        configurePill(orgHeadingButton, title: "*", symbol: nil, accessibility: "Insert Org heading") { [weak self] in
+        configurePill(orgHeadingButton, title: "*", symbol: nil, accessibility: "Insert or promote Org heading") { [weak self] in
             self?.callbacks.onInsertOrgHeading()
         }
         configurePill(checkboxButton, title: nil, symbol: "checkmark.square", accessibility: "Insert or toggle checkbox") { [weak self] in
@@ -108,7 +141,8 @@ public final class KeyboardAccessoryBar: UIInputView {
             self?.callbacks.onDismissKeyboard()
         }
 
-        for btn in [pasteButton, equalsButton, tabButton, orgHeadingButton, checkboxButton, foldButton] {
+        leftStack.addArrangedSubview(pasteControl)
+        for btn in [equalsButton, tabButton, orgHeadingButton, checkboxButton, foldButton] {
             leftStack.addArrangedSubview(btn)
         }
         for btn in [undoButton, redoButton, dismissButton] {
@@ -126,17 +160,19 @@ public final class KeyboardAccessoryBar: UIInputView {
             topHairline.trailingAnchor.constraint(equalTo: trailingAnchor),
             topHairline.heightAnchor.constraint(equalToConstant: 0.5),
 
-            rightStack.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -8),
+            rightStack.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -4),
             rightStack.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             scrollView.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 8),
-            scrollView.trailingAnchor.constraint(equalTo: rightStack.leadingAnchor, constant: -8),
+            scrollView.trailingAnchor.constraint(equalTo: rightStack.leadingAnchor, constant: -4),
             scrollView.topAnchor.constraint(equalTo: topAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
             leftStack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
             leftStack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
-            leftStack.centerYAnchor.constraint(equalTo: scrollView.frameLayoutGuide.centerYAnchor),
+            leftStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
+            leftStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
+            scrollView.contentLayoutGuide.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor),
         ])
     }
 
@@ -145,38 +181,43 @@ public final class KeyboardAccessoryBar: UIInputView {
         title: String?,
         symbol: String?,
         accessibility: String,
-        action: @escaping () -> Void
+        action: @escaping @MainActor () -> Void
     ) {
         var config = UIButton.Configuration.plain()
         config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+        config.background.cornerRadius = 10
+        config.background.backgroundInsets = NSDirectionalEdgeInsets(top: 5, leading: 1, bottom: 5, trailing: 1)
         config.imagePadding = 4
         if let title {
-            config.title = title
+            let scaledFont = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
+                for: .monospacedSystemFont(ofSize: 14, weight: .semibold),
+                maximumPointSize: 19
+            )
+            var attr = AttributedString(title)
+            attr.uiKit.font = scaledFont
+            config.attributedTitle = attr
         }
         if let symbol {
             config.image = UIImage(
                 systemName: symbol,
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
             )
         }
         button.configuration = config
-        button.layer.cornerRadius = 10
-        button.layer.cornerCurve = .continuous
-        button.clipsToBounds = true
         button.accessibilityLabel = accessibility
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
-        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
+        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
     }
 
     private func configureIconButton(
         _ button: UIButton,
         symbol: String,
         accessibility: String,
-        action: @escaping () -> Void
+        action: @escaping @MainActor () -> Void
     ) {
         var config = UIButton.Configuration.plain()
-        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8)
+        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8)
         config.image = UIImage(
             systemName: symbol,
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
@@ -184,34 +225,49 @@ public final class KeyboardAccessoryBar: UIInputView {
         button.configuration = config
         button.accessibilityLabel = accessibility
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 38).isActive = true
-        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
+        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
     }
 
     public func applyStyle(
         palette: ScratchbufPalette,
         finish: ScratchbufGlassFinish,
         orgModeEnabled: Bool,
+        ghostMathEnabled: Bool,
         canUndo: Bool,
         canRedo: Bool
     ) {
         let isMatte = finish == .matte || UIAccessibility.isReduceTransparencyEnabled || palette.isHighContrast
         blurView.isHidden = isMatte
         if !isMatte {
-            blurView.effect = UIBlurEffect(style: palette.isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight)
+            let style: UIBlurEffect.Style
+            if finish == .clear {
+                style = palette.isDark ? .systemUltraThinMaterialDark : .systemUltraThinMaterialLight
+            } else {
+                style = palette.isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight
+            }
+            blurView.effect = UIBlurEffect(style: style)
         }
-        backgroundColor = isMatte ? palette.uiBgElevated : palette.uiBgCanvas.withAlphaComponent(0.35)
+        backgroundColor = isMatte ? palette.uiBgElevated : palette.uiBgCanvas.withAlphaComponent(finish == .clear ? 0.16 : 0.35)
         topHairline.backgroundColor = UIColor(palette.borderSubtle)
 
         orgHeadingButton.isHidden = !orgModeEnabled
         checkboxButton.isHidden = !orgModeEnabled
         foldButton.isHidden = !orgModeEnabled
 
-        let pillBG = palette.uiBgElevated.withAlphaComponent(isMatte ? 1.0 : 0.78)
-        for btn in [pasteButton, equalsButton, tabButton, orgHeadingButton, checkboxButton, foldButton] {
-            btn.backgroundColor = pillBG
-            btn.tintColor = (btn === equalsButton) ? palette.uiGhostFG : palette.uiFgPrimary
+        let pillBG = palette.uiBgElevated.withAlphaComponent(isMatte ? 1.0 : 0.80)
+        for btn in [equalsButton, tabButton, orgHeadingButton, checkboxButton, foldButton] {
+            var cfg = btn.configuration ?? UIButton.Configuration.plain()
+            cfg.background.backgroundColor = pillBG
+            cfg.baseForegroundColor = (btn === equalsButton && ghostMathEnabled)
+                ? palette.uiGhostFG
+                : palette.uiFgPrimary
+            btn.configuration = cfg
         }
+
+        // Update UIPasteControl theme colors cleanly
+        pasteControl.tintColor = palette.uiFgPrimary
+        overrideUserInterfaceStyle = palette.isDark ? .dark : .light
 
         undoButton.tintColor = palette.uiFgPrimary
         redoButton.tintColor = palette.uiFgPrimary

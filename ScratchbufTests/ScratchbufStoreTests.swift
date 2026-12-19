@@ -60,8 +60,8 @@ struct ScratchbufStoreTests {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         store.updateBufferText("☕️ 12 * 4=", preferences: prefs)
-        #expect(store.analysis.mathGhosts.count == 1)
-        let ghost = store.analysis.mathGhosts[0]
+        #expect(store.analysis.ghosts.count == 1)
+        let ghost = store.analysis.ghosts[0]
         let newCaret = store.commitGhost(ghost, appendNewline: true, preferences: prefs)
 
         #expect(store.bufferText == "☕️ 12 * 4= 48\n")
@@ -103,6 +103,18 @@ struct ScratchbufStoreTests {
         #expect(store.hiddenOrgLines(preferences: prefs).isEmpty)
     }
 
+    @Test("VisibleProjection never aliases hidden Org lines onto adjacent visible lines")
+    func visibleProjectionRespectsStrictBoundaries() {
+        let raw = "* A\nHidden 1\nHidden 2\n* B\n"
+        let proj = VisibleProjection.build(rawText: raw, hiddenLines: Set([1, 2]))
+        #expect(proj.visibleText == "* A\n* B\n")
+        // Start of hidden line 1 (offset 4) must NOT map to a visible point
+        #expect(proj.rawToVisible(4, isEndBound: false) == nil)
+        // Start of visible "* B\n" in visibleText is offset 4; must map to raw start of "* B\n" (22), NOT hidden line 1 (4)!
+        let rawOffsetForB = (raw as NSString).range(of: "* B").location
+        #expect(proj.visibleToRawOffset(4) == rawOffsetForB)
+    }
+
     @Test("Defaults to local-only persistence with iCloud/Files sync OFF, Markdown ON, Org-Mode OFF")
     func verifiesLockedProductDefaults() {
         let (store, prefs, dir) = makeIsolatedStore()
@@ -111,7 +123,6 @@ struct ScratchbufStoreTests {
         #expect(prefs.markdownEnabled == true)
         #expect(prefs.orgModeEnabled == false)
         #expect(prefs.ghostMathEnabled == true)
-        #expect(prefs.stripRichHTMLOnPaste == true)
         #expect(prefs.icloudSyncEnabled == false)
 
         store.updateBufferText("Local persistent note", preferences: prefs)

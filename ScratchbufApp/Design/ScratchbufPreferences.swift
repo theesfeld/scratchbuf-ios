@@ -11,7 +11,6 @@ import SwiftUI
 /// - `markdownEnabled == true` (default ON)
 /// - `orgModeEnabled == false` (default OFF)
 /// - `ghostMathEnabled == true` (default ON, Amber Yellow)
-/// - `stripRichHTMLOnPaste == true` (default ON)
 /// - `icloudSyncEnabled == false` (default OFF — local-only persistent buffer by default)
 @Observable
 @MainActor
@@ -54,9 +53,6 @@ public final class ScratchbufPreferences {
     public var matchIconToTheme: Bool {
         didSet { defaults.set(matchIconToTheme, forKey: Keys.matchIconToTheme) }
     }
-    public var stripRichHTMLOnPaste: Bool {
-        didSet { defaults.set(stripRichHTMLOnPaste, forKey: Keys.stripRichHTMLOnPaste) }
-    }
     public var hapticsEnabled: Bool {
         didSet { defaults.set(hapticsEnabled, forKey: Keys.hapticsEnabled) }
     }
@@ -80,7 +76,6 @@ public final class ScratchbufPreferences {
         static let fontSize = "scratchbuf.fontSize"
         static let lineSpacing = "scratchbuf.lineSpacing"
         static let matchIconToTheme = "scratchbuf.matchIconToTheme"
-        static let stripRichHTMLOnPaste = "scratchbuf.stripRichHTMLOnPaste"
         static let hapticsEnabled = "scratchbuf.hapticsEnabled"
         static let keyAcoustics = "scratchbuf.keyAcoustics"
         static let icloudSyncEnabled = "scratchbuf.icloudSyncEnabled"
@@ -101,7 +96,6 @@ public final class ScratchbufPreferences {
         self.fontSize = (13.0...24.0).contains(savedSize) ? savedSize : 16.0
         self.lineSpacing = (defaults.string(forKey: Keys.lineSpacing)).flatMap(ScratchbufLineSpacing.init(rawValue:)) ?? .standard
         self.matchIconToTheme = defaults.object(forKey: Keys.matchIconToTheme) as? Bool ?? false
-        self.stripRichHTMLOnPaste = defaults.object(forKey: Keys.stripRichHTMLOnPaste) as? Bool ?? true
         self.hapticsEnabled = defaults.object(forKey: Keys.hapticsEnabled) as? Bool ?? true
         self.keyAcoustics = (defaults.string(forKey: Keys.keyAcoustics)).flatMap(ScratchbufKeyAcoustics.init(rawValue:)) ?? .off
         self.icloudSyncEnabled = defaults.object(forKey: Keys.icloudSyncEnabled) as? Bool ?? false

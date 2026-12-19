@@ -8,12 +8,20 @@ public struct SettingsSheet: View {
     @Bindable var preferences: ScratchbufPreferences
     let haptics: HapticsEngine
     let palette: ScratchbufPalette
-    let onOpenArchives: () -> Void
-    let onLinkSyncFile: () -> Void
+    let onOpenArchives: @MainActor () -> Void
+    let onLinkSyncFile: @MainActor () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    private let themeColumns = [GridItem(.adaptive(minimum: 100), spacing: 10)]
+    private var themeColumns: [GridItem] {
+        let minWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 160 : 104
+        return [GridItem(.adaptive(minimum: minWidth), spacing: 10)]
+    }
+
+    private var isLightThemeSelected: Bool {
+        preferences.themeID == .daylight || preferences.themeID == .solarizedLight
+    }
 
     public var body: some View {
         NavigationStack {
@@ -21,8 +29,13 @@ public struct SettingsSheet: View {
                 // Section 1: Writing Modes
                 Section {
                     Toggle("Markdown Formatting", isOn: $preferences.markdownEnabled)
-                    Toggle("Org-Mode (Folding & Task States)", isOn: $preferences.orgModeEnabled)
+                        .listRowBackground(palette.bgElevated)
+
+                    Toggle("Org-Mode (Folding & Tasks)", isOn: $preferences.orgModeEnabled)
+                        .listRowBackground(palette.bgElevated)
+
                     Toggle("Inline '=' Ghost Math", isOn: $preferences.ghostMathEnabled)
+                        .listRowBackground(palette.bgElevated)
 
                     if preferences.ghostMathEnabled {
                         Picker("Ghost Answer Color", selection: $preferences.ghostColor) {
@@ -30,17 +43,21 @@ public struct SettingsSheet: View {
                                 Text(color.displayName).tag(color)
                             }
                         }
-                        Picker("Thousands Grouping", selection: $preferences.thousandsSep) {
-                            ForEach(ScratchbufThousandsSep.allCases) { sep in
-                                Text(sep.displayName).tag(sep)
+                        .listRowBackground(palette.bgElevated)
+
+                        adaptiveChoiceRow(title: "Thousands Grouping") {
+                            Picker("Thousands Grouping", selection: $preferences.thousandsSep) {
+                                ForEach(ScratchbufThousandsSep.allCases) { sep in
+                                    Text(sep.displayName).tag(sep)
+                                }
                             }
                         }
-                        .pickerStyle(.segmented)
+                        .listRowBackground(palette.bgElevated)
                     }
                 } header: {
                     Text("Writing Modes")
                 } footer: {
-                    Text("Markdown is on by default for subtle plain-text styling. Turn Org-Mode on to unlock * heading folding, Collapse/Expand All, and task checkboxes. Offline currency reference rates snapshot: \(ScratchbufBranding.offlineFXDate).")
+                    Text("Markdown is on by default for subtle plain-text styling. Turn Org-Mode on to unlock * heading folding, Collapse/Expand All, and task checkboxes. Offline currency reference rates: \(ScratchbufBranding.offlineFXDate).")
                 }
 
                 // Section 2: Appearance & Typography
@@ -51,92 +68,109 @@ public struct SettingsSheet: View {
                         }
                     }
                     .padding(.vertical, 6)
+                    .listRowBackground(palette.bgElevated)
 
-                    Toggle("Pure-Black OLED Mode", isOn: $preferences.oledBlack)
+                    if !isLightThemeSelected {
+                        Toggle("Pure-Black OLED Mode", isOn: $preferences.oledBlack)
+                            .listRowBackground(palette.bgElevated)
+                    }
 
-                    Picker("Liquid Glass Finish", selection: $preferences.glassFinish) {
-                        ForEach(ScratchbufGlassFinish.allCases) { finish in
-                            Text(finish.displayName).tag(finish)
+                    adaptiveChoiceRow(title: "Liquid Glass Finish") {
+                        Picker("Liquid Glass Finish", selection: $preferences.glassFinish) {
+                            ForEach(ScratchbufGlassFinish.allCases) { finish in
+                                Text(finish.displayName).tag(finish)
+                            }
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .listRowBackground(palette.bgElevated)
 
                     Picker("Font", selection: $preferences.fontChoice) {
                         ForEach(ScratchbufFontChoice.allCases) { font in
                             Text(font.displayName).tag(font)
                         }
                     }
+                    .listRowBackground(palette.bgElevated)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Font Size")
-                            Spacer()
+                        LabeledContent("Font Size") {
                             Text("\(Int(preferences.fontSize)) pt")
                                 .monospacedDigit()
                                 .foregroundStyle(palette.fgSecondary)
                         }
                         Slider(value: $preferences.fontSize, in: 13...24, step: 1)
                     }
+                    .listRowBackground(palette.bgElevated)
 
-                    Picker("Line Spacing", selection: $preferences.lineSpacing) {
-                        ForEach(ScratchbufLineSpacing.allCases) { sp in
-                            Text(sp.displayName).tag(sp)
+                    adaptiveChoiceRow(title: "Line Spacing") {
+                        Picker("Line Spacing", selection: $preferences.lineSpacing) {
+                            ForEach(ScratchbufLineSpacing.allCases) { sp in
+                                Text(sp.displayName).tag(sp)
+                            }
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .listRowBackground(palette.bgElevated)
 
                     Toggle("Match App Icon to Theme", isOn: $preferences.matchIconToTheme)
+                        .listRowBackground(palette.bgElevated)
                 }
 
-                // Section 3: Pasting, Feedback & Sync
+                // Section 3: Feedback, Storage & Optional Sync
                 Section {
-                    Toggle("Strip Rich HTML on Paste", isOn: $preferences.stripRichHTMLOnPaste)
                     Toggle("Haptic Feedback", isOn: $preferences.hapticsEnabled)
+                        .listRowBackground(palette.bgElevated)
 
-                    Picker("Key Acoustics", selection: $preferences.keyAcoustics) {
-                        ForEach(ScratchbufKeyAcoustics.allCases) { style in
-                            Text(style.displayName).tag(style)
+                    adaptiveChoiceRow(title: "Action Acoustics") {
+                        Picker("Action Acoustics", selection: $preferences.keyAcoustics) {
+                            ForEach(ScratchbufKeyAcoustics.allCases) { style in
+                                Text(style.displayName).tag(style)
+                            }
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .listRowBackground(palette.bgElevated)
 
                     Toggle("iCloud / Files Sync", isOn: $preferences.icloudSyncEnabled)
+                        .listRowBackground(palette.bgElevated)
 
                     if preferences.icloudSyncEnabled {
                         Button {
                             onLinkSyncFile()
                         } label: {
-                            HStack {
-                                Label("Linked Sync File", systemImage: "icloud")
-                                Spacer()
+                            LabeledContent {
                                 Text(store.syncState.linkedFilename ?? "Choose File…")
                                     .foregroundStyle(palette.fgSecondary)
+                            } label: {
+                                Label("Linked Sync File", systemImage: "icloud")
                             }
                         }
+                        .listRowBackground(palette.bgElevated)
 
                         if store.syncState.status == .active || store.syncState.status == .conflictResolved {
                             Button("Sync Now") {
                                 store.syncWithLinkedFile(preferences: preferences)
                             }
+                            .listRowBackground(palette.bgElevated)
+
                             Button("Unlink Sync File", role: .destructive) {
                                 store.unlinkSyncFile()
                             }
+                            .listRowBackground(palette.bgElevated)
                         }
                     }
 
                     Button {
                         onOpenArchives()
                     } label: {
-                        HStack {
-                            Label("Archive Snapshots", systemImage: "archivebox")
-                            Spacer()
+                        LabeledContent {
                             Text("\(store.archiveStore.snapshots.count) / \(ScratchbufBranding.maxArchives)")
                                 .monospacedDigit()
                                 .foregroundStyle(palette.fgSecondary)
+                        } label: {
+                            Label("Archive Snapshots", systemImage: "archivebox")
                         }
                     }
+                    .listRowBackground(palette.bgElevated)
                 } header: {
-                    Text("Pasting, Storage & Sync")
+                    Text("Storage, Sync & Feedback")
                 } footer: {
                     Text("iCloud / Files Sync is off by default — *scratch* is stored locally on this device and always persists across launches. Turn sync on to link a .txt, .md, or .org file in iCloud Drive or Files.")
                 }
@@ -147,7 +181,7 @@ public struct SettingsSheet: View {
                         CopyleftNoticeRow(font: .caption2, color: palette.fgSecondary)
                         Text(ScratchbufBranding.licenseName)
                             .font(.caption2)
-                            .foregroundStyle(palette.fgSyntaxDim)
+                            .foregroundStyle(palette.fgSecondary)
                     }
                     .frame(maxWidth: .infinity)
                     .listRowBackground(Color.clear)
@@ -158,10 +192,29 @@ public struct SettingsSheet: View {
             .navigationTitle("Appearance & Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Close") { dismiss() }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func adaptiveChoiceRow<Content: View>(title: String, @ViewBuilder picker: () -> Content) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            picker()
+                .pickerStyle(.menu)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundStyle(palette.fgPrimary)
+                picker()
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+            }
+            .padding(.vertical, 2)
         }
     }
 
@@ -187,13 +240,15 @@ public struct SettingsSheet: View {
                     .font(.system(.caption2, design: .monospaced, weight: .semibold))
                     .foregroundStyle(swatch.ghost)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Text(theme.displayName)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(swatch.fg)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.85)
             }
             .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(swatch.bg)

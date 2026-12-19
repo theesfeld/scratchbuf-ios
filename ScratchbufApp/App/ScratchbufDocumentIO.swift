@@ -493,12 +493,16 @@ public struct ScratchbufDocumentIO: Sendable {
         return (data.base64EncodedString(), values?.isUbiquitousItem ?? false)
     }
 
-    public func resolveBookmark(base64: String) throws -> URL {
+    public func resolveBookmark(base64: String) throws -> (url: URL, refreshedBookmark: String?) {
         guard let data = Data(base64Encoded: base64) else {
             throw ScratchbufIOError.bookmarkUnresolvable
         }
         var stale = false
         let url = try URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
-        return url
+        var refreshed: String?
+        if stale, let fresh = try? makeBookmark(for: url) {
+            refreshed = fresh.base64
+        }
+        return (url, refreshed)
     }
 }

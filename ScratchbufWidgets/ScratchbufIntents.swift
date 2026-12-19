@@ -61,9 +61,7 @@ public struct AppendToScratchIntent: AppIntent {
         Summary("Append \(\.$text) to *scratch*")
     }
 
-    public init() {
-        self.text = ""
-    }
+    public init() {}
 
     public init(text: String) {
         self.text = text
@@ -185,40 +183,31 @@ public struct DismissPinnedSnippetIntent: LiveActivityIntent {
         for activity in Activity<ScratchbufPinAttributes>.activities {
             await activity.end(nil, dismissalPolicy: .immediate)
         }
+        if let snap = ScratchbufKeychainStore.loadSnapshot(), snap.pinnedLine != nil {
+            let cleared = ScratchbufKeychainStore.loadSnapshot().map {
+                ScratchbufKeychainSnapshot(
+                    bufferSHA256: $0.bufferSHA256,
+                    bufferRevision: $0.bufferRevision,
+                    topLines: $0.topLines,
+                    pinnedLine: nil,
+                    pinnedLineIndex: nil,
+                    pinnedAt: nil,
+                    themeID: $0.themeID,
+                    oledBlack: $0.oledBlack,
+                    totalLines: $0.totalLines,
+                    totalWords: $0.totalWords,
+                    totalChars: $0.totalChars,
+                    isTruncated: $0.isTruncated,
+                    markdownEnabled: $0.markdownEnabled,
+                    orgModeEnabled: $0.orgModeEnabled,
+                    lastDrainedAppendIDs: $0.lastDrainedAppendIDs
+                )
+            }
+            if let cleared {
+                ScratchbufKeychainStore.saveSnapshot(cleared)
+            }
+            WidgetCenter.shared.reloadAllTimelines()
+        }
         return .result()
-    }
-}
-
-// MARK: - Siri App Shortcuts Provider
-
-public struct ScratchbufAppShortcuts: AppShortcutsProvider {
-    public static var appShortcuts: [AppShortcut] {
-        AppShortcut(
-            intent: OpenScratchIntent(),
-            phrases: [
-                "Open \(.applicationName)",
-                "Open my scratch buffer in \(.applicationName)",
-            ],
-            shortTitle: "Open *scratch*",
-            systemImageName: "asterisk"
-        )
-        AppShortcut(
-            intent: AppendToScratchIntent(),
-            phrases: [
-                "Append to \(.applicationName)",
-                "Add a note to \(.applicationName)",
-            ],
-            shortTitle: "Append to *scratch*",
-            systemImageName: "plus.square.on.square"
-        )
-        AppShortcut(
-            intent: ReadScratchIntent(),
-            phrases: [
-                "Read \(.applicationName)",
-                "What's in \(.applicationName)",
-            ],
-            shortTitle: "Read *scratch*",
-            systemImageName: "text.alignleft"
-        )
     }
 }

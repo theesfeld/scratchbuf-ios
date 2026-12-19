@@ -15,13 +15,14 @@ final class ShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .clear
+        preferredContentSize = CGSize(width: 420, height: 340)
 
         let sheet = ShareAppendSheet(
             loadContent: { [weak self] in
                 await self?.extractSharedPayload() ?? SharedPayload(text: "", url: nil, title: nil, kind: .plainText, uti: nil)
             },
             onAppend: { [weak self] finalText, payload in
-                guard let self else { return }
+                guard let self else { return false }
                 let item = PendingAppendItem(
                     sourceTarget: .shareExtension,
                     contentKind: payload.kind,
@@ -30,9 +31,12 @@ final class ShareViewController: UIViewController {
                     sourceTitle: payload.title,
                     sourceUTI: payload.uti
                 )
-                _ = ScratchbufKeychainStore.enqueueAppend(item)
+                guard ScratchbufKeychainStore.enqueueAppend(item) else {
+                    return false
+                }
                 WidgetCenter.shared.reloadAllTimelines()
                 self.extensionContext?.completeRequest(returningItems: nil)
+                return true
             },
             onCancel: { [weak self] in
                 self?.extensionContext?.cancelRequest(
@@ -129,6 +133,10 @@ final class ShareViewController: UIViewController {
                     continuation.resume(returning: url)
                 } else if let str = item as? String, let url = URL(string: str) {
                     continuation.resume(returning: url)
+                } else if let data = item as? Data,
+                          let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          let url = URL(string: str) {
+                    continuation.resume(returning: url)
                 } else {
                     continuation.resume(returning: nil)
                 }
@@ -143,6 +151,8 @@ final class ShareViewController: UIViewController {
                     continuation.resume(returning: str)
                 } else if let attr = item as? NSAttributedString {
                     continuation.resume(returning: attr.string)
+                } else if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
+                    continuation.resume(returning: str)
                 } else {
                     continuation.resume(returning: nil)
                 }
@@ -160,13 +170,14 @@ private struct SharedPayload: Sendable {
 }
 
 private struct ShareAppendSheet: View {
-    let loadContent: () async -> SharedPayload
-    let onAppend: (String, SharedPayload) -> Void
-    let onCancel: () -> Void
+    let loadContent: @MainActor () async -> SharedPayload
+    let onAppend: @MainActor (String, SharedPayload) -> Bool
+    let onCancel: @MainActor () -> Void
 
     @State private var text: String = ""
     @State private var payload = SharedPayload(text: "", url: nil, title: nil, kind: .plainText, uti: nil)
     @State private var isLoaded = false
+    @State private var saveError = false
 
     var body: some View {
         NavigationStack {
@@ -177,14 +188,20 @@ private struct ShareAppendSheet: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
 
+                if saveError {
+                    Text("Could not queue text right now. Please try again.")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 16)
+                }
+
                 TextEditor(text: $text)
-                    .font(.custom("IntelOneMono-Regular", size: 15))
+                    .font(.custom("IntelOneMono-Regular", size: 15, relativeTo: .body))
                     .scrollContentBackground(.hidden)
                     .padding(12)
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
                     .padding(.horizontal, 16)
-
-                Spacer(minLength: 0)
+                    .padding(.bottom, 16)
             }
             .navigationTitle("Append to *scratch*")
             .navigationBarTitleDisplayMode(.inline)
@@ -194,7 +211,7 @@ private struct ShareAppendSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Append") {
-                        onAppend(text, payload)
+                        saveError = !onAppend(text, payload)
                     }
                     .fontWeight(.semibold)
                     .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

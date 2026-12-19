@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// COPYLEFT 2027 william@theesfeld.net — scratchbuf for iOS & iPadOS
+
+import AppIntents
+
+/// App-only Siri & Shortcuts registration (kept out of Widget extension to satisfy `appintentsmetadataprocessor`).
+public struct ScratchbufAppShortcuts: AppShortcutsProvider {
+    public static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: OpenScratchIntent(),
+            phrases: [
+                "Open \(.applicationName)",
+                "Open my scratch buffer in \(.applicationName)",
+            ],
+            shortTitle: "Open *scratch*",
+            systemImageName: "asterisk"
+        )
+        AppShortcut(
+            intent: AppendToScratchIntent(),
+            phrases: [
+                "Append to \(.applicationName)",
+                "Add a note to \(.applicationName)",
+            ],
+            shortTitle: "Append to *scratch*",
+            systemImageName: "plus.square.on.square"
+        )
+        AppShortcut(
+            intent: ReadScratchIntent(),
+            phrases: [
+                "Read \(.applicationName)",
+                "What's in \(.applicationName)",
+            ],
+            shortTitle: "Read *scratch*",
+            systemImageName: "text.alignleft"
+        )
+    }
+}

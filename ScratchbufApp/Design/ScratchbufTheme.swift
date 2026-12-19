@@ -31,7 +31,7 @@ public struct CopyleftNoticeRow: View {
     }
 
     public var body: some View {
-        HStack(spacing: 4) {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
             CopyleftSymbol()
             Text(ScratchbufBranding.copyleftNoticeText)
         }
@@ -69,9 +69,9 @@ public enum ScratchbufFontChoice: String, CaseIterable, Identifiable, Codable, S
             let name: String
             if italic {
                 name = "IntelOneMono-Italic"
-            } else if weight >= .bold {
+            } else if weight.rawValue >= UIFont.Weight.bold.rawValue {
                 name = "IntelOneMono-Bold"
-            } else if weight >= .medium {
+            } else if weight.rawValue >= UIFont.Weight.medium.rawValue {
                 name = "IntelOneMono-Medium"
             } else {
                 name = "IntelOneMono-Regular"
@@ -268,7 +268,8 @@ public struct ScratchbufPalette: Sendable {
         let border = (dark && oledBlack)
             ? Color.white.opacity(isHC ? 0.32 : 0.14)
             : Color(hex: spec.border).opacity(isHC ? 0.95 : 0.65)
-        let accent = Color(hex: spec.accent)
+        let accentHex = isHC ? spec.accentHC : spec.accent
+        let accent = Color(hex: accentHex)
 
         // Polarity-adapted WCAG AA/AAA ghost colors (never low-contrast bright yellow on light paper)
         let (gFG, gBG, gBorder): (Color, Color, Color) = switch ghostColor {
@@ -276,25 +277,25 @@ public struct ScratchbufPalette: Sendable {
             if dark {
                 (Color(hex: 0xFBBF24), Color(hex: 0xFBBF24).opacity(0.14), Color(hex: 0xFBBF24).opacity(0.38))
             } else {
-                let ink = Color(hex: isHC ? 0x783C00 : 0x9A4D00)
-                (ink, Color(hex: 0xF59E0B).opacity(0.14), Color(hex: 0xB45309).opacity(0.34))
+                let ink = Color(hex: isHC ? 0x6E3500 : 0x8A4300)
+                (ink, Color(hex: 0xF59E0B).opacity(0.14), Color(hex: 0xB45309).opacity(0.36))
             }
         case .emerald:
             if dark {
                 (Color(hex: 0x34D399), Color(hex: 0x34D399).opacity(0.14), Color(hex: 0x34D399).opacity(0.36))
             } else {
-                let ink = Color(hex: isHC ? 0x03543A : 0x04704E)
-                (ink, Color(hex: 0x10B981).opacity(0.13), Color(hex: 0x047857).opacity(0.34))
+                let ink = Color(hex: isHC ? 0x024A33 : 0x046546)
+                (ink, Color(hex: 0x10B981).opacity(0.13), Color(hex: 0x047857).opacity(0.36))
             }
         case .cyan:
             if dark {
                 (Color(hex: 0x38BDF8), Color(hex: 0x38BDF8).opacity(0.14), Color(hex: 0x38BDF8).opacity(0.36))
             } else {
-                let ink = Color(hex: isHC ? 0x024E6B : 0x03668C)
-                (ink, Color(hex: 0x0EA5E9).opacity(0.13), Color(hex: 0x0369A1).opacity(0.34))
+                let ink = Color(hex: isHC ? 0x024560 : 0x035B7D)
+                (ink, Color(hex: 0x0EA5E9).opacity(0.13), Color(hex: 0x0369A1).opacity(0.36))
             }
         case .accent:
-            (accent, accent.opacity(dark ? 0.16 : 0.12), accent.opacity(0.38))
+            (accent, accent.opacity(dark ? 0.16 : 0.12), accent.opacity(0.42))
         }
 
         return ScratchbufPalette(
@@ -305,20 +306,20 @@ public struct ScratchbufPalette: Sendable {
             bgCodePill: codePill,
             borderSubtle: border,
             fgPrimary: Color(hex: spec.fgPrimary),
-            fgSecondary: Color(hex: spec.fgSecondary),
+            fgSecondary: Color(hex: isHC ? spec.fgPrimary : spec.fgSecondary),
             fgSyntaxDim: Color(hex: isHC ? spec.fgSecondary : spec.fgSyntaxDim),
             accent: accent,
-            link: Color(hex: dark ? 0x7AA2F7 : 0x1D56B8),
-            codeInk: Color(hex: dark ? 0xBB9AF7 : 0x6D28D9),
-            checkboxDone: Color(hex: dark ? 0x34D399 : 0x047857),
-            orgTodoFG: Color(hex: dark ? 0xFB7185 : 0xB91C1C),
+            link: Color(hex: dark ? (isHC ? 0x99C0FF : 0x7EB2FF) : (isHC ? 0x0F3F99 : 0x1A4FA8)),
+            codeInk: Color(hex: dark ? (isHC ? 0xDEC9FF : 0xCAA9FF) : (isHC ? 0x4C1D95 : 0x5B21B6)),
+            checkboxDone: Color(hex: dark ? 0x4ADE80 : 0x046C4E),
+            orgTodoFG: Color(hex: dark ? (isHC ? 0xFFB3C1 : 0xFF91A4) : (isHC ? 0x8F1111 : 0xA81616)),
             orgTodoBG: Color(hex: dark ? 0xFB7185 : 0xDC2626).opacity(dark ? 0.16 : 0.11),
-            orgDoneFG: Color(hex: dark ? 0x34D399 : 0x04704E),
+            orgDoneFG: Color(hex: dark ? (isHC ? 0x6EE7B7 : 0x4ADE80) : (isHC ? 0x024A33 : 0x046546)),
             orgDoneBG: Color(hex: dark ? 0x34D399 : 0x10B981).opacity(dark ? 0.15 : 0.12),
             ghostFG: gFG,
             ghostBG: gBG,
             ghostBorder: gBorder,
-            danger: Color(hex: dark ? 0xF87171 : 0xB91C1C)
+            danger: Color(hex: dark ? (isHC ? 0xFCA5A5 : 0xFF8B8B) : (isHC ? 0x8F1111 : 0xA81616))
         )
     }
 
@@ -344,25 +345,26 @@ private struct ThemeRawSpec {
     let fgSecondary: UInt32
     let fgSyntaxDim: UInt32
     let accent: UInt32
+    let accentHC: UInt32
 
     static func spec(for theme: ScratchbufThemeID) -> ThemeRawSpec {
         switch theme {
         case .auto, .tokyoNight:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x16161E, bgElevated: 0x1F202E, bgCodePill: 0x24283B, border: 0x3B4261, fgPrimary: 0xE4E8F5, fgSecondary: 0x9CA3BA, fgSyntaxDim: 0x7A829E, accent: 0x7AA2F7)
+            ThemeRawSpec(isDark: true, bgCanvas: 0x16161E, bgElevated: 0x1F202E, bgCodePill: 0x24283B, border: 0x3B4261, fgPrimary: 0xE4E8F5, fgSecondary: 0xA6AEC7, fgSyntaxDim: 0x8E97B4, accent: 0x82AAFF, accentHC: 0xA8C5FF)
         case .daylight:
-            ThemeRawSpec(isDark: false, bgCanvas: 0xFAF9F5, bgElevated: 0xF1EFE8, bgCodePill: 0xEAE6DC, border: 0xD6D3CB, fgPrimary: 0x1C1D22, fgSecondary: 0x565A69, fgSyntaxDim: 0x666B7A, accent: 0x2563EB)
+            ThemeRawSpec(isDark: false, bgCanvas: 0xFAF9F5, bgElevated: 0xF1EFE8, bgCodePill: 0xEAE6DC, border: 0xD6D3CB, fgPrimary: 0x1C1D22, fgSecondary: 0x4E5260, fgSyntaxDim: 0x575B6B, accent: 0x1D4ED8, accentHC: 0x153BA8)
         case .catppuccin:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x1E1E2E, bgElevated: 0x28283D, bgCodePill: 0x313244, border: 0x45475A, fgPrimary: 0xCDD6F4, fgSecondary: 0xA6ADC8, fgSyntaxDim: 0x7F849C, accent: 0x89B4FA)
+            ThemeRawSpec(isDark: true, bgCanvas: 0x1E1E2E, bgElevated: 0x28283D, bgCodePill: 0x313244, border: 0x45475A, fgPrimary: 0xCDD6F4, fgSecondary: 0xB4BBE0, fgSyntaxDim: 0x99A0BE, accent: 0x89B4FA, accentHC: 0xB0CEFF)
         case .gruvbox:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x282828, bgElevated: 0x32302F, bgCodePill: 0x3C3836, border: 0x504945, fgPrimary: 0xEBDBB2, fgSecondary: 0xBDAE93, fgSyntaxDim: 0x928374, accent: 0x83A598)
+            ThemeRawSpec(isDark: true, bgCanvas: 0x282828, bgElevated: 0x32302F, bgCodePill: 0x3C3836, border: 0x504945, fgPrimary: 0xEBDBB2, fgSecondary: 0xC9BA9E, fgSyntaxDim: 0xAE9F8E, accent: 0x9AC1B2, accentHC: 0xB8DDD0)
         case .nord:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x2E3440, bgElevated: 0x353C4A, bgCodePill: 0x3B4252, border: 0x4C566A, fgPrimary: 0xECEFF4, fgSecondary: 0xD8DEE9, fgSyntaxDim: 0x8896AE, accent: 0x88C0D0)
+            ThemeRawSpec(isDark: true, bgCanvas: 0x2E3440, bgElevated: 0x353C4A, bgCodePill: 0x3B4252, border: 0x4C566A, fgPrimary: 0xECEFF4, fgSecondary: 0xD8DEE9, fgSyntaxDim: 0xA8B5C9, accent: 0x98D2E3, accentHC: 0xB9E6F4)
         case .dracula:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x282A36, bgElevated: 0x313444, bgCodePill: 0x383B4D, border: 0x44475A, fgPrimary: 0xF8F8F2, fgSecondary: 0xBFBFD6, fgSyntaxDim: 0x818FC0, accent: 0xBD93F9)
+            ThemeRawSpec(isDark: true, bgCanvas: 0x282A36, bgElevated: 0x313444, bgCodePill: 0x383B4D, border: 0x44475A, fgPrimary: 0xF8F8F2, fgSecondary: 0xC8C8DF, fgSyntaxDim: 0xA2AED8, accent: 0xC7A2FF, accentHC: 0xDCC2FF)
         case .solarizedDark:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x002B36, bgElevated: 0x073642, bgCodePill: 0x0B414F, border: 0x194B57, fgPrimary: 0xEAE6D9, fgSecondary: 0x93A1A1, fgSyntaxDim: 0x6E858C, accent: 0x268BD2)
+            ThemeRawSpec(isDark: true, bgCanvas: 0x002B36, bgElevated: 0x073642, bgCodePill: 0x0B414F, border: 0x194B57, fgPrimary: 0xEAE6D9, fgSecondary: 0xA6B5B5, fgSyntaxDim: 0x91A3A7, accent: 0x4BB2F2, accentHC: 0x7CCAFF)
         case .solarizedLight:
-            ThemeRawSpec(isDark: false, bgCanvas: 0xFDF6E3, bgElevated: 0xEEE8D5, bgCodePill: 0xE5DEC9, border: 0xD3CCB5, fgPrimary: 0x073642, fgSecondary: 0x586E75, fgSyntaxDim: 0x657B83, accent: 0x1B6CA8)
+            ThemeRawSpec(isDark: false, bgCanvas: 0xFDF6E3, bgElevated: 0xEEE8D5, bgCodePill: 0xE5DEC9, border: 0xD3CCB5, fgPrimary: 0x073642, fgSecondary: 0x475D64, fgSyntaxDim: 0x4E646B, accent: 0x145E99, accentHC: 0x0D4470)
         }
     }
 }
@@ -395,6 +397,11 @@ public struct ScratchbufChromePillModifier: ViewModifier {
             let glass: Glass = finish == .clear ? .clear.interactive() : .regular.interactive()
             content
                 .glassEffect(glass, in: .capsule)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(palette.borderSubtle.opacity(finish == .clear ? 0.65 : 0.25), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
         }
     }
 }

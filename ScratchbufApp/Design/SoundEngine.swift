@@ -18,7 +18,11 @@ public final class SoundEngine {
     public func playClick(style: ScratchbufKeyAcoustics) {
         guard style != .off else { return }
         ensureEngineReady()
-        guard isStarted, let player else { return }
+        guard isStarted, let engine, let player else { return }
+        if !engine.isRunning {
+            try? engine.start()
+        }
+        guard engine.isRunning else { return }
         let buffer = style == .glass ? glassBuffer : mechBuffer
         guard let buffer else { return }
         player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)

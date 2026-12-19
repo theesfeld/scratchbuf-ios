@@ -82,7 +82,7 @@ public struct AboutSheet: View {
                             Link(destination: repoURL) {
                                 Label("View Source on GitHub", systemImage: "arrow.up.right.square")
                                     .font(.subheadline.weight(.medium))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             }
                         }
 
@@ -90,7 +90,7 @@ public struct AboutSheet: View {
                             Link(destination: issuesURL) {
                                 Label("Report an Issue / Feature Request", systemImage: "ladybug")
                                     .font(.subheadline.weight(.medium))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             }
                         }
 
@@ -99,7 +99,7 @@ public struct AboutSheet: View {
                         } label: {
                             Label("Read GNU GPLv3 License (Offline)", systemImage: "doc.plaintext")
                                 .font(.subheadline.weight(.medium))
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
                     }
                     .padding(16)
@@ -117,7 +117,7 @@ public struct AboutSheet: View {
 
                         Text("Typography includes Intel One Mono (SIL Open Font License 1.1).")
                             .font(.caption)
-                            .foregroundStyle(palette.fgSyntaxDim)
+                            .foregroundStyle(palette.fgSecondary)
                     }
                     .padding(16)
                     .background(cardBackground)
@@ -129,8 +129,9 @@ public struct AboutSheet: View {
             .navigationTitle("About")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Close") { dismiss() }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
         }

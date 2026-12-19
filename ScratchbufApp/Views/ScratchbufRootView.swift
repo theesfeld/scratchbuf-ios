@@ -30,31 +30,36 @@ public struct ScratchbufRootView: View {
         preferences.resolvedPalette(colorScheme: systemColorScheme, contrast: systemContrast)
     }
 
+    private var visibleExportFormats: [ScratchbufExportFormat] {
+        preferences.orgModeEnabled ? ScratchbufExportFormat.allCases : [.txt, .md]
+    }
+
     public var body: some View {
-        ZStack(alignment: .bottom) {
+        ZStack(alignment: .top) {
             palette.bgCanvas
                 .ignoresSafeArea()
 
-            VStack(spacing: 0) {
+            #if canImport(UIKit)
+            ScratchEditorView(
+                store: store,
+                preferences: preferences,
+                palette: palette,
+                haptics: haptics,
+                onHardwareShortcut: handleHardwareShortcut(_:)
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #endif
+
+            // Floating single-layer Liquid Glass chrome bar (text scrolls cleanly underneath)
+            VStack(spacing: 8) {
                 topChromeBar
 
-                #if canImport(UIKit)
-                ScratchEditorView(
-                    store: store,
-                    preferences: preferences,
-                    palette: palette,
-                    haptics: haptics,
-                    onHardwareShortcut: handleHardwareShortcut(_:)
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                #endif
+                if let toast = store.toast {
+                    toastOverlay(toast)
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                }
             }
-
-            if let toast = store.toast {
-                toastOverlay(toast)
-                    .padding(.bottom, 14)
-                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-            }
+            .animation(reduceMotion ? .default : .spring(response: 0.28, dampingFraction: 0.86), value: store.toast?.id)
         }
         .preferredColorScheme(preferences.preferredColorScheme)
         .tint(palette.accent)
@@ -93,13 +98,15 @@ public struct ScratchbufRootView: View {
                 palette: palette,
                 onOpenArchives: {
                     showSettingsSheet = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(250))
                         showArchivesSheet = true
                     }
                 },
                 onLinkSyncFile: {
                     showSettingsSheet = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(250))
                         showLinkSyncPicker = true
                     }
                 }
@@ -182,19 +189,13 @@ public struct ScratchbufRootView: View {
             titleVisibility: .visible
         ) {
             Button("Keep Local & Push to File") {
-                if let url = store.pendingLinkURL, let remote = store.pendingLinkRemoteText {
-                    try? store.completeLinkSyncFile(url: url, remoteText: remote, choice: .keepLocalAndPush, preferences: preferences)
-                }
+                completePendingLink(choice: .keepLocalAndPush)
             }
             Button("Load Linked File") {
-                if let url = store.pendingLinkURL, let remote = store.pendingLinkRemoteText {
-                    try? store.completeLinkSyncFile(url: url, remoteText: remote, choice: .loadLinkedFile, preferences: preferences)
-                }
+                completePendingLink(choice: .loadLinkedFile)
             }
             Button("Merge Both") {
-                if let url = store.pendingLinkURL, let remote = store.pendingLinkRemoteText {
-                    try? store.completeLinkSyncFile(url: url, remoteText: remote, choice: .mergeBoth, preferences: preferences)
-                }
+                completePendingLink(choice: .mergeBoth)
             }
             Button("Cancel", role: .cancel) {
                 store.pendingLinkURL = nil
@@ -205,6 +206,15 @@ public struct ScratchbufRootView: View {
         }
     }
 
+    private func completePendingLink(choice: ScratchbufInitialSyncChoice) {
+        guard let url = store.pendingLinkURL, let remote = store.pendingLinkRemoteText else { return }
+        do {
+            try store.completeLinkSyncFile(url: url, remoteText: remote, choice: choice, preferences: preferences)
+        } catch {
+            store.showToast(error.localizedDescription, isError: true)
+        }
+    }
+
     // MARK: - Single Unobtrusive Top Bar (`*scratch* ▾` + conditional Org Collapse/Expand)
 
     private var topChromeBar: some View {
@@ -212,13 +222,6 @@ public struct ScratchbufRootView: View {
             HStack(spacing: 12) {
                 Menu {
                     Section {
-                        Button {
-                            haptics.subtleTap()
-                            store.pasteAndAppendFromClipboard(preferences: preferences)
-                        } label: {
-                            Label("Paste & Append to Bottom", systemImage: "doc.on.clipboard")
-                        }
-
                         Button {
                             haptics.subtleTap()
                             #if canImport(UIKit)
@@ -235,11 +238,11 @@ public struct ScratchbufRootView: View {
                         Button {
                             showFileImporter = true
                         } label: {
-                            Label("Import File (.org / .md / .txt)…", systemImage: "square.and.arrow.down")
+                            Label("Import File…", systemImage: "square.and.arrow.down")
                         }
 
                         Menu {
-                            ForEach(ScratchbufExportFormat.allCases) { fmt in
+                            ForEach(visibleExportFormats) { fmt in
                                 Button(fmt.label) {
                                     exportFormat = fmt
                                     exportDocument = ScratchbufExportDocument(content: store.bufferText)
@@ -251,22 +254,24 @@ public struct ScratchbufRootView: View {
                         }
                         .disabled(store.bufferText.isEmpty)
 
-                        if store.syncState.status == .active || store.syncState.status == .conflictResolved {
-                            Button {
-                                store.syncWithLinkedFile(preferences: preferences)
-                            } label: {
-                                Label("Sync Now (\(store.syncState.linkedFilename ?? "File"))", systemImage: "arrow.triangle.2.circlepath")
-                            }
-                            Button(role: .destructive) {
-                                store.unlinkSyncFile()
-                            } label: {
-                                Label("Unlink File Sync", systemImage: "icloud.slash")
-                            }
-                        } else {
-                            Button {
-                                showLinkSyncPicker = true
-                            } label: {
-                                Label("Link Files / iCloud Sync…", systemImage: "icloud")
+                        if preferences.icloudSyncEnabled {
+                            if store.syncState.status == .active || store.syncState.status == .conflictResolved {
+                                Button {
+                                    store.syncWithLinkedFile(preferences: preferences)
+                                } label: {
+                                    Label("Sync Now (\(store.syncState.linkedFilename ?? "File"))", systemImage: "arrow.triangle.2.circlepath")
+                                }
+                                Button(role: .destructive) {
+                                    store.unlinkSyncFile()
+                                } label: {
+                                    Label("Unlink Sync File", systemImage: "icloud.slash")
+                                }
+                            } else {
+                                Button {
+                                    showLinkSyncPicker = true
+                                } label: {
+                                    Label("Link Sync File…", systemImage: "icloud")
+                                }
                             }
                         }
                     }
@@ -276,13 +281,13 @@ public struct ScratchbufRootView: View {
                             Button {
                                 store.unpinDynamicIsland(preferences: preferences)
                             } label: {
-                                Label("Unpin from Dynamic Island", systemImage: "pin.slash")
+                                Label("Unpin Current Line", systemImage: "pin.slash")
                             }
                         } else {
                             Button {
                                 store.pinCurrentLineToDynamicIsland(preferences: preferences)
                             } label: {
-                                Label("Pin Current Line to Island", systemImage: "pin")
+                                Label("Pin Current Line", systemImage: "pin")
                             }
                             .disabled(store.bufferText.isEmpty)
                         }
@@ -297,7 +302,7 @@ public struct ScratchbufRootView: View {
                             haptics.warning()
                             store.clearBufferWithAutoArchive(preferences: preferences)
                         } label: {
-                            Label("Clear Buffer (Auto-Archives)", systemImage: "trash")
+                            Label("Clear Buffer", systemImage: "trash")
                         }
                         .disabled(store.bufferText.isEmpty)
                     }
@@ -323,18 +328,18 @@ public struct ScratchbufRootView: View {
                         Image(systemName: "chevron.down")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(palette.fgSecondary)
-                        if store.syncState.status == .active {
+                        if preferences.icloudSyncEnabled && store.syncState.status == .active {
                             Circle()
                                 .fill(palette.checkboxDone)
                                 .frame(width: 6, height: 6)
-                        } else if store.syncState.status == .error {
+                        } else if preferences.icloudSyncEnabled && store.syncState.status == .error {
                             Circle()
                                 .fill(palette.danger)
                                 .frame(width: 6, height: 6)
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 36)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
                     .contentShape(Capsule())
                 }
                 .scratchbufChromePill(palette: palette, finish: preferences.glassFinish)
@@ -350,7 +355,7 @@ public struct ScratchbufRootView: View {
                         Image(systemName: "arrow.up.and.down.text.horizontal")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(palette.fgPrimary)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 44, height: 44)
                             .contentShape(Capsule())
                     }
                     .scratchbufChromePill(palette: palette, finish: preferences.glassFinish)
@@ -364,30 +369,44 @@ public struct ScratchbufRootView: View {
     }
 
     private func toastOverlay(_ toast: ScratchbufToastMessage) -> some View {
-        HStack(spacing: 12) {
-            Text(toast.text)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(toast.isError ? palette.danger : palette.fgPrimary)
-                .lineLimit(2)
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Text(toast.text)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(toast.isError ? palette.danger : palette.fgPrimary)
+                    .lineLimit(2)
+                    .padding(.leading, 16)
+                    .padding(.vertical, 10)
+                    .padding(.trailing, toast.canUndo ? 4 : 16)
 
-            if toast.canUndo {
-                Button("Undo") {
-                    haptics.subtleTap()
-                    store.undoLastClear(preferences: preferences)
+                if toast.canUndo {
+                    Button {
+                        haptics.subtleTap()
+                        store.undoLastClear(preferences: preferences)
+                    } label: {
+                        Text("Undo")
+                            .font(.footnote.weight(.bold))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 4)
                 }
-                .font(.footnote.weight(.bold))
-                .foregroundStyle(palette.accent)
             }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .scratchbufChromePill(palette: palette, finish: preferences.glassFinish)
-        .padding(.horizontal, 20)
-        .onTapGesture {
-            store.dismissToast()
+            .scratchbufChromePill(palette: palette, finish: preferences.glassFinish)
+            .padding(.horizontal, 20)
+            .contentShape(Capsule())
+            .onTapGesture {
+                if !toast.canUndo {
+                    store.dismissToast()
+                }
+            }
         }
     }
 
+    @MainActor
     private func handleHardwareShortcut(_ action: String) {
         switch action {
         case "settings": showSettingsSheet = true

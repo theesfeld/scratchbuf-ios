@@ -23,13 +23,13 @@ struct ScratchbufCoreTests {
                 markdownEnabled: true,
                 orgModeEnabled: false,
                 ghostMathEnabled: true,
-                thousandsSep: true
+                thousandsSep: .comma
             )
         )
-        #expect(dto.mathGhosts.count == 3)
-        #expect(dto.mathGhosts[0].formattedResult == "2,090")
-        #expect(dto.mathGhosts[1].formattedResult == "230")
-        #expect(dto.mathGhosts[2].formattedResult.contains("96.56"))
+        #expect(dto.ghosts.count == 3)
+        #expect(dto.ghosts[0].formattedResult == "2,090")
+        #expect(dto.ghosts[1].formattedResult == "230")
+        #expect(dto.ghosts[2].formattedResult.contains("96.56"))
     }
 
     @Test("Never false-triggers ghost math on URLs or prose")
@@ -46,10 +46,10 @@ struct ScratchbufCoreTests {
                 markdownEnabled: true,
                 orgModeEnabled: false,
                 ghostMathEnabled: true,
-                thousandsSep: true
+                thousandsSep: .comma
             )
         )
-        #expect(dto.mathGhosts.isEmpty)
+        #expect(dto.ghosts.isEmpty)
     }
 
     @Test("Reports exact UTF-16 offsets across surrogate-pair emoji")
@@ -61,12 +61,11 @@ struct ScratchbufCoreTests {
                 markdownEnabled: true,
                 orgModeEnabled: false,
                 ghostMathEnabled: true,
-                thousandsSep: true
+                thousandsSep: .none
             )
         )
-        #expect(dto.mathGhosts.count == 1)
-        let ghost = dto.mathGhosts[0]
-        // "🚀" is 2 UTF-16 code units + " 5+5=" is 5 UTF-16 code units => offset 7
+        #expect(dto.ghosts.count == 1)
+        let ghost = dto.ghosts[0]
         #expect(ghost.utf16Offset == (buffer as NSString).length)
         #expect(ghost.formattedResult == "10")
     }
@@ -85,12 +84,12 @@ struct ScratchbufCoreTests {
                 markdownEnabled: true,
                 orgModeEnabled: false,
                 ghostMathEnabled: true,
-                thousandsSep: true
+                thousandsSep: .none
             )
         )
-        #expect(dto.spans.contains(where: { $0.kind == "md_h1" }))
+        #expect(dto.spans.contains(where: { $0.kind == "md_heading1" }))
         #expect(dto.spans.contains(where: { $0.kind == "md_bold" }))
-        #expect(dto.spans.contains(where: { $0.kind == "md_code" }))
+        #expect(dto.spans.contains(where: { $0.kind == "md_code_inline" }))
         #expect(dto.checkboxes.count == 2)
         #expect(dto.checkboxes[0].checked == false)
         #expect(dto.checkboxes[1].checked == true)
@@ -105,7 +104,7 @@ struct ScratchbufCoreTests {
                 markdownEnabled: true,
                 orgModeEnabled: false,
                 ghostMathEnabled: true,
-                thousandsSep: true
+                thousandsSep: .none
             )
         )
         #expect(off.orgHeadings.isEmpty)
@@ -116,7 +115,7 @@ struct ScratchbufCoreTests {
                 markdownEnabled: true,
                 orgModeEnabled: true,
                 ghostMathEnabled: true,
-                thousandsSep: true
+                thousandsSep: .none
             )
         )
         #expect(on.orgHeadings.count == 2)

@@ -137,7 +137,8 @@ jobs:
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${IPHONE_UDID}" \
             -resultBundlePath "${RUNNER_TEMP}/ScratchbufTests-iPhone.xcresult" \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
 
       - name: Build Universal targets for iPad Simulator
         shell: sh

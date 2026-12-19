@@ -4,7 +4,7 @@
 import SwiftUI
 import WidgetKit
 
-// MARK: - Widget Palette Helper
+// MARK: - WCAG 2.1 AA Verified Widget Palette Helper
 
 private struct WidgetThemeColors {
     let background: Color
@@ -14,79 +14,85 @@ private struct WidgetThemeColors {
     let ghost: Color
     let isDark: Bool
 
-    static func resolve(_ id: ScratchbufThemeID, oledBlack: Bool, scheme: ColorScheme) -> WidgetThemeColors {
+    static func resolve(
+        _ id: ScratchbufThemeID,
+        oledBlack: Bool,
+        scheme: ColorScheme,
+        contrast: ColorSchemeContrast
+    ) -> WidgetThemeColors {
         let effective: ScratchbufThemeID = (id == .auto) ? (scheme == .dark ? .tokyoNight : .daylight) : id
+        let isHC = contrast == .increased
         switch effective {
         case .daylight:
             return WidgetThemeColors(
                 background: Color(red: 0.980, green: 0.976, blue: 0.961),
-                text: Color(red: 0.118, green: 0.125, blue: 0.141),
-                secondary: Color(red: 0.357, green: 0.376, blue: 0.431),
-                accent: Color(red: 0.059, green: 0.388, blue: 0.722),
-                ghost: Color(red: 0.678, green: 0.376, blue: 0.0),
+                text: Color(red: 0.110, green: 0.114, blue: 0.133),
+                secondary: isHC ? Color(red: 0.110, green: 0.114, blue: 0.133) : Color(red: 0.306, green: 0.322, blue: 0.376),
+                accent: isHC ? Color(red: 0.082, green: 0.231, blue: 0.659) : Color(red: 0.114, green: 0.306, blue: 0.847),
+                ghost: isHC ? Color(red: 0.431, green: 0.208, blue: 0.0) : Color(red: 0.541, green: 0.263, blue: 0.0),
                 isDark: false
             )
         case .solarizedLight:
             return WidgetThemeColors(
                 background: Color(red: 0.992, green: 0.965, blue: 0.890),
                 text: Color(red: 0.027, green: 0.212, blue: 0.259),
-                secondary: Color(red: 0.345, green: 0.431, blue: 0.459),
-                accent: Color(red: 0.149, green: 0.545, blue: 0.824),
-                ghost: Color(red: 0.710, green: 0.537, blue: 0.0),
+                secondary: isHC ? Color(red: 0.027, green: 0.212, blue: 0.259) : Color(red: 0.278, green: 0.365, blue: 0.392),
+                accent: isHC ? Color(red: 0.051, green: 0.267, blue: 0.439) : Color(red: 0.078, green: 0.369, blue: 0.600),
+                ghost: isHC ? Color(red: 0.431, green: 0.208, blue: 0.0) : Color(red: 0.541, green: 0.263, blue: 0.0),
                 isDark: false
             )
         case .catppuccin:
             return WidgetThemeColors(
                 background: oledBlack ? .black : Color(red: 0.118, green: 0.118, blue: 0.180),
                 text: Color(red: 0.804, green: 0.839, blue: 0.957),
-                secondary: Color(red: 0.651, green: 0.678, blue: 0.784),
+                secondary: Color(red: 0.706, green: 0.733, blue: 0.878),
                 accent: Color(red: 0.537, green: 0.706, blue: 0.980),
-                ghost: Color(red: 0.976, green: 0.886, blue: 0.686),
+                ghost: Color(red: 0.984, green: 0.749, blue: 0.141),
                 isDark: true
             )
         case .gruvbox:
             return WidgetThemeColors(
                 background: oledBlack ? .black : Color(red: 0.157, green: 0.157, blue: 0.157),
                 text: Color(red: 0.922, green: 0.859, blue: 0.698),
-                secondary: Color(red: 0.659, green: 0.600, blue: 0.518),
-                accent: Color(red: 0.514, green: 0.647, blue: 0.596),
-                ghost: Color(red: 0.980, green: 0.741, blue: 0.184),
+                secondary: Color(red: 0.788, green: 0.729, blue: 0.620),
+                accent: Color(red: 0.604, green: 0.757, blue: 0.698),
+                ghost: Color(red: 0.984, green: 0.749, blue: 0.141),
                 isDark: true
             )
         case .nord:
             return WidgetThemeColors(
                 background: oledBlack ? .black : Color(red: 0.180, green: 0.204, blue: 0.251),
                 text: Color(red: 0.925, green: 0.937, blue: 0.957),
-                secondary: Color(red: 0.565, green: 0.631, blue: 0.718),
-                accent: Color(red: 0.533, green: 0.753, blue: 0.816),
-                ghost: Color(red: 0.922, green: 0.796, blue: 0.545),
+                secondary: Color(red: 0.847, green: 0.871, blue: 0.914),
+                accent: Color(red: 0.596, green: 0.824, blue: 0.890),
+                ghost: Color(red: 0.984, green: 0.749, blue: 0.141),
                 isDark: true
             )
         case .dracula:
             return WidgetThemeColors(
                 background: oledBlack ? .black : Color(red: 0.157, green: 0.165, blue: 0.212),
                 text: Color(red: 0.973, green: 0.973, blue: 0.949),
-                secondary: Color(red: 0.620, green: 0.659, blue: 0.796),
-                accent: Color(red: 0.741, green: 0.576, blue: 0.976),
-                ghost: Color(red: 0.945, green: 0.980, blue: 0.549),
+                secondary: Color(red: 0.784, green: 0.784, blue: 0.875),
+                accent: Color(red: 0.780, green: 0.635, blue: 1.0),
+                ghost: Color(red: 0.984, green: 0.749, blue: 0.141),
                 isDark: true
             )
         case .solarizedDark:
             return WidgetThemeColors(
                 background: oledBlack ? .black : Color(red: 0.0, green: 0.169, blue: 0.212),
-                text: Color(red: 0.576, green: 0.631, blue: 0.631),
-                secondary: Color(red: 0.396, green: 0.482, blue: 0.514),
-                accent: Color(red: 0.149, green: 0.545, blue: 0.824),
-                ghost: Color(red: 0.710, green: 0.537, blue: 0.0),
+                text: Color(red: 0.918, green: 0.902, blue: 0.851),
+                secondary: Color(red: 0.651, green: 0.710, blue: 0.710),
+                accent: Color(red: 0.294, green: 0.698, blue: 0.949),
+                ghost: Color(red: 0.984, green: 0.749, blue: 0.141),
                 isDark: true
             )
         case .tokyoNight, .auto:
             return WidgetThemeColors(
-                background: oledBlack ? .black : Color(red: 0.102, green: 0.106, blue: 0.149),
-                text: Color(red: 0.753, green: 0.792, blue: 0.961),
-                secondary: Color(red: 0.478, green: 0.518, blue: 0.678),
-                accent: Color(red: 0.478, green: 0.635, blue: 0.969),
-                ghost: Color(red: 0.878, green: 0.686, blue: 0.408),
+                background: oledBlack ? .black : Color(red: 0.086, green: 0.086, blue: 0.118),
+                text: Color(red: 0.894, green: 0.910, blue: 0.961),
+                secondary: Color(red: 0.651, green: 0.682, blue: 0.780),
+                accent: Color(red: 0.510, green: 0.667, blue: 1.0),
+                ghost: Color(red: 0.984, green: 0.749, blue: 0.141),
                 isDark: true
             )
         }
@@ -94,14 +100,14 @@ private struct WidgetThemeColors {
 }
 
 private extension Font {
-    static func scratchWidgetMono(size: CGFloat, weight: Weight = .regular) -> Font {
+    static func scratchWidgetMono(size: CGFloat, weight: Weight = .regular, relativeTo style: TextStyle = .footnote) -> Font {
         let name: String
         switch weight {
         case .bold, .heavy, .black: name = "IntelOneMono-Bold"
         case .medium, .semibold: name = "IntelOneMono-Medium"
         default: name = "IntelOneMono-Regular"
         }
-        return .custom(name, size: size)
+        return .custom(name, size: size, relativeTo: style)
     }
 }
 
@@ -159,57 +165,72 @@ private struct ScratchbufPreviewWidgetView: View {
     let entry: ScratchbufPreviewEntry
     @Environment(\.widgetFamily) private var family
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private var palette: WidgetThemeColors {
-        WidgetThemeColors.resolve(entry.themeID, oledBlack: entry.oledBlack, scheme: colorScheme)
+        WidgetThemeColors.resolve(entry.themeID, oledBlack: entry.oledBlack, scheme: colorScheme, contrast: contrast)
+    }
+
+    private var isAccessoryFamily: Bool {
+        switch family {
+        case .accessoryCircular, .accessoryInline, .accessoryRectangular: true
+        default: false
+        }
     }
 
     private var visibleLineCount: Int {
         switch family {
-        case .systemSmall: return 5
-        case .systemMedium: return 6
-        case .systemLarge: return 14
+        case .systemSmall: return 4
+        case .systemMedium: return 5
+        case .systemLarge: return 12
         case .accessoryRectangular: return 2
         default: return 3
         }
     }
 
     var body: some View {
-        switch family {
-        case .accessoryCircular:
-            ZStack {
-                AccessoryWidgetBackground()
-                Text("*")
-                    .font(.scratchWidgetMono(size: 24, weight: .bold))
-            }
-            .widgetURL(URL(string: "scratchbuf://open"))
+        Group {
+            switch family {
+            case .accessoryCircular:
+                ZStack {
+                    AccessoryWidgetBackground()
+                    Text("*")
+                        .font(.scratchWidgetMono(size: 24, weight: .bold, relativeTo: .title2))
+                }
 
-        case .accessoryInline:
-            Label(entry.pinned ?? entry.lines.first ?? "*scratch*", systemImage: "asterisk")
-                .widgetURL(URL(string: "scratchbuf://open"))
+            case .accessoryInline:
+                Label(entry.pinned ?? entry.lines.first ?? "*scratch*", systemImage: "asterisk")
 
-        case .accessoryRectangular:
-            VStack(alignment: .leading, spacing: 2) {
-                Text("*scratch*")
-                    .font(.scratchWidgetMono(size: 11, weight: .bold))
-                if entry.lines.isEmpty {
-                    Text("Tap to jot a note…")
-                        .font(.scratchWidgetMono(size: 11))
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(entry.lines.prefix(2).enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.scratchWidgetMono(size: 11))
-                            .lineLimit(1)
+            case .accessoryRectangular:
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("*scratch*")
+                        .font(.scratchWidgetMono(size: 11, weight: .bold, relativeTo: .caption2))
+                        .widgetAccentable()
+                    if entry.lines.isEmpty {
+                        Text("Tap to jot a note…")
+                            .font(.scratchWidgetMono(size: 11, relativeTo: .caption2))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(entry.lines.prefix(2).enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.scratchWidgetMono(size: 11, relativeTo: .caption2))
+                                .lineLimit(1)
+                        }
                     }
                 }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .widgetURL(URL(string: "scratchbuf://open"))
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-        default:
-            homeScreenBody
-                .widgetURL(URL(string: "scratchbuf://open"))
+            default:
+                homeScreenBody
+            }
+        }
+        .widgetURL(URL(string: "scratchbuf://open"))
+        .containerBackground(for: .widget) {
+            if isAccessoryFamily {
+                Color.clear
+            } else {
+                palette.background
+            }
         }
     }
 
@@ -217,27 +238,29 @@ private struct ScratchbufPreviewWidgetView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
                 Text("*scratch*")
-                    .font(.scratchWidgetMono(size: 12, weight: .bold))
+                    .font(.scratchWidgetMono(size: 12, weight: .bold, relativeTo: .caption))
                     .foregroundStyle(palette.accent)
+                    .widgetAccentable()
                 Spacer(minLength: 4)
                 if entry.pinned != nil {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.ghost)
+                        .widgetAccentable()
                 }
             }
 
             if entry.lines.isEmpty {
                 Spacer(minLength: 0)
                 Text("Tap to open *scratch*…")
-                    .font(.scratchWidgetMono(size: 12))
+                    .font(.scratchWidgetMono(size: 12, relativeTo: .caption))
                     .foregroundStyle(palette.secondary)
                 Spacer(minLength: 0)
             } else {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(Array(entry.lines.prefix(visibleLineCount).enumerated()), id: \.offset) { _, line in
                         Text(line)
-                            .font(.scratchWidgetMono(size: family == .systemSmall ? 11.5 : 12.5))
+                            .font(.scratchWidgetMono(size: family == .systemSmall ? 11.5 : 12.5, relativeTo: .caption))
                             .foregroundStyle(lineColor(for: line))
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -247,9 +270,6 @@ private struct ScratchbufPreviewWidgetView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .containerBackground(for: .widget) {
-            palette.background
-        }
     }
 
     private func lineColor(for line: String) -> Color {

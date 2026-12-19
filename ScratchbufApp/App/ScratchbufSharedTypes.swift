@@ -330,65 +330,68 @@ public enum ScratchbufKeychainStore: Sendable {
     private static var accessGroup: String? {
         guard let prefix = Bundle.main.infoDictionary?["AppIdentifierPrefix"] as? String,
               !prefix.isEmpty,
+              prefix != ".",
               !prefix.contains("$(") else {
             return nil
         }
         return "\(prefix)\(ScratchbufBranding.sharedKeychainSuffix)"
     }
 
-    private static func baseQuery(account: String) -> [String: Any] {
+    private static func matchQuery(account: String, includeAccessGroup: Bool) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: ScratchbufBranding.keychainService,
             kSecAttrAccount as String: account,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        if let group = accessGroup {
+        if includeAccessGroup, let group = accessGroup {
             query[kSecAttrAccessGroup as String] = group
         }
         return query
     }
 
+    private static func upsertData(_ data: Data, account: String, includeAccessGroup: Bool) -> OSStatus {
+        let query = matchQuery(account: account, includeAccessGroup: includeAccessGroup)
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return errSecSuccess
+        }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil)
+        }
+        return updateStatus
+    }
+
     private static func writeData(_ data: Data, account: String) -> Bool {
-        var query = baseQuery(account: account)
-        SecItemDelete(query as CFDictionary)
-        query[kSecValueData as String] = data
-        let status = SecItemAdd(query as CFDictionary, nil)
-        if status == errSecSuccess {
+        let primary = upsertData(data, account: account, includeAccessGroup: true)
+        if primary == errSecSuccess {
             return true
         }
-        // Simulator fallback when access-group entitlement is absent in unsigned unit tests
         if accessGroup != nil {
-            var fallback: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: ScratchbufBranding.keychainService,
-                kSecAttrAccount as String: account,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            ]
-            SecItemDelete(fallback as CFDictionary)
-            fallback[kSecValueData as String] = data
-            return SecItemAdd(fallback as CFDictionary, nil) == errSecSuccess
+            return upsertData(data, account: account, includeAccessGroup: false) == errSecSuccess
         }
         return false
     }
 
     private static func readData(account: String) -> Data? {
-        var query = baseQuery(account: account)
+        var query = matchQuery(account: account, includeAccessGroup: true)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecSuccess, let data = result as? Data {
+        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+           let data = result as? Data {
             return data
         }
         if accessGroup != nil {
-            let fallback: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: ScratchbufBranding.keychainService,
-                kSecAttrAccount as String: account,
-                kSecReturnData as String: true,
-                kSecMatchLimit as String: kSecMatchLimitOne,
-            ]
+            var fallback = matchQuery(account: account, includeAccessGroup: false)
+            fallback[kSecReturnData as String] = true
+            fallback[kSecMatchLimit as String] = kSecMatchLimitOne
             var fbResult: AnyObject?
             if SecItemCopyMatching(fallback as CFDictionary, &fbResult) == errSecSuccess,
                let data = fbResult as? Data {
