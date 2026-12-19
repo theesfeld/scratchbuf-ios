@@ -31,7 +31,7 @@ public final class SoundEngine {
             return
         }
         ensureEngineReady()
-        guard isStarted, let engine, let player else { return }
+        guard isStarted, let engine else { return }
         if !engine.isRunning {
             do {
                 try engine.start()
