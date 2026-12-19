@@ -94,10 +94,11 @@ public final class ScratchbufStore {
         self.bufferText = loadedText
         self.lastBufferModifiedAt = documentIO.loadBufferModificationDate().map { ScratchbufCodec.rfc3339UTC($0) }
         self.archiveStore = documentIO.loadArchives()
-        self.foldState = documentIO.loadFoldState()
-        self.liveCursorUtf16Location = self.foldState.cursorUtf16Location
-        self.liveCursorUtf16Length = self.foldState.cursorUtf16Length
-        self.liveScrollContentOffsetY = self.foldState.scrollContentOffsetY
+        let loadedFold = documentIO.loadFoldState()
+        self.foldState = loadedFold
+        self.liveCursorUtf16Location = loadedFold.cursorUtf16Location
+        self.liveCursorUtf16Length = loadedFold.cursorUtf16Length
+        self.liveScrollContentOffsetY = loadedFold.scrollContentOffsetY
         self.syncState = documentIO.loadSyncState()
         if let snap = ScratchbufKeychainStore.loadSnapshot() {
             self.pinnedLine = snap.pinnedLine
