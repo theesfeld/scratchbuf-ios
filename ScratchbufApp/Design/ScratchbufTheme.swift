@@ -274,26 +274,17 @@ public struct ScratchbufPalette: Sendable {
         // Polarity-adapted WCAG AA/AAA ghost colors (never low-contrast bright yellow on light paper)
         let (gFG, gBG, gBorder): (Color, Color, Color) = switch ghostColor {
         case .amber:
-            if dark {
-                (Color(hex: 0xFBBF24), Color(hex: 0xFBBF24).opacity(0.14), Color(hex: 0xFBBF24).opacity(0.38))
-            } else {
-                let ink = Color(hex: isHC ? 0x6E3500 : 0x8A4300)
-                (ink, Color(hex: 0xF59E0B).opacity(0.14), Color(hex: 0xB45309).opacity(0.36))
-            }
+            dark
+                ? (Color(hex: 0xFBBF24), Color(hex: 0xFBBF24).opacity(0.14), Color(hex: 0xFBBF24).opacity(0.38))
+                : (Color(hex: isHC ? 0x6E3500 : 0x8A4300), Color(hex: 0xF59E0B).opacity(0.14), Color(hex: 0xB45309).opacity(0.36))
         case .emerald:
-            if dark {
-                (Color(hex: 0x34D399), Color(hex: 0x34D399).opacity(0.14), Color(hex: 0x34D399).opacity(0.36))
-            } else {
-                let ink = Color(hex: isHC ? 0x024A33 : 0x046546)
-                (ink, Color(hex: 0x10B981).opacity(0.13), Color(hex: 0x047857).opacity(0.36))
-            }
+            dark
+                ? (Color(hex: 0x34D399), Color(hex: 0x34D399).opacity(0.14), Color(hex: 0x34D399).opacity(0.36))
+                : (Color(hex: isHC ? 0x024A33 : 0x046546), Color(hex: 0x10B981).opacity(0.13), Color(hex: 0x047857).opacity(0.36))
         case .cyan:
-            if dark {
-                (Color(hex: 0x38BDF8), Color(hex: 0x38BDF8).opacity(0.14), Color(hex: 0x38BDF8).opacity(0.36))
-            } else {
-                let ink = Color(hex: isHC ? 0x024560 : 0x035B7D)
-                (ink, Color(hex: 0x0EA5E9).opacity(0.13), Color(hex: 0x0369A1).opacity(0.36))
-            }
+            dark
+                ? (Color(hex: 0x38BDF8), Color(hex: 0x38BDF8).opacity(0.14), Color(hex: 0x38BDF8).opacity(0.36))
+                : (Color(hex: isHC ? 0x024560 : 0x035B7D), Color(hex: 0x0EA5E9).opacity(0.13), Color(hex: 0x0369A1).opacity(0.36))
         case .accent:
             (accent, accent.opacity(dark ? 0.16 : 0.12), accent.opacity(0.42))
         }
