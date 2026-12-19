@@ -960,7 +960,43 @@ public final class ScratchbufStore {
             updateBufferText(bufferText + sep + text, preferences: preferences)
             flushPersistence(preferences: preferences)
             showToast("Appended to *scratch*")
+        } else if url.host?.lowercased() == "load" {
+            let items = components?.queryItems ?? []
+            if let themeRaw = items.first(where: { $0.name == "theme" })?.value,
+               let theme = ScratchbufThemeID(rawValue: themeRaw) {
+                preferences.themeID = theme
+            }
+            if let orgRaw = items.first(where: { $0.name == "org" })?.value {
+                preferences.orgModeEnabled = (orgRaw == "1" || orgRaw.lowercased() == "true")
+            }
+            if let b64 = items.first(where: { $0.name == "b64" })?.value,
+               let decoded = Self.decodeBase64URL(b64) {
+                foldState.foldedHeadings.removeAll()
+                updateBufferText(decoded, preferences: preferences)
+                if let foldLineStr = items.first(where: { $0.name == "fold" })?.value,
+                   let foldLine = Int(foldLineStr),
+                   let heading = analysis.orgHeadings.first(where: { $0.line == foldLine && $0.subtreeUtf16Len > 0 }) {
+                    setFoldVisibility(.folded, for: heading, preferences: preferences)
+                }
+                let endCaret = (bufferText as NSString).length
+                liveCursorUtf16Location = endCaret
+                liveCursorUtf16Length = 0
+                requestedCursorLocation = endCaret
+                flushPersistence(preferences: preferences)
+            }
         }
+    }
+
+    private static func decodeBase64URL(_ value: String) -> String? {
+        var b64 = value
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = b64.count % 4
+        if remainder > 0 {
+            b64.append(String(repeating: "=", count: 4 - remainder))
+        }
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     // MARK: - Toast Helper

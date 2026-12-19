@@ -1,0 +1,274 @@
+name: App Store Screenshots
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Device set to capture (all, iphone, ipad)"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - iphone
+          - ipad
+
+permissions:
+  contents: read
+
+jobs:
+  capture-iphone:
+    name: Capture 6.9" iPhone Screenshots
+    if: ${{ (inputs.device || 'all') == 'all' || inputs.device == 'iphone' }}
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify toolchain & install Rust iOS Simulator target
+        shell: sh
+        run: |
+          set -eu
+          xcodebuild -version
+          rustc --version
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          if ! command -v jq >/dev/null 2>&1; then
+            brew install jq
+          fi
+
+      - name: Cache Cargo registry & Core build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            Core/scratchbuf-core/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Core/scratchbuf-core/Cargo.toml', 'Core/scratchbuf-core/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build ScratchbufCore.xcframework
+        shell: sh
+        run: |
+          set -eu
+          chmod +x ./scripts/build-xcframework.sh
+          ./scripts/build-xcframework.sh
+          test -d Core/ScratchbufCore.xcframework
+
+      - name: Generate Xcode project with XcodeGen
+        shell: sh
+        run: |
+          set -eu
+          brew install xcodegen
+          xcodegen generate
+          test -d scratchbuf.xcodeproj
+
+      - name: Resolve 6.9" iPhone Simulator
+        id: sim
+        shell: sh
+        run: |
+          set -eu
+          SIM_JSON="$(xcrun simctl list devices available -j)"
+          UDID="$(printf '%s' "$SIM_JSON" | jq -r '
+            [ .devices | to_entries[]
+              | select(.key | test("iOS-26|iOS"))
+              | { runtime: .key, devs: .value }
+              | . as $r
+              | $r.devs[]
+              | select(.isAvailable == true and (.name | startswith("iPhone")))
+              | {
+                  udid: .udid,
+                  name: .name,
+                  rank: (
+                    (if ($r.runtime | contains("iOS-26")) then 0 else 100 end) +
+                    (if (.name | contains("Pro Max")) then 0
+                     elif (.name | contains("Plus")) then 10
+                     elif (.name | contains("Pro")) then 20
+                     else 30 end)
+                  )
+                }
+            ]
+            | sort_by(.rank, .name)
+            | first
+            | .udid // empty
+          ')"
+          test -n "$UDID"
+          echo "Selected iPhone UDID: $UDID"
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Capture 6.9" iPhone Screenshots
+        shell: sh
+        run: |
+          set -eu
+          UDID="${{ steps.sim.outputs.udid }}"
+          OUT_DIR="/tmp/scratchbuf-screenshots/01-iphone-6.9"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl ui "$UDID" appearance dark || true
+          xcrun simctl status_bar "$UDID" override \
+            --time "9:41" \
+            --dataNetwork wifi \
+            --wifiMode active \
+            --wifiBars 3 \
+            --cellularMode active \
+            --cellularBars 4 \
+            --batteryState charged \
+            --batteryLevel 100 || true
+
+          TEST_RUNNER_SCRATCHBUF_SCREENSHOT_DIR="$OUT_DIR" \
+          xcodebuild test \
+            -project scratchbuf.xcodeproj \
+            -scheme ScratchbufScreenshots \
+            -only-testing:ScratchbufScreenshotUITests/ScratchbufScreenshotUITests/testCaptureIPhoneScreenshots \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath build/DerivedDataScreenshots \
+            CODE_SIGNING_ALLOWED=NO
+
+          xcrun simctl shutdown "$UDID" || true
+          ls -la "$OUT_DIR"
+          for f in "$OUT_DIR"/*.png; do
+            echo "=== $f ==="
+            sips -g pixelWidth -g pixelHeight -g hasAlpha "$f"
+          done
+
+      - name: Upload 6.9" iPhone Screenshots Artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scratchbuf-screenshots-iphone
+          path: /tmp/scratchbuf-screenshots/01-iphone-6.9
+          if-no-files-found: warn
+          retention-days: 14
+
+  capture-ipad:
+    name: Capture 13" iPad Screenshots
+    if: ${{ (inputs.device || 'all') == 'all' || inputs.device == 'ipad' }}
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify toolchain & install Rust iOS Simulator target
+        shell: sh
+        run: |
+          set -eu
+          xcodebuild -version
+          rustc --version
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          if ! command -v jq >/dev/null 2>&1; then
+            brew install jq
+          fi
+
+      - name: Cache Cargo registry & Core build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            Core/scratchbuf-core/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Core/scratchbuf-core/Cargo.toml', 'Core/scratchbuf-core/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build ScratchbufCore.xcframework
+        shell: sh
+        run: |
+          set -eu
+          chmod +x ./scripts/build-xcframework.sh
+          ./scripts/build-xcframework.sh
+          test -d Core/ScratchbufCore.xcframework
+
+      - name: Generate Xcode project with XcodeGen
+        shell: sh
+        run: |
+          set -eu
+          brew install xcodegen
+          xcodegen generate
+          test -d scratchbuf.xcodeproj
+
+      - name: Resolve 13" iPad Simulator
+        id: sim
+        shell: sh
+        run: |
+          set -eu
+          SIM_JSON="$(xcrun simctl list devices available -j)"
+          UDID="$(printf '%s' "$SIM_JSON" | jq -r '
+            [ .devices | to_entries[]
+              | select(.key | test("iOS-26|iOS"))
+              | { runtime: .key, devs: .value }
+              | . as $r
+              | $r.devs[]
+              | select(.isAvailable == true and (.name | startswith("iPad")))
+              | {
+                  udid: .udid,
+                  name: .name,
+                  rank: (
+                    (if ($r.runtime | contains("iOS-26")) then 0 else 100 end) +
+                    (if (.name | test("Pro.*13")) then 0
+                     elif (.name | test("Air.*13")) then 10
+                     elif (.name | test("12\\.9")) then 20
+                     else 30 end)
+                  )
+                }
+            ]
+            | sort_by(.rank, .name)
+            | first
+            | .udid // empty
+          ')"
+          test -n "$UDID"
+          echo "Selected iPad UDID: $UDID"
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Capture 13" iPad Screenshots
+        shell: sh
+        run: |
+          set -eu
+          UDID="${{ steps.sim.outputs.udid }}"
+          OUT_DIR="/tmp/scratchbuf-screenshots/02-ipad-13"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl ui "$UDID" appearance dark || true
+          xcrun simctl status_bar "$UDID" override \
+            --time "9:41" \
+            --dataNetwork wifi \
+            --wifiMode active \
+            --wifiBars 3 \
+            --batteryState charged \
+            --batteryLevel 100 || true
+
+          TEST_RUNNER_SCRATCHBUF_SCREENSHOT_DIR="$OUT_DIR" \
+          xcodebuild test \
+            -project scratchbuf.xcodeproj \
+            -scheme ScratchbufScreenshots \
+            -only-testing:ScratchbufScreenshotUITests/ScratchbufScreenshotUITests/testCaptureIPadScreenshots \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath build/DerivedDataIPad \
+            CODE_SIGNING_ALLOWED=NO
+
+          xcrun simctl shutdown "$UDID" || true
+          ls -la "$OUT_DIR"
+          for f in "$OUT_DIR"/*.png; do
+            echo "=== $f ==="
+            sips -g pixelWidth -g pixelHeight -g hasAlpha "$f"
+          done
+
+      - name: Upload 13" iPad Screenshots Artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scratchbuf-screenshots-ipad
+          path: /tmp/scratchbuf-screenshots/02-ipad-13
+          if-no-files-found: warn
+          retention-days: 14

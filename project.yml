@@ -140,6 +140,21 @@ targets:
     dependencies:
       - target: ScratchbufApp
 
+  ScratchbufScreenshotUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ScratchbufScreenshotUITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theesfeld.scratchbuf.screenshots
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: ScratchbufApp
+        CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - target: ScratchbufApp
+
 schemes:
   ScratchbufApp:
     build:
@@ -156,3 +171,13 @@ schemes:
         - ScratchbufTests
     archive:
       config: Release
+
+  ScratchbufScreenshots:
+    build:
+      targets:
+        ScratchbufApp: all
+        ScratchbufScreenshotUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - ScratchbufScreenshotUITests
