@@ -1,0 +1,23 @@
+# Xcode / XcodeGen generated project & build artifacts
+scratchbuf.xcodeproj/
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+*.dSYM.zip
+.DS_Store
+
+# Rust build & XCFramework artifacts
+Core/scratchbuf-core/target/
+Core/ScratchbufCore.xcframework/
+
+# Superpowers local scratch
+.superpowers/
+
+# Signing / temporary secrets (never commit)
+*.p8
+*.p12
+*.mobileprovision
+*.cer
+.env
+.env.*

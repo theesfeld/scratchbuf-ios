@@ -1,0 +1,39 @@
+[package]
+name = "scratchbuf-core"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.92"
+authors = ["William Theesfeld <william@theesfeld.net>"]
+description = "Pure-Rust inline everyday math, Markdown, and Org-mode analyzer for scratchbuf-ios"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "scratchbuf_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+too_many_lines = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
