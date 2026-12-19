@@ -3,6 +3,12 @@
 All notable changes to `scratchbuf-ios` are documented here.  
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [1.0.1] - 2026-12-19
+
+### Changed
+- **Mutually Exclusive Formatting Modes (`None` / `Markdown` / `Org-Mode`):** Replaced separate Markdown and Org-Mode switches with a single 3-way **Formatting** picker (`None` | `Markdown` [default] | `Org-Mode`) enforced in both Swift preferences and the pure-Rust analysis engine so `*` Org headings never collide with Markdown italics.
+- **Literal `*scratch*` Menu Label:** Fixed `"About *scratch*"` in the top `*scratch* ▾` menu to render literal asterisks (`Text(verbatim:)`).
+
 ## [1.0.0] - 2026-12-19
 
 ### Added

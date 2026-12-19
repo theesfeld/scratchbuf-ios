@@ -31,7 +31,11 @@ public struct ScratchbufRootView: View {
     }
 
     private var visibleExportFormats: [ScratchbufExportFormat] {
-        preferences.orgModeEnabled ? ScratchbufExportFormat.allCases : [.txt, .md]
+        switch preferences.formatMode {
+        case .orgMode: [.org, .txt]
+        case .markdown: [.md, .txt]
+        case .none: [.txt, .md]
+        }
     }
 
     public var body: some View {
@@ -63,12 +67,8 @@ public struct ScratchbufRootView: View {
         }
         .preferredColorScheme(preferences.preferredColorScheme)
         .tint(palette.accent)
-        .onChange(of: preferences.markdownEnabled) { _, _ in
-            store.reanalyze(preferences: preferences)
-            store.publishKeychainSnapshot(preferences: preferences)
-        }
-        .onChange(of: preferences.orgModeEnabled) { _, enabled in
-            if !enabled {
+        .onChange(of: preferences.formatMode) { _, mode in
+            if mode != .orgMode {
                 store.foldState.foldedHeadings.removeAll()
             }
             store.reanalyze(preferences: preferences)
@@ -333,7 +333,11 @@ public struct ScratchbufRootView: View {
                         Button {
                             showAboutSheet = true
                         } label: {
-                            Label("About *scratch*", systemImage: "info.circle")
+                            Label {
+                                Text(verbatim: "About *scratch*")
+                            } icon: {
+                                Image(systemName: "info.circle")
+                            }
                         }
                     }
                 } label: {

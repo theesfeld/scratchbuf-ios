@@ -120,10 +120,22 @@ struct ScratchbufStoreTests {
         let (store, prefs, dir) = makeIsolatedStore()
         defer { try? FileManager.default.removeItem(at: dir) }
 
+        #expect(prefs.formatMode == .markdown)
         #expect(prefs.markdownEnabled == true)
         #expect(prefs.orgModeEnabled == false)
         #expect(prefs.ghostMathEnabled == true)
         #expect(prefs.icloudSyncEnabled == false)
+
+        // Switching to Org-Mode automatically disables Markdown (strictly mutually exclusive)
+        prefs.formatMode = .orgMode
+        #expect(prefs.orgModeEnabled == true)
+        #expect(prefs.markdownEnabled == false)
+
+        // Switching to None disables both
+        prefs.formatMode = .none
+        #expect(prefs.orgModeEnabled == false)
+        #expect(prefs.markdownEnabled == false)
+        prefs.formatMode = .markdown
 
         store.updateBufferText("Local persistent note", preferences: prefs)
         store.flushPersistence(preferences: prefs)

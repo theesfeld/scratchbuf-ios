@@ -112,7 +112,7 @@ struct ScratchbufCoreTests {
         let on = bridge.analyze(
             text: buffer,
             options: ScratchbufAnalyzeOptionsDTO(
-                markdownEnabled: true,
+                markdownEnabled: false,
                 orgModeEnabled: true,
                 ghostMathEnabled: true,
                 thousandsSep: .none
@@ -122,5 +122,6 @@ struct ScratchbufCoreTests {
         #expect(on.orgHeadings[0].level == 1)
         #expect(on.orgHeadings[0].childCount == 1)
         #expect(on.checkboxes.contains(where: { $0.source == .orgTodo }))
+        #expect(!on.spans.contains(where: { $0.kind == .mdItalic }))
     }
 }

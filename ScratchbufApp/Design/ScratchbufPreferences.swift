@@ -8,8 +8,7 @@ import SwiftUI
 /// User preferences persisted in `UserDefaults`.
 ///
 /// Key defaults explicitly locked by product spec:
-/// - `markdownEnabled == true` (default ON)
-/// - `orgModeEnabled == false` (default OFF)
+/// - `formatMode == .markdown` (mutually exclusive: `.none`, `.markdown`, or `.orgMode` — never both!)
 /// - `ghostMathEnabled == true` (default ON, Amber Yellow)
 /// - `icloudSyncEnabled == false` (default OFF — local-only persistent buffer by default)
 @Observable
@@ -17,12 +16,24 @@ import SwiftUI
 public final class ScratchbufPreferences {
     private let defaults: UserDefaults
 
+    public var formatMode: ScratchbufFormatMode {
+        didSet {
+            defaults.set(formatMode.rawValue, forKey: Keys.formatMode)
+            defaults.set(formatMode == .markdown, forKey: Keys.markdownEnabled)
+            defaults.set(formatMode == .orgMode, forKey: Keys.orgModeEnabled)
+        }
+    }
+
     public var markdownEnabled: Bool {
-        didSet { defaults.set(markdownEnabled, forKey: Keys.markdownEnabled) }
+        get { formatMode == .markdown }
+        set { formatMode = newValue ? .markdown : (formatMode == .markdown ? .none : formatMode) }
     }
+
     public var orgModeEnabled: Bool {
-        didSet { defaults.set(orgModeEnabled, forKey: Keys.orgModeEnabled) }
+        get { formatMode == .orgMode }
+        set { formatMode = newValue ? .orgMode : (formatMode == .orgMode ? .none : formatMode) }
     }
+
     public var ghostMathEnabled: Bool {
         didSet { defaults.set(ghostMathEnabled, forKey: Keys.ghostMathEnabled) }
     }
@@ -64,6 +75,7 @@ public final class ScratchbufPreferences {
     }
 
     private enum Keys {
+        static let formatMode = "scratchbuf.formatMode"
         static let markdownEnabled = "scratchbuf.markdownEnabled"
         static let orgModeEnabled = "scratchbuf.orgModeEnabled"
         static let ghostMathEnabled = "scratchbuf.ghostMathEnabled"
@@ -83,8 +95,19 @@ public final class ScratchbufPreferences {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.markdownEnabled = defaults.object(forKey: Keys.markdownEnabled) as? Bool ?? true
-        self.orgModeEnabled = defaults.object(forKey: Keys.orgModeEnabled) as? Bool ?? false
+        if let savedMode = defaults.string(forKey: Keys.formatMode).flatMap(ScratchbufFormatMode.init(rawValue:)) {
+            self.formatMode = savedMode
+        } else {
+            let legacyOrg = defaults.object(forKey: Keys.orgModeEnabled) as? Bool ?? false
+            let legacyMd = defaults.object(forKey: Keys.markdownEnabled) as? Bool ?? true
+            if legacyOrg {
+                self.formatMode = .orgMode
+            } else if legacyMd {
+                self.formatMode = .markdown
+            } else {
+                self.formatMode = .none
+            }
+        }
         self.ghostMathEnabled = defaults.object(forKey: Keys.ghostMathEnabled) as? Bool ?? true
         self.ghostColor = (defaults.string(forKey: Keys.ghostColor)).flatMap(ScratchbufGhostColor.init(rawValue:)) ?? .amber
         self.thousandsSep = (defaults.string(forKey: Keys.thousandsSep)).flatMap(ScratchbufThousandsSep.init(rawValue:)) ?? .none

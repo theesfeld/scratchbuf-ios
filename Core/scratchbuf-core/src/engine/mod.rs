@@ -75,19 +75,18 @@ pub fn analyze(text: &str, options: &AnalyzeOptions) -> AnalyzeResponse {
     let mut spans: Vec<HighlightSpan> = Vec::new();
     let mut checkboxes: Vec<CheckboxToken> = Vec::new();
 
-    if options.markdown_enabled {
-        let (md_spans, md_boxes, md_trunc) = markup::scan_markdown(&lines);
-        spans.extend(md_spans);
-        checkboxes.extend(md_boxes);
-        response.truncated |= md_trunc;
-    }
-
+    // Formatting modes are strictly mutually exclusive: Org-Mode, Markdown, or None (plain text).
     if options.org_mode_enabled {
         let (org_headings, org_spans, org_boxes, org_trunc) = org::scan_org(&lines);
         response.org_headings = org_headings;
         spans.extend(org_spans);
         checkboxes.extend(org_boxes);
         response.truncated |= org_trunc;
+    } else if options.markdown_enabled {
+        let (md_spans, md_boxes, md_trunc) = markup::scan_markdown(&lines);
+        spans.extend(md_spans);
+        checkboxes.extend(md_boxes);
+        response.truncated |= md_trunc;
     }
 
     // Sort deterministically and deduplicate checkboxes at identical (line, utf16_start)
@@ -280,5 +279,21 @@ Total: 200 + 15%=
         assert_eq!(resp_math.ghosts[0].formatted_result, "1e200");
         assert_eq!(resp_math.ghosts[1].formatted_result, "0");
         assert!(resp_math.ghosts[1].numeric_value.is_sign_positive());
+    }
+
+    #[test]
+    fn org_and_markdown_modes_are_mutually_exclusive() {
+        let text = "* Ship *scratch* v1.0\n# Not a markdown heading\n";
+        let org_resp = analyze(
+            text,
+            &AnalyzeOptions {
+                markdown_enabled: true,
+                org_mode_enabled: true,
+                ..AnalyzeOptions::default()
+            },
+        );
+        assert_eq!(org_resp.org_headings.len(), 1);
+        assert!(!org_resp.spans.iter().any(|s| s.kind == SpanKind::MdItalic));
+        assert!(!org_resp.spans.iter().any(|s| s.kind == SpanKind::MdHeading1));
     }
 }

@@ -966,8 +966,11 @@ public final class ScratchbufStore {
                let theme = ScratchbufThemeID(rawValue: themeRaw) {
                 preferences.themeID = theme
             }
-            if let orgRaw = items.first(where: { $0.name == "org" })?.value {
-                preferences.orgModeEnabled = (orgRaw == "1" || orgRaw.lowercased() == "true")
+            if let fmtRaw = items.first(where: { $0.name == "format" })?.value,
+               let fmt = ScratchbufFormatMode(rawValue: fmtRaw) {
+                preferences.formatMode = fmt
+            } else if let orgRaw = items.first(where: { $0.name == "org" })?.value {
+                preferences.formatMode = (orgRaw == "1" || orgRaw.lowercased() == "true") ? .orgMode : .markdown
             }
             if let b64 = items.first(where: { $0.name == "b64" })?.value,
                let decoded = Self.decodeBase64URL(b64) {

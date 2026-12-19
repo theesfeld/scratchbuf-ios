@@ -28,11 +28,14 @@ public struct SettingsSheet: View {
             List {
                 // Section 1: Writing Modes
                 Section {
-                    Toggle("Markdown Formatting", isOn: $preferences.markdownEnabled)
-                        .listRowBackground(palette.bgElevated)
-
-                    Toggle("Org-Mode (Folding & Tasks)", isOn: $preferences.orgModeEnabled)
-                        .listRowBackground(palette.bgElevated)
+                    adaptiveChoiceRow(title: "Formatting") {
+                        Picker("Formatting", selection: $preferences.formatMode) {
+                            ForEach(ScratchbufFormatMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                    }
+                    .listRowBackground(palette.bgElevated)
 
                     Toggle("Inline '=' Ghost Math", isOn: $preferences.ghostMathEnabled)
                         .listRowBackground(palette.bgElevated)
@@ -57,7 +60,7 @@ public struct SettingsSheet: View {
                 } header: {
                     Text("Writing Modes")
                 } footer: {
-                    Text("Markdown is on by default for subtle plain-text styling. Turn Org-Mode on to unlock * heading folding, Collapse/Expand All, and task checkboxes. Offline currency reference rates: \(ScratchbufBranding.offlineFXDate).")
+                    Text("Choose one formatting mode: None (raw plain text), Markdown (default), or Org-Mode (* heading folding, Collapse/Expand All, and task states). Offline currency reference rates: \(ScratchbufBranding.offlineFXDate).")
                 }
 
                 // Section 2: Appearance & Typography

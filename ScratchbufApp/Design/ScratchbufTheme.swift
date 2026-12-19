@@ -42,7 +42,29 @@ public struct CopyleftNoticeRow: View {
     }
 }
 
-// MARK: - Typography, Ghost Color & Liquid Glass Finish Enums
+// MARK: - Formatting Mode, Typography, Ghost Color & Liquid Glass Finish Enums
+
+/// Mutually exclusive formatting modes: Plain Text (`none`), `markdown` (default), or `orgMode`.
+public enum ScratchbufFormatMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case none
+    case markdown
+    case orgMode = "org_mode"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .none: "None"
+        case .markdown: "Markdown"
+        case .orgMode: "Org-Mode"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "markdown"
+        self = ScratchbufFormatMode(rawValue: raw) ?? .markdown
+    }
+}
 
 public enum ScratchbufFontChoice: String, CaseIterable, Identifiable, Codable, Sendable {
     case intelOneMono = "intel_one_mono"
