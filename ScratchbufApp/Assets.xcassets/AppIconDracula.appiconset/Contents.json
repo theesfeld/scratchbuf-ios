@@ -1,0 +1,25 @@
+{
+  "images": [
+    {
+      "filename": "AppIconDracula-Light.png",
+      "idiom": "universal",
+      "platform": "ios",
+      "size": "1024x1024"
+    },
+    {
+      "appearances": [{ "appearance": "luminosity", "value": "dark" }],
+      "filename": "AppIconDracula-Dark.png",
+      "idiom": "universal",
+      "platform": "ios",
+      "size": "1024x1024"
+    },
+    {
+      "appearances": [{ "appearance": "luminosity", "value": "tinted" }],
+      "filename": "AppIconDracula-Tinted.png",
+      "idiom": "universal",
+      "platform": "ios",
+      "size": "1024x1024"
+    }
+  ],
+  "info": { "author": "xcode", "version": 1 }
+}

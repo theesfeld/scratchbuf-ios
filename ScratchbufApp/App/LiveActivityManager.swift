@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// COPYLEFT 2027 william@theesfeld.net — scratchbuf for iOS & iPadOS
+
+import Foundation
+#if canImport(ActivityKit)
+import ActivityKit
+#endif
+
+/// Manages the Dynamic Island Quick-Pin Live Activity lifecycle.
+@MainActor
+public final class LiveActivityManager {
+    #if canImport(ActivityKit)
+    private var activeActivity: Activity<ScratchbufPinAttributes>?
+    #endif
+
+    public var isPinned: Bool {
+        #if canImport(ActivityKit)
+        return activeActivity != nil || !Activity<ScratchbufPinAttributes>.activities.isEmpty
+        #else
+        return false
+        #endif
+    }
+
+    public init() {}
+
+    @discardableResult
+    public func pin(
+        text: String,
+        lineNumber: Int,
+        themeID: ScratchbufThemeID,
+        oledBlack: Bool
+    ) -> Bool {
+        #if canImport(ActivityKit)
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return false }
+        let state = ScratchbufPinAttributes.ContentState(
+            pinnedText: text,
+            lineNumber: lineNumber,
+            themeID: themeID,
+            oledBlack: oledBlack,
+            didCopy: false
+        )
+        let content = ActivityContent(state: state, staleDate: nil)
+        if let existing = activeActivity ?? Activity<ScratchbufPinAttributes>.activities.first {
+            activeActivity = existing
+            Task { await existing.update(content) }
+            return true
+        }
+        do {
+            activeActivity = try Activity.request(
+                attributes: ScratchbufPinAttributes(),
+                content: content,
+                pushType: nil
+            )
+            return true
+        } catch {
+            return false
+        }
+        #else
+        return false
+        #endif
+    }
+
+    public func dismiss() {
+        #if canImport(ActivityKit)
+        let all = Activity<ScratchbufPinAttributes>.activities
+        activeActivity = nil
+        for act in all {
+            Task { await act.end(nil, dismissalPolicy: .immediate) }
+        }
+        #endif
+    }
+}
