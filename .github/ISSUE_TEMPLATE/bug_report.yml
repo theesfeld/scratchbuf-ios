@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a bug, crash, formatting, or inline math issue in *scratch*
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **`*scratch*` (`scratchbuf`)**! Please include sample buffer text and settings so we can reproduce it cleanly.
+  - type: input
+    id: version
+    attributes:
+      label: App Version & Build
+      description: Found in *scratch* ▾ → About *scratch* (e.g., 1.0.1)
+      placeholder: "1.0.1"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device & iOS / iPadOS Version
+      placeholder: "iPhone 16 Pro / iOS 26.0 or iPad Pro 13-inch / iPadOS 26.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: format_mode
+    attributes:
+      label: Active Formatting Mode
+      options:
+        - Markdown (default)
+        - Org-Mode
+        - None (Plain Text)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Buffer Text / Steps to Reproduce
+      description: Paste sample text (if applicable) and the exact steps that trigger the issue.
+      placeholder: |
+        1. Open *scratch*
+        2. Type or paste: ...
+        3. Observe: ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or Extra Context (Optional)
+      description: Drag and drop screenshots or mention theme/accessibility/sync settings if relevant.

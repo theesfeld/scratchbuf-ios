@@ -1,0 +1,27 @@
+name: Feature Request
+description: Suggest an improvement for *scratch* (scratchbuf)
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for **`*scratch*` (`scratchbuf`)**? Remember our core principle: keep the buffer dead-simple, zero-tab, and clutter-free.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Explain how you use *scratch* daily and what feels missing or rough.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the simplest possible way to add this without cluttering the editor.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Additional Context (Optional)
