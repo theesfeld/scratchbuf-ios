@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// COPYLEFT 2027 william@theesfeld.net — scratchbuf for iOS & iPadOS
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
 import SwiftUI
 
@@ -188,10 +188,10 @@ public struct SettingsSheet: View {
                     Text("iCloud / Files Sync is off by default — *scratch* is stored locally on this device and always persists across launches. Turn sync on to link a .txt, .md, or .org file in iCloud Drive or Files.")
                 }
 
-                // Footer Copyleft attribution (vector symbol, zero tofu)
+                // Footer License Attribution
                 Section {
                     VStack(spacing: 4) {
-                        CopyleftNoticeRow(font: .caption2, color: palette.fgSecondary)
+                        CopyrightNoticeRow(font: .caption2, color: palette.fgSecondary)
                         Text(ScratchbufBranding.licenseName)
                             .font(.caption2)
                             .foregroundStyle(palette.fgSecondary)

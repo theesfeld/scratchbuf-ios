@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// COPYLEFT 2027 william@theesfeld.net — scratchbuf for iOS & iPadOS
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
 import CryptoKit
 import Foundation
@@ -13,8 +13,11 @@ import ActivityKit
 public enum ScratchbufBranding: Sendable {
     public static let appDisplayName = "*scratch*"
     public static let repoName = "scratchbuf"
-    public static let copyleftNoticeText = "COPYLEFT 2027 william@theesfeld.net"
-    public static let licenseName = "GNU GPLv3-or-later"
+    public static let copyrightNotice = "Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>"
+    public static let licenseName = "MITNC-1.0 (MIT + No Claude)"
+    public static let licenseSPDX = "LicenseRef-MITNC-1.0"
+    public static let mitncLicenseURLString = "https://github.com/the-shop/mitnc/blob/main/LICENSE"
+    public static let mitncRepoURLString = "https://github.com/the-shop/mitnc"
     public static let githubRepoURLString = "https://github.com/theesfeld/scratchbuf-ios"
     public static let githubIssuesURLString = "https://github.com/theesfeld/scratchbuf-ios/issues"
     public static let privacyPolicyURLString = "https://github.com/theesfeld/scratchbuf-ios/blob/main/PRIVACY.md"

@@ -37,4 +37,4 @@ open scratchbuf.xcodeproj
 5. Never commit signing keys, `.p8` files, provisioning profiles, or personal credentials.
 
 ## Licensing
-All contributions to `scratchbuf-ios` are licensed under **GNU GPLv3-or-later** including the Section 7 Attribution & Apple App Store Permission in [LICENSE](LICENSE) and [NOTICE](NOTICE).
+All contributions to `scratchbuf-ios` are licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, see [LICENSE](LICENSE) and [NOTICE](NOTICE)).

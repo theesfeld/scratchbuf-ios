@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
-/* (c) COPYLEFT 2027 william@theesfeld.net — scratchbuf for iOS & iPadOS */
+/* SPDX-License-Identifier: LicenseRef-MITNC-1.0 */
+/* (c) Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS */
 
 #ifndef SCRATCHBUF_CORE_H
 #define SCRATCHBUF_CORE_H

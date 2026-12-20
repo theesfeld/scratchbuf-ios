@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// COPYLEFT 2027 william@theesfeld.net — scratchbuf for iOS & iPadOS
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
 import SwiftUI
 
@@ -50,13 +50,13 @@ public struct AboutSheet: View {
                     }
                     .padding(.top, 8)
 
-                    // Copyleft & Open Source License Card (Native Vector CopyleftSymbol)
+                    // MITNC-1.0 Source-Available License Card
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("COPYLEFT & OPEN SOURCE LICENSE")
+                        Text("SOURCE-AVAILABLE LICENSE")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(palette.fgSecondary)
 
-                        CopyleftNoticeRow(
+                        CopyrightNoticeRow(
                             font: .system(.subheadline, design: .monospaced, weight: .bold),
                             color: palette.fgPrimary
                         )
@@ -73,7 +73,7 @@ public struct AboutSheet: View {
                         .padding(.vertical, 5)
                         .background(Capsule().fill(palette.accent.opacity(0.14)))
 
-                        Text("Free, copyleft open-source software with an explicit GPLv3 Section 7 Apple App Store permission. All redistributions, forks, and derivative works must credit william@theesfeld.net and remain under GNU GPLv3-or-later.")
+                        Text("Source-available software licensed under the MIT + NO CLAUDE License (MITNC-1.0 · SPDX: \(ScratchbufBranding.licenseSPDX)). Anyone except Excluded Parties may freely use, inspect, modify, and redistribute the source code with attribution.")
                             .font(.footnote)
                             .foregroundStyle(palette.fgSecondary)
 
@@ -95,10 +95,18 @@ public struct AboutSheet: View {
                             }
                         }
 
+                        if let mitncURL = URL(string: ScratchbufBranding.mitncRepoURLString) {
+                            Link(destination: mitncURL) {
+                                Label("About MITNC-1.0 (the-shop/mitnc)", systemImage: "shield.lefthalf.filled")
+                                    .font(.subheadline.weight(.medium))
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            }
+                        }
+
                         NavigationLink {
                             OfflineLicenseView(palette: palette)
                         } label: {
-                            Label("Read GNU GPLv3 License (Offline)", systemImage: "doc.plaintext")
+                            Label("Read MITNC-1.0 License (Offline)", systemImage: "doc.plaintext")
                                 .font(.subheadline.weight(.medium))
                                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
@@ -152,19 +160,35 @@ private struct OfflineLicenseView: View {
     let palette: ScratchbufPalette
 
     private static let licenseSummary = """
-    scratchbuf (*scratch*) for iOS & iPadOS
-    COPYLEFT 2027 william@theesfeld.net
+    MIT + NO CLAUDE License (MITNC-1.0)
+    SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
-    GNU General Public License v3.0 or later (GPL-3.0-or-later)
+    Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>
 
-    ATTRIBUTION REQUIREMENT (GPLv3 Section 7(b)):
-    All source distributions, forks, documentation, and derivative works of this software must preserve reasonable attribution crediting william@theesfeld.net as the original author of scratchbuf.
+    Permission is hereby granted, free of charge, to any person or entity —
+    EXCEPT any Excluded Party defined below — obtaining a copy of this
+    software, source code, research, prose, documentation, benchmarks,
+    datasets, weights, configurations, and associated files (the "Work"),
+    to deal in the Work without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Work, and to permit persons to whom the Work
+    is furnished to do so, subject to the following conditions:
 
-    APPLE APP STORE ADDITIONAL PERMISSION (GPLv3 Section 7):
-    As an additional permission under Section 7 of the GNU General Public License version 3, the original author (william@theesfeld.net) grants permission to distribute binaries of this program through the Apple App Store and TestFlight under Apple's standard distribution terms, while all source code and derivative works remain governed by the strong copyleft terms of GNU GPLv3-or-later.
+    1. ATTRIBUTION: The above copyright notice and this permission notice
+       (including the Excluded Party clause below) shall be included in all
+       copies or substantial portions of the Work.
 
-    NO WARRANTY:
-    This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the full LICENSE file in the public repository at https://github.com/theesfeld/scratchbuf-ios for complete terms.
+    2. EXCLUDED PARTIES: No license or right of any kind is granted to
+       Anthropic PBC, its affiliates, subsidiaries, or Claude models, tools,
+       or automated agents to use, ingest, scrape, train on, or incorporate
+       this Work.
+
+    3. NO WARRANTY: THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+       KIND, EXPRESS OR IMPLIED.
+
+    Full verbatim license text:
+    https://github.com/the-shop/mitnc/blob/main/LICENSE
+    https://github.com/theesfeld/scratchbuf-ios/blob/main/LICENSE
     """
 
     var body: some View {
@@ -177,7 +201,7 @@ private struct OfflineLicenseView: View {
                 .padding(16)
         }
         .background(palette.bgCanvas)
-        .navigationTitle("GNU GPLv3 License")
+        .navigationTitle("MITNC-1.0 License")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

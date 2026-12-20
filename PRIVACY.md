@@ -1,9 +1,9 @@
 # Privacy Policy — `scratchbuf` (`*scratch*`) for iOS & iPadOS
 
 **Effective Date:** December 19, 2026  
-**Notice:** (ɔ) COPYLEFT 2027 william@theesfeld.net
+**Copyright & License:** Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> · MITNC-1.0 (`LicenseRef-MITNC-1.0`)
 
-`scratchbuf` is 100% offline, copyleft open-source (GNU GPLv3-or-later), and collects **zero user data**.
+`scratchbuf` is 100% offline, source-available ([MITNC-1.0](LICENSE)), and collects **zero user data**.
 
 - **Zero Data Collection:** `scratchbuf` does not collect, transmit, sell, or share any personal information, usage telemetry, analytics, crash reports, advertising identifiers, or scratch buffer text.
 - **Zero Network Requests:** `scratchbuf` makes **zero network calls** and contains zero third-party analytics SDKs and zero advertising networks. Every calculation, unit conversion, Markdown highlight, and Org-mode fold runs strictly on your device.

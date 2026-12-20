@@ -3,6 +3,11 @@
 All notable changes to `scratchbuf-ios` are documented here.  
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **License Migration (`MITNC-1.0`)**: Relicensed `scratchbuf-ios` to the MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`, `Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>`) across `LICENSE`, `NOTICE`, `Core/scratchbuf-core/Cargo.toml` (`license-file = "../../LICENSE"`), source SPDX headers, in-app Settings/About/Offline License views, and repository documentation.
+
 ## [1.0.1] - 2026-12-19
 
 ### Changed

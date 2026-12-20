@@ -13,6 +13,6 @@
 | `REQ-ORG-01` | Rust Unit Tests + UI Audit | `org_disabled_emits_zero_headings`, default `orgModeEnabled == false` |
 | `REQ-ORG-02` | Rust Unit Tests + Swift Store Tests | `engine::org::tests::*`, `ScratchbufStoreTests` fold cycling & destructive auto-unfold |
 | `REQ-UI-01` | Phase 2 UI/UX Expert Panels + CI | WCAG AA contrast tokens, 760pt iPad layout, non-nested Liquid Glass |
-| `REQ-UI-02` | Code Inspection + Phase 2 Review | `CopyleftSymbol` mirrored `c.circle` SF Symbol, zero `U+1F12F` in UI |
+| `REQ-UI-02` | Code Inspection + Phase 2 Review | `CopyrightNoticeRow` + `MITNC-1.0` (`LicenseRef-MITNC-1.0`) across Settings & About |
 | `REQ-IOS-01` | Simulator Tests + iPad Universal Build | `ci.yml` builds all 3 targets + `ScratchbufStoreTests` Keychain queue drain |
 | `REQ-PRIV-01` | Static Audit + `agy-harness audit .` | `PrivacyInfo.xcprivacy` in all 3 targets, zero `URLSession` / network calls |

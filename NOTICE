@@ -1,6 +1,7 @@
 scratchbuf (*scratch*) for iOS & iPadOS
-(ɔ) COPYLEFT 2027 william@theesfeld.net
-License: GNU General Public License v3.0 or later (GPL-3.0-or-later) with Section 7 Attribution & Apple App Store Permission.
+Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>
+License: MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
+License URL: https://github.com/the-shop/mitnc
 
-All redistributions, forks, and derivative works must credit william@theesfeld.net and remain under GPL-3.0-or-later.
-See LICENSE for full terms.
+See LICENSE for full terms and Excluded Party definitions.

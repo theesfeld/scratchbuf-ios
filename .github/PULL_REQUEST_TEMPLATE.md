@@ -10,4 +10,4 @@ Fixes #
 - [ ] Zero hardcoded secrets, placeholders, or mock stubs
 
 ## License Agreement
-- [ ] I confirm my contribution is original work (or properly licensed) and is contributed under **GNU GPLv3-or-later** with the repository's Section 7 Attribution & Apple App Store Permission (`LICENSE`).
+- [ ] I confirm my contribution is original work (or properly licensed) and is contributed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, see `LICENSE`).

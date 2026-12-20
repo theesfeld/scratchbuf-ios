@@ -1,27 +1,14 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// COPYLEFT 2027 william@theesfeld.net — scratchbuf for iOS & iPadOS
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
 
-// MARK: - Native Vector Copyleft Symbol (Zero Tofu Box Guarantee)
+// MARK: - Copyright Attribution Row
 
-/// Horizontally mirrored `c.circle` SF Symbol rendering a razor-sharp Copyleft icon
-/// at every Dynamic Type scale without relying on missing Unicode `U+1F12F` glyphs.
-public struct CopyleftSymbol: View {
-    public init() {}
-
-    public var body: some View {
-        Image(systemName: "c.circle")
-            .scaleEffect(x: -1, y: 1)
-            .flipsForRightToLeftLayoutDirection(false)
-            .accessibilityHidden(true)
-    }
-}
-
-public struct CopyleftNoticeRow: View {
+public struct CopyrightNoticeRow: View {
     let font: Font
     let color: Color
 
@@ -31,14 +18,10 @@ public struct CopyleftNoticeRow: View {
     }
 
     public var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
-            CopyleftSymbol()
-            Text(ScratchbufBranding.copyleftNoticeText)
-        }
-        .font(font)
-        .foregroundStyle(color)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Copyleft 2027 william at theesfeld dot net")
+        Text(ScratchbufBranding.copyrightNotice)
+            .font(font)
+            .foregroundStyle(color)
+            .accessibilityLabel("Copyright 2026 TJ Theesfeld, william at theesfeld dot net")
     }
 }
 

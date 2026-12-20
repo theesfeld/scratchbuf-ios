@@ -2,7 +2,7 @@
 
 **Standard:** NASA NPR 7150.2 (Concise Traceable Requirements)  
 **Product:** `scratchbuf` (`*scratch*`) for iOS 26 & iPadOS 26 (`com.theesfeld.scratchbuf`)  
-**License:** GNU GPLv3-or-later (`(ɔ) COPYLEFT 2027 william@theesfeld.net`)
+**License:** MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`, `Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>`)
 
 ## 1. Functional Requirements
 
@@ -19,6 +19,6 @@
 | `REQ-ORG-01` | Provide a master **Org-Mode** toggle (**default OFF**). When OFF, zero Org UI, zero Org keyboard pills, zero Org folds exist. | Strictly gated on `org_mode_enabled` |
 | `REQ-ORG-02` | When Org-Mode is ON, parse `*`..`******` headings, `TODO`/`DONE`, `- [ ]`/`- [x]` checkboxes, fold cycling (`Folded → Children → Expanded`) via 44×44pt leading gutter tap, Collapse/Expand All, persistent `fold_state.json`, and destructive-edit auto-unfold safety. | `MAX_ORG_HEADINGS = 5_000` |
 | `REQ-UI-01` | Provide 9 WCAG 2.1 AA/AAA color themes + Auto, Pure-Black OLED mode, Liquid Glass Finish (`Clear`/`Frosted`/`Matte`), 4 fonts (`Intel One Mono`, `SF Mono`, `SF Pro`, `New York`), theme-matched alternate app icons, haptics & key acoustics, and centered `760pt` iPadOS editorial layout. | Zero nested `.glassEffect`, zero `@State` layout loops |
-| `REQ-UI-02` | Render Copyleft mark everywhere in-app using native vector `CopyleftSymbol` (horizontally mirrored `c.circle` SF Symbol) — zero raw `U+1F12F` tofu boxes. | Full Dynamic Type + VoiceOver |
+| `REQ-UI-02` | Render `CopyrightNoticeRow` and `MITNC-1.0 (MIT + No Claude)` license metadata consistently across Settings and About with offline license text and upstream `the-shop/mitnc` link. | Full Dynamic Type + VoiceOver |
 | `REQ-IOS-01` | Provide all 6 iOS 26 system surfaces: slim adaptive Keyboard Accessory Bar, Share Sheet `"Append to *scratch*"`, Home/Lock Screen Widgets, Control Center quick-open, Dynamic Island Quick-Pin (Copy + Dismiss intents), and Siri App Shortcuts (`AppendToScratchIntent`, `ReadScratchIntent`). | Shared Keychain Group IPC (`MAX_PENDING_APPENDS = 64`) |
 | `REQ-PRIV-01` | Zero network requests, zero tracking, zero ads, zero third-party analytics SDKs; bundle `PrivacyInfo.xcprivacy` (`CA92.1`, `C617.1`) in all 3 targets and `ITSAppUsesNonExemptEncryption = false`. | 100% offline verifiable |

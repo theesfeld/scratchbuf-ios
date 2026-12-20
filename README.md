@@ -1,5 +1,7 @@
 # `scratchbuf` (`*scratch*`) for iOS & iPadOS
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 An immortal, zero-clutter **Emacs `*scratch*` buffer** built natively for iOS 26 & iPadOS 26 — powered by a `#![forbid(unsafe_code)]` pure-Rust core and a native TextKit 2 editor.
 
 - **One Immortal `*scratch*` Buffer:** Opens straight to your blinking cursor. Zero tabs, zero folders, zero titles, zero "New Note" prompts.
@@ -9,7 +11,7 @@ An immortal, zero-clutter **Emacs `*scratch*` buffer** built natively for iOS 26
 - **Org-Mode Master Toggle (Default OFF):** Flip ON in Settings to unlock `*` / `**` / `***` heading folding (`Folded → Children → Expanded`), Collapse/Expand All, `TODO`/`DONE` cycling, and Org keyboard pills.
 - **Universal Import/Export & Sync:** Import/export `.org`, `.md`, `.txt`, and any UTF-8 plain-text file, automatic Archive Snapshots (up to 50), and optional two-way Files / iCloud Drive plain-text sync.
 - **Native Apple Integrations:** Home & Lock Screen Widgets, Control Center quick-open, Dynamic Island quick-pin, Share Sheet `"Append to *scratch*"`, and Siri App Shortcuts.
-- **100% Free, Offline & Copyleft Open Source:** GNU GPLv3-or-later (`(ɔ) COPYLEFT 2027 william@theesfeld.net`). Zero network calls, zero telemetry, zero ads.
+- **100% Free, Offline & Source-Available (`MITNC-1.0`):** `Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>` (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). Zero network calls, zero telemetry, zero ads.
 
 ## Building & Testing
 
@@ -29,4 +31,4 @@ xcodebuild test -project scratchbuf.xcodeproj -scheme ScratchbufApp \
 
 ## License
 
-GNU General Public License v3.0 or later (`GPL-3.0-or-later`) with Section 7 Attribution & Apple App Store Additional Permission. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Source-Available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, upstream spec: [the-shop/mitnc](https://github.com/the-shop/mitnc)). See [LICENSE](LICENSE) and [NOTICE](NOTICE).

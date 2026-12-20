@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.92"
 authors = ["William Theesfeld <william@theesfeld.net>"]
 description = "Pure-Rust inline everyday math, Markdown, and Org-mode analyzer for scratchbuf-ios"
-license = "GPL-3.0-or-later"
+license-file = "../../LICENSE"
 
 [lib]
 name = "scratchbuf_core"
