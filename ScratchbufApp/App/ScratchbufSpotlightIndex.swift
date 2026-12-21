@@ -317,7 +317,7 @@ private actor SpotlightIndexCoordinator {
             debounceTask = Task {
                 try? await Task.sleep(for: Self.debounceDuration)
                 guard !Task.isCancelled else { return }
-                await self.onDebounceElapsed()
+                self.onDebounceElapsed()
             }
         }
     }

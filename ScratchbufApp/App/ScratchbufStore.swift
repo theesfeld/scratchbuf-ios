@@ -143,6 +143,7 @@ public final class ScratchbufStore {
 
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var latestLocalPersistTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingArchiveBodies: [String: String] = [:]
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var importTask: Task<Void, Never>?
     @ObservationIgnored private var linkSetupTask: Task<Void, Never>?
@@ -758,8 +759,17 @@ public final class ScratchbufStore {
         let indexSnapshot = archiveStore
         let idsToPrune = prunedIDs
         let io = documentIO
-        latestLocalPersistTask = Task {
+        pendingArchiveBodies[snap.id] = content
+        for prunedID in idsToPrune {
+            pendingArchiveBodies.removeValue(forKey: prunedID)
+        }
+        let previousPersist = latestLocalPersistTask
+        latestLocalPersistTask = Task { @MainActor [weak self] in
+            await previousPersist?.value
             await io.saveArchiveAsync(snapshot: snap, content: content, index: indexSnapshot, prunedIDs: idsToPrune)
+            if self?.pendingArchiveBodies[snap.id] == content {
+                self?.pendingArchiveBodies.removeValue(forKey: snap.id)
+            }
         }
         return snap
     }
@@ -774,7 +784,10 @@ public final class ScratchbufStore {
     }
 
     public func loadArchiveText(id: String) -> String {
-        documentIO.loadArchiveContent(id: id) ?? ""
+        if let pending = pendingArchiveBodies[id] {
+            return pending
+        }
+        return documentIO.loadArchiveContent(id: id) ?? ""
     }
 
     public func loadArchiveText(id: UUID) -> String {
@@ -827,7 +840,7 @@ public final class ScratchbufStore {
     }
 
     public func restoreArchive(id: String, preferences: ScratchbufPreferences) {
-        guard let content = documentIO.loadArchiveContent(id: id) else {
+        guard let content = pendingArchiveBodies[id] ?? documentIO.loadArchiveContent(id: id) else {
             showToast("Snapshot file could not be loaded.", isError: true)
             return
         }
@@ -850,7 +863,7 @@ public final class ScratchbufStore {
     }
 
     public func appendArchiveSnapshot(id: String, preferences: ScratchbufPreferences) {
-        guard let content = documentIO.loadArchiveContent(id: id) else {
+        guard let content = pendingArchiveBodies[id] ?? documentIO.loadArchiveContent(id: id) else {
             showToast("Snapshot file could not be loaded.", isError: true)
             return
         }
@@ -876,19 +889,27 @@ public final class ScratchbufStore {
     public func deleteArchives(ids: Set<String>) {
         guard !ids.isEmpty else { return }
         archiveStore.snapshots.removeAll { ids.contains($0.id) }
+        for id in ids {
+            pendingArchiveBodies.removeValue(forKey: id)
+        }
         archiveStore.updatedAt = ScratchbufCodec.rfc3339UTC()
         let indexSnapshot = archiveStore
         let io = documentIO
+        let previousPersist = latestLocalPersistTask
         latestLocalPersistTask = Task {
+            await previousPersist?.value
             await io.deleteArchivesAsync(ids: ids, index: indexSnapshot)
         }
     }
 
     public func clearAllArchives() {
         archiveStore.snapshots.removeAll()
+        pendingArchiveBodies.removeAll()
         archiveStore.updatedAt = ScratchbufCodec.rfc3339UTC()
         let io = documentIO
+        let previousPersist = latestLocalPersistTask
         latestLocalPersistTask = Task {
+            await previousPersist?.value
             await io.deleteAllArchivesAsync()
         }
     }
