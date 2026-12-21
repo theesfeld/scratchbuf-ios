@@ -3,6 +3,8 @@
 
 import SwiftUI
 import UniformTypeIdentifiers
+import QuickLook
+import PhotosUI
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -20,8 +22,10 @@ public struct ScratchbufRootView: View {
     @State private var showSettingsSheet = false
     @State private var showArchivesSheet = false
     @State private var showFileImporter = false
-    @State private var showLinkSyncPicker = false
-    @State private var presentLinkSyncAfterSettings = false
+    @State private var activeFileImporter: ActiveFileImporterKind = .importText
+    @State private var pendingSettingsFileImporter: ActiveFileImporterKind?
+    @State private var showPhotosPicker = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showFileExporter = false
     @State private var exportFormat: ScratchbufExportFormat = .md
     @State private var exportDocument = ScratchbufExportDocument(content: "")
@@ -94,9 +98,9 @@ public struct ScratchbufRootView: View {
         .sheet(
             isPresented: $showSettingsSheet,
             onDismiss: {
-                if presentLinkSyncAfterSettings {
-                    presentLinkSyncAfterSettings = false
-                    showLinkSyncPicker = true
+                if let pendingKind = pendingSettingsFileImporter {
+                    pendingSettingsFileImporter = nil
+                    presentFileImporter(pendingKind)
                 }
             }
         ) {
@@ -105,8 +109,12 @@ public struct ScratchbufRootView: View {
                 preferences: preferences,
                 haptics: haptics,
                 palette: palette,
+                onLinkSyncFolder: {
+                    pendingSettingsFileImporter = .linkSyncFolder
+                    showSettingsSheet = false
+                },
                 onLinkSyncFile: {
-                    presentLinkSyncAfterSettings = true
+                    pendingSettingsFileImporter = .linkSyncFile
                     showSettingsSheet = false
                 }
             )
@@ -120,23 +128,54 @@ public struct ScratchbufRootView: View {
                 .presentationDragIndicator(.visible)
                 .presentationBackground(palette.bgCanvas)
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.plainText, .text, .scratchbufMarkdown, .scratchbufOrg, .sourceCode, .json, .commaSeparatedText],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                store.beginImport(from: url, preferences: preferences)
+        .quickLookPreview($store.previewAttachmentURL)
+        .onChange(of: store.previewAttachmentURL) { _, newVal in
+            if newVal == nil {
+                store.dismissAttachmentPreview()
+            }
+        }
+        #if canImport(UIKit)
+        .sheet(
+            isPresented: Binding(
+                get: { store.shareAttachmentURL != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        store.dismissAttachmentShare()
+                    }
+                }
+            ),
+            onDismiss: {
+                store.dismissAttachmentShare()
+            }
+        ) {
+            if let shareURL = store.shareAttachmentURL {
+                AttachmentActivityShareView(url: shareURL) { [store = self.store] in
+                    store.dismissAttachmentShare()
+                }
+                .ignoresSafeArea()
+            }
+        }
+        #endif
+        .photosPicker(
+            isPresented: $showPhotosPicker,
+            selection: $selectedPhotoItems,
+            maxSelectionCount: 5,
+            matching: .any(of: [.images, .videos])
+        )
+        .onChange(of: selectedPhotoItems) { _, newItems in
+            guard !newItems.isEmpty else { return }
+            let picked = newItems
+            selectedPhotoItems = []
+            Task { @MainActor in
+                await importPickedPhotos(picked)
             }
         }
         .fileImporter(
-            isPresented: $showLinkSyncPicker,
-            allowedContentTypes: [.plainText, .text, .scratchbufMarkdown, .scratchbufOrg],
-            allowsMultipleSelection: false
+            isPresented: $showFileImporter,
+            allowedContentTypes: activeFileImporter.allowedContentTypes,
+            allowsMultipleSelection: activeFileImporter.allowsMultipleSelection
         ) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                store.beginLinkSyncFile(url, preferences: preferences)
-            }
+            handleFileImporterResult(result, kind: activeFileImporter)
         }
         .fileExporter(
             isPresented: $showFileExporter,
@@ -146,6 +185,25 @@ public struct ScratchbufRootView: View {
         ) { result in
             if case .success = result {
                 store.showToast("Exported \(exportFormat.defaultFilename)")
+            }
+        }
+        .alert(
+            "Delete Attachment?",
+            isPresented: Binding(
+                get: { store.pendingDeleteAttachmentFilename != nil },
+                set: { if !$0 { store.cancelDeleteAttachment() } }
+            )
+        ) {
+            Button("Delete File & Link", role: .destructive) {
+                haptics.warning()
+                store.confirmDeleteAttachment(preferences: preferences)
+            }
+            Button("Cancel", role: .cancel) {
+                store.cancelDeleteAttachment()
+            }
+        } message: {
+            if let filename = store.pendingDeleteAttachmentFilename {
+                Text(verbatim: "Remove \"\(filename)\" and its link from *scratch*? This cannot be undone.")
             }
         }
         .confirmationDialog(
@@ -174,34 +232,130 @@ public struct ScratchbufRootView: View {
             Text(verbatim: "Choose whether to append this file to *scratch* or replace the current buffer (a backup snapshot is saved automatically).")
         }
         .confirmationDialog(
-            "Link \(store.pendingLinkFilename ?? "File")",
+            "Link \(store.pendingLinkFilename ?? (store.pendingLinkTargetKind == .folder ? "Folder" : "File"))",
             isPresented: Binding(
                 get: { store.pendingLinkURL != nil },
-                set: { if !$0 { store.pendingLinkURL = nil; store.pendingLinkRemoteText = nil } }
+                set: { if !$0 { store.cancelPendingLink() } }
             ),
             titleVisibility: .visible
         ) {
-            Button("Keep Local & Push to File") {
-                completePendingLink(choice: .keepLocalAndPush)
+            Button(store.pendingLinkTargetKind == .folder ? "Keep Local & Push to Folder" : "Keep Local & Push to File") {
+                store.completePendingLink(choice: .keepLocalAndPush, preferences: preferences)
             }
-            Button("Load Linked File") {
-                completePendingLink(choice: .loadLinkedFile)
+            Button(store.pendingLinkTargetKind == .folder ? "Load From Folder" : "Load Linked File") {
+                store.completePendingLink(choice: .loadLinkedFile, preferences: preferences)
             }
             Button("Merge Both") {
-                completePendingLink(choice: .mergeBoth)
+                store.completePendingLink(choice: .mergeBoth, preferences: preferences)
             }
             Button("Cancel", role: .cancel) {
-                store.pendingLinkURL = nil
-                store.pendingLinkRemoteText = nil
+                store.cancelPendingLink()
             }
         } message: {
-            Text(verbatim: "Both *scratch* and this file contain text. Your current buffer will be saved to Archive Snapshots before syncing.")
+            Text(verbatim: store.pendingLinkTargetKind == .folder
+                ? "Both *scratch* and this folder's buffer contain text. Your current buffer will be saved to Archive Snapshots before syncing."
+                : "Both *scratch* and this file contain text. Your current buffer will be saved to Archive Snapshots before syncing.")
         }
     }
 
-    private func completePendingLink(choice: ScratchbufInitialSyncChoice) {
-        guard let url = store.pendingLinkURL, let remote = store.pendingLinkRemoteText else { return }
-        store.completeLinkSyncFile(url: url, remoteText: remote, choice: choice, preferences: preferences)
+    private func presentFileImporter(_ kind: ActiveFileImporterKind) {
+        activeFileImporter = kind
+        showFileImporter = true
+    }
+
+    private func handleFileImporterResult(_ result: Result<[URL], Error>, kind: ActiveFileImporterKind) {
+        switch result {
+        case .failure(let error):
+            let nsError = error as NSError
+            if !(nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError) {
+                store.showToast(error.localizedDescription, isError: true)
+            }
+        case .success(let urls):
+            guard !urls.isEmpty else { return }
+            switch kind {
+            case .importText:
+                if let url = urls.first {
+                    store.beginImport(from: url, preferences: preferences)
+                }
+            case .linkSyncFolder:
+                if let url = urls.first {
+                    store.beginLinkSyncFolder(url: url, preferences: preferences)
+                }
+            case .linkSyncFile:
+                if let url = urls.first {
+                    store.beginLinkSyncFile(url, preferences: preferences)
+                }
+            case .attachFiles:
+                Task { @MainActor in
+                    await importPickedAttachmentFiles(urls)
+                }
+            }
+        }
+    }
+
+    private func importPickedPhotos(_ items: [PhotosPickerItem]) async {
+        var insertedLinks: [String] = []
+
+        for item in items {
+            let fallbackExt = item.supportedContentTypes
+                .first(where: { $0.preferredFilenameExtension != nil })?
+                .preferredFilenameExtension
+            do {
+                guard let staged = try await item.loadTransferable(type: StagedPhotoTransferable.self) else {
+                    continue
+                }
+                defer { try? FileManager.default.removeItem(at: staged.stagedURL) }
+                let ext = staged.fileExtension.isEmpty ? fallbackExt : staged.fileExtension
+                if let link = await store.attachFromStagedFile(
+                    url: staged.stagedURL,
+                    suggestedName: nil,
+                    preferredExtension: ext,
+                    preferences: preferences,
+                    insertViaPendingSnippet: items.count == 1
+                ) {
+                    insertedLinks.append(link)
+                }
+            } catch {
+                store.showToast(error.localizedDescription, isError: true)
+            }
+        }
+
+        if items.count > 1, !insertedLinks.isEmpty {
+            store.queuePendingInsertSnippet(insertedLinks.joined(separator: "\n"))
+            if insertedLinks.count > 1 {
+                store.showToast("Attached \(insertedLinks.count) photos")
+            }
+        }
+    }
+
+    private func importPickedAttachmentFiles(_ urls: [URL]) async {
+        var insertedLinks: [String] = []
+
+        for url in urls {
+            do {
+                let staged = try await stageSecurityScopedFileForAttachment(url)
+                defer { try? FileManager.default.removeItem(at: staged.stagedURL) }
+                let ext = staged.fileExtension.isEmpty ? nil : staged.fileExtension
+                if let link = await store.attachFromStagedFile(
+                    url: staged.stagedURL,
+                    suggestedName: staged.suggestedName,
+                    preferredExtension: ext,
+                    preferences: preferences,
+                    insertViaPendingSnippet: urls.count == 1
+                ) {
+                    insertedLinks.append(link)
+                }
+            } catch {
+                store.showToast(error.localizedDescription, isError: true)
+            }
+        }
+
+        if urls.count > 1, !insertedLinks.isEmpty {
+            store.queuePendingInsertSnippet(insertedLinks.joined(separator: "\n"))
+            if insertedLinks.count > 1 {
+                store.showToast("Attached \(insertedLinks.count) files")
+            }
+        }
     }
 
     private func presentDefaultExport() {
@@ -245,6 +399,22 @@ public struct ScratchbufRootView: View {
                     }
 
                     Section {
+                        Button {
+                            haptics.subtleTap()
+                            showPhotosPicker = true
+                        } label: {
+                            Label("Attach Photo…", systemImage: "photo")
+                        }
+
+                        Button {
+                            haptics.subtleTap()
+                            presentFileImporter(.attachFiles)
+                        } label: {
+                            Label("Attach File…", systemImage: "paperclip")
+                        }
+                    }
+
+                    Section {
                         ShareLink(item: store.bufferText) {
                             Label("Share…", systemImage: "square.and.arrow.up")
                         }
@@ -258,7 +428,7 @@ public struct ScratchbufRootView: View {
                         .disabled(store.bufferText.isEmpty)
 
                         Button {
-                            showFileImporter = true
+                            presentFileImporter(.importText)
                         } label: {
                             Label("Import File…", systemImage: "square.and.arrow.down")
                         }
@@ -421,3 +591,151 @@ public struct ScratchbufRootView: View {
         }
     }
 }
+
+// MARK: - Unified File Importer Kind, Photo Transferable & Attachment Share Sheet
+
+private enum ActiveFileImporterKind: Equatable, Sendable {
+    case importText
+    case linkSyncFolder
+    case linkSyncFile
+    case attachFiles
+
+    var allowedContentTypes: [UTType] {
+        switch self {
+        case .importText:
+            [.plainText, .text, .scratchbufMarkdown, .scratchbufOrg, .sourceCode, .json, .commaSeparatedText]
+        case .linkSyncFolder:
+            [.folder]
+        case .linkSyncFile:
+            [.plainText, .text, .scratchbufMarkdown, .scratchbufOrg]
+        case .attachFiles:
+            [.item]
+        }
+    }
+
+    var allowsMultipleSelection: Bool {
+        self == .attachFiles
+    }
+}
+
+private struct StagedPhotoTransferable: Transferable, Sendable {
+    let stagedURL: URL
+    let fileExtension: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            try Self.copyReceivedFile(received.file)
+        }
+        FileRepresentation(importedContentType: .image) { received in
+            try Self.copyReceivedFile(received.file)
+        }
+        FileRepresentation(importedContentType: .item) { received in
+            try Self.copyReceivedFile(received.file)
+        }
+    }
+
+    private static func copyReceivedFile(_ sourceURL: URL) throws -> StagedPhotoTransferable {
+        let fm = FileManager.default
+        let vals = try? sourceURL.resourceValues(forKeys: [.fileSizeKey])
+        if let size = vals?.fileSize, size > ScratchbufDocumentIO.maxAttachmentBytes {
+            throw ScratchbufIOError.attachmentExceedsSizeLimit(bytes: Int64(size))
+        }
+        let ext = sourceURL.pathExtension
+        let tempFilename = ext.isEmpty
+            ? "scratchbuf-photo-\(UUID().uuidString)"
+            : "scratchbuf-photo-\(UUID().uuidString).\(ext)"
+        let destinationURL = fm.temporaryDirectory.appendingPathComponent(tempFilename)
+        if fm.fileExists(atPath: destinationURL.path) {
+            try? fm.removeItem(at: destinationURL)
+        }
+        try fm.copyItem(at: sourceURL, to: destinationURL)
+        return StagedPhotoTransferable(stagedURL: destinationURL, fileExtension: ext)
+    }
+}
+
+private struct StagedIncomingAttachment: Sendable {
+    let stagedURL: URL
+    let suggestedName: String
+    let fileExtension: String
+}
+
+private func stageSecurityScopedFileForAttachment(_ sourceURL: URL) async throws -> StagedIncomingAttachment {
+    try await Task.detached(priority: .utility) {
+        let didAccess = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        let fm = FileManager.default
+        try? fm.startDownloadingUbiquitousItem(at: sourceURL)
+
+        let originalName = sourceURL.lastPathComponent
+        let ext = sourceURL.pathExtension
+        let tempFilename = ext.isEmpty
+            ? "scratchbuf-incoming-\(UUID().uuidString)"
+            : "scratchbuf-incoming-\(UUID().uuidString).\(ext)"
+        let stagedURL = fm.temporaryDirectory.appendingPathComponent(tempFilename)
+
+        var coordError: NSError?
+        var copyResult: Result<Void, Error> = .success(())
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordError) { readURL in
+            do {
+                let vals = try? readURL.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+                if vals?.isDirectory == true {
+                    copyResult = .failure(ScratchbufIOError.invalidAttachmentFilename(readURL.lastPathComponent))
+                    return
+                }
+                if let size = vals?.fileSize, size > ScratchbufDocumentIO.maxAttachmentBytes {
+                    copyResult = .failure(ScratchbufIOError.attachmentExceedsSizeLimit(bytes: Int64(size)))
+                    return
+                }
+                if fm.fileExists(atPath: stagedURL.path) {
+                    try? fm.removeItem(at: stagedURL)
+                }
+                try fm.copyItem(at: readURL, to: stagedURL)
+            } catch {
+                copyResult = .failure(error)
+            }
+        }
+        if let coordError {
+            try? fm.removeItem(at: stagedURL)
+            throw coordError
+        }
+        do {
+            try copyResult.get()
+        } catch {
+            try? fm.removeItem(at: stagedURL)
+            throw error
+        }
+        return StagedIncomingAttachment(
+            stagedURL: stagedURL,
+            suggestedName: originalName,
+            fileExtension: ext
+        )
+    }.value
+}
+
+#if canImport(UIKit)
+private struct AttachmentActivityShareView: UIViewControllerRepresentable {
+    let url: URL
+    let onComplete: @MainActor @Sendable () -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(
+            activityItems: [url],
+            applicationActivities: nil
+        )
+        let completion = onComplete
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            Task { @MainActor in
+                completion()
+            }
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#endif

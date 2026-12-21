@@ -15,7 +15,8 @@ struct ScratchbufStoreTests {
         let suiteName = "com.theesfeld.scratchbuf.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName) ?? .standard
         let prefs = ScratchbufPreferences(defaults: defaults)
-        let io = ScratchbufDocumentIO(baseDirectory: dir)
+        let qlDir = dir.appendingPathComponent("ql-preview", isDirectory: true)
+        let io = ScratchbufDocumentIO(baseDirectory: dir, quickLookStagingDirectory: qlDir)
         let store = ScratchbufStore(documentIO: io)
         return (store, prefs, dir, defaults)
     }
@@ -233,5 +234,327 @@ struct ScratchbufStoreTests {
 
         let secondDrain = store.drainKeychainAppendQueue(preferences: prefs)
         #expect(secondDrain == 0)
+    }
+
+    // MARK: - Attachments & Folder Sync Tests
+
+    @Test("Rejects path-traversal, invalid characters, hidden files, and oversized attachment filenames")
+    func rejectsInvalidAttachmentFilenames() async {
+        let (store, _, dir, _) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        #expect(ScratchbufDocumentIO.isValidAttachmentFilename("2026-12-21-1430-photo.heic") == true)
+        #expect(ScratchbufDocumentIO.isValidAttachmentFilename("2026-12-21-invoice_final-2.pdf") == true)
+        #expect(ScratchbufDocumentIO.isValidAttachmentFilename(String(repeating: "a", count: 128)) == true)
+
+        let invalidNames = [
+            "",
+            ".",
+            "..",
+            ".DS_Store",
+            ".hidden.png",
+            "../secret.txt",
+            "sub/photo.png",
+            "sub\\photo.png",
+            "foo..bar.png",
+            "photo with space.png",
+            "photo%2Fslash.png",
+            "null\0byte.png",
+            "emoji-📸.png",
+            String(repeating: "a", count: 129),
+        ]
+        for bad in invalidNames {
+            #expect(ScratchbufDocumentIO.isValidAttachmentFilename(bad) == false)
+            do {
+                _ = try await store.documentIO.stageAttachmentForPreviewAsync(
+                    filename: bad,
+                    folderBookmarkBase64: nil,
+                    isFolderSync: false
+                )
+                Issue.record("Expected invalidAttachmentFilename for '\(bad)'")
+            } catch let err as ScratchbufIOError {
+                #expect(err == .invalidAttachmentFilename(bad))
+            } catch {
+                Issue.record("Unexpected error for '\(bad)': \(error)")
+            }
+        }
+    }
+
+    @Test("Sanitizes unnamed photo and named file attachment filenames and display labels")
+    func sanitizesAttachmentFilenamesAndLabels() {
+        var comps = DateComponents()
+        comps.year = 2026
+        comps.month = 12
+        comps.day = 21
+        comps.hour = 14
+        comps.minute = 30
+        let fixedDate = Calendar.current.date(from: comps) ?? Date()
+
+        let photo = ScratchbufDocumentIO.sanitizeAttachmentFilename(
+            suggestedName: nil,
+            fileExtension: "HEIC",
+            date: fixedDate
+        )
+        #expect(photo.filename == "2026-12-21-1430-photo.heic")
+        #expect(photo.displayLabel == "photo 14:30")
+        #expect(ScratchbufDocumentIO.isValidAttachmentFilename(photo.filename))
+
+        let named = ScratchbufDocumentIO.sanitizeAttachmentFilename(
+            suggestedName: "Q4 [Draft] (Final)\n.pdf",
+            fileExtension: "pdf",
+            date: fixedDate
+        )
+        #expect(named.filename == "2026-12-21-Q4-Draft-Final.pdf")
+        #expect(!named.displayLabel.contains("["))
+        #expect(!named.displayLabel.contains("]"))
+        #expect(!named.displayLabel.contains("("))
+        #expect(!named.displayLabel.contains(")"))
+        #expect(!named.displayLabel.contains("\n"))
+        #expect(ScratchbufDocumentIO.isValidAttachmentFilename(named.filename))
+    }
+
+    @Test("Formats attachment links cleanly for Markdown, Org-Mode, and Plain Text modes")
+    func formatsAttachmentLinksPerMode() {
+        let (store, _, dir, _) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let filename = "2026-12-21-1430-photo.heic"
+        let label = "photo 14:30"
+
+        #expect(
+            store.formattedAttachmentLink(filename: filename, displayLabel: label, formatMode: .markdown)
+                == "[photo 14:30](attachments/2026-12-21-1430-photo.heic)"
+        )
+        #expect(
+            store.formattedAttachmentLink(filename: filename, displayLabel: label, formatMode: .orgMode)
+                == "[[file:attachments/2026-12-21-1430-photo.heic][photo 14:30]]"
+        )
+        #expect(
+            store.formattedAttachmentLink(filename: filename, displayLabel: label, formatMode: .none)
+                == "attachments/2026-12-21-1430-photo.heic"
+        )
+    }
+
+    @Test("Saves local attachment, resolves collisions, stages QuickLook cache, cleans up cache, and deletes file + link")
+    func localAttachmentSaveStageCacheCleanupAndDelete() async throws {
+        let (store, prefs, dir, _) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payload = Data("PDF-BYTES-12345".utf8)
+        let first = try await store.documentIO.saveAttachmentDataAsync(
+            data: payload,
+            suggestedName: "invoice.pdf",
+            preferredExtension: "pdf",
+            folderBookmarkBase64: nil,
+            isFolderSync: false
+        )
+        #expect(first.filename.hasSuffix("-invoice.pdf"))
+        #expect(first.displayLabel == "invoice.pdf")
+        #expect(first.byteCount == Int64(payload.count))
+
+        // Collision on identical name produces `-2` suffix without overwriting the first file
+        let second = try await store.documentIO.saveAttachmentDataAsync(
+            data: Data("SECOND-PDF".utf8),
+            suggestedName: "invoice.pdf",
+            preferredExtension: "pdf",
+            folderBookmarkBase64: nil,
+            isFolderSync: false
+        )
+        #expect(second.filename != first.filename)
+        #expect(second.filename.hasSuffix("-invoice-2.pdf"))
+
+        // Stage for QuickLook into `<Caches>/ql-preview/<filename>`
+        let stagedURL = try await store.documentIO.stageAttachmentForPreviewAsync(
+            filename: first.filename,
+            folderBookmarkBase64: nil,
+            isFolderSync: false
+        )
+        #expect(stagedURL.lastPathComponent == first.filename)
+        #expect(FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect((try Data(contentsOf: stagedURL)) == payload)
+
+        // Dismiss preview clears QuickLook staging cache while keeping canonical file intact
+        store.previewAttachmentURL = stagedURL
+        store.dismissAttachmentPreview()
+        #expect(store.previewAttachmentURL == nil)
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        let canonicalURL = store.documentIO.attachmentsDirectory.appendingPathComponent(first.filename)
+        #expect(FileManager.default.fileExists(atPath: canonicalURL.path))
+
+        // Confirm delete removes both the canonical file and the link in bufferText
+        let link = store.formattedAttachmentLink(
+            filename: first.filename,
+            displayLabel: first.displayLabel,
+            formatMode: .markdown
+        )
+        store.updateBufferText("Header\n\(link)\nFooter", preferences: prefs)
+        store.requestDeleteAttachment(filename: first.filename)
+        #expect(store.pendingDeleteAttachmentFilename == first.filename)
+        await store.confirmDeleteAttachmentAsync(preferences: prefs)
+
+        #expect(store.pendingDeleteAttachmentFilename == nil)
+        #expect(!FileManager.default.fileExists(atPath: canonicalURL.path))
+        #expect(store.bufferText == "Header\nFooter")
+    }
+
+    @Test("Archive-safe orphan scanning protects attachments referenced in ArchiveSnapshots")
+    func archiveSafeOrphanScanningProtectsArchivedAttachments() async throws {
+        let (store, prefs, dir, _) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let activeSaved = try await store.documentIO.saveAttachmentDataAsync(
+            data: Data("active".utf8),
+            suggestedName: "active.png",
+            preferredExtension: "png",
+            folderBookmarkBase64: nil,
+            isFolderSync: false
+        )
+        let archivedSaved = try await store.documentIO.saveAttachmentDataAsync(
+            data: Data("archived".utf8),
+            suggestedName: "archived.pdf",
+            preferredExtension: "pdf",
+            folderBookmarkBase64: nil,
+            isFolderSync: false
+        )
+        let unusedSaved = try await store.documentIO.saveAttachmentDataAsync(
+            data: Data("unused".utf8),
+            suggestedName: "unused.jpg",
+            preferredExtension: "jpg",
+            folderBookmarkBase64: nil,
+            isFolderSync: false
+        )
+
+        // Put archived attachment in buffer, then clear buffer so it lives ONLY in ArchiveSnapshot
+        let archivedLink = store.formattedAttachmentLink(
+            filename: archivedSaved.filename,
+            displayLabel: archivedSaved.displayLabel,
+            formatMode: .orgMode
+        )
+        store.updateBufferText("Old note \(archivedLink)", preferences: prefs)
+        store.clearBufferWithAutoArchive(preferences: prefs)
+
+        // Put active attachment in current buffer; leave unusedSaved unreferenced everywhere
+        let activeLink = store.formattedAttachmentLink(
+            filename: activeSaved.filename,
+            displayLabel: activeSaved.displayLabel,
+            formatMode: .markdown
+        )
+        store.updateBufferText("Current \(activeLink)", preferences: prefs)
+
+        await store.refreshOrphanAttachmentsAsync()
+        let orphanNames = Set(store.orphanAttachments.map(\.filename))
+        #expect(orphanNames == Set([unusedSaved.filename]))
+        #expect(!orphanNames.contains(activeSaved.filename))
+        #expect(!orphanNames.contains(archivedSaved.filename))
+
+        // Clean unused deletes ONLY unusedSaved; active & archived files stay untouched on disk
+        let deleted = await store.cleanUnusedAttachmentsAsync()
+        #expect(deleted == 1)
+        #expect(store.orphanAttachments.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: store.documentIO.attachmentsDirectory.appendingPathComponent(activeSaved.filename).path))
+        #expect(FileManager.default.fileExists(atPath: store.documentIO.attachmentsDirectory.appendingPathComponent(archivedSaved.filename).path))
+        #expect(!FileManager.default.fileExists(atPath: store.documentIO.attachmentsDirectory.appendingPathComponent(unusedSaved.filename).path))
+    }
+
+    @Test("Migrates local attachments to linked sync folder without overwriting remote files and preserves on unlink")
+    func migratesLocalAttachmentsToSyncFolderAndPreservesOnUnlink() async throws {
+        let (store, prefs, dir, _) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let syncFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scratchbuf-sync-folder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: syncFolder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: syncFolder) }
+
+        // Save two local attachments before linking folder
+        let localOnly = try await store.documentIO.saveAttachmentDataAsync(
+            data: Data("LOCAL-BYTES".utf8),
+            suggestedName: "notes.pdf",
+            preferredExtension: "pdf",
+            folderBookmarkBase64: nil,
+            isFolderSync: false
+        )
+        let colliding = try await store.documentIO.saveAttachmentDataAsync(
+            data: Data("LOCAL-VERSION".utf8),
+            suggestedName: "shared.png",
+            preferredExtension: "png",
+            folderBookmarkBase64: nil,
+            isFolderSync: false
+        )
+
+        // Pre-populate remote folder with a file sharing `colliding.filename` (must NOT be overwritten!)
+        let remoteAttachments = syncFolder.appendingPathComponent("attachments", isDirectory: true)
+        try FileManager.default.createDirectory(at: remoteAttachments, withIntermediateDirectories: true)
+        let remoteCollidingURL = remoteAttachments.appendingPathComponent(colliding.filename)
+        try Data("REMOTE-AUTHORITATIVE".utf8).write(to: remoteCollidingURL)
+
+        let link = store.formattedAttachmentLink(
+            filename: localOnly.filename,
+            displayLabel: localOnly.displayLabel,
+            formatMode: .markdown
+        )
+        store.updateBufferText("Synced note \(link)", preferences: prefs)
+
+        // Probe folder & link it
+        let probe = try await store.documentIO.makeFolderBookmarkAndProbeAsync(
+            folderURL: syncFolder,
+            preferredFormat: .markdown
+        )
+        #expect(probe.bufferFilename == "scratch.md")
+        #expect(probe.existingText == nil)
+
+        try await store.completeLinkSyncFolderAsync(
+            url: syncFolder,
+            filename: probe.bufferFilename,
+            remoteText: "",
+            choice: .keepLocalAndPush,
+            preferences: prefs
+        )
+
+        #expect(store.syncState.effectiveTargetKind == .folder)
+        #expect(store.syncState.folderBufferFilename == "scratch.md")
+        #expect(FileManager.default.fileExists(atPath: syncFolder.appendingPathComponent("scratch.md").path))
+
+        // `localOnly` was migrated; `colliding` kept its remote bytes untouched
+        let migratedURL = remoteAttachments.appendingPathComponent(localOnly.filename)
+        #expect(FileManager.default.fileExists(atPath: migratedURL.path))
+        #expect((try Data(contentsOf: migratedURL)) == Data("LOCAL-BYTES".utf8))
+        #expect((try Data(contentsOf: remoteCollidingURL)) == Data("REMOTE-AUTHORITATIVE".utf8))
+
+        // Add a folder-only attachment while linked, remove it from local, and verify preserveFolderAttachmentsLocallyAsync restores it
+        let folderOnly = try await store.documentIO.saveAttachmentDataAsync(
+            data: Data("FOLDER-ONLY-DATA".utf8),
+            suggestedName: "diagram.png",
+            preferredExtension: "png",
+            folderBookmarkBase64: store.syncState.bookmarkDataBase64,
+            isFolderSync: true
+        )
+        let localDiagramURL = store.documentIO.attachmentsDirectory.appendingPathComponent(folderOnly.filename)
+        #expect(!FileManager.default.fileExists(atPath: localDiagramURL.path))
+
+        let preserved = await store.documentIO.preserveFolderAttachmentsLocallyAsync(
+            filenames: Set([folderOnly.filename]),
+            folderBookmarkBase64: store.syncState.bookmarkDataBase64 ?? ""
+        )
+        #expect(preserved == 1)
+        #expect((try Data(contentsOf: localDiagramURL)) == Data("FOLDER-ONLY-DATA".utf8))
+    }
+
+    @Test("Decodes legacy v1 ScratchbufSyncStateDocument without target_kind as .file")
+    func decodesLegacySyncStateDocumentBackwardCompatibly() throws {
+        let legacyJSON = """
+        {
+          "schema_version": 1,
+          "status": "active",
+          "updated_at": "2026-12-20T00:00:00.000Z",
+          "bookmark_data_base64": "YWJj",
+          "linked_filename": "scratch.md"
+        }
+        """
+        let doc = try JSONDecoder().decode(ScratchbufSyncStateDocument.self, from: Data(legacyJSON.utf8))
+        #expect(doc.targetKind == nil)
+        #expect(doc.folderBufferFilename == nil)
+        #expect(doc.effectiveTargetKind == .file)
+        #expect(doc.isFolderSync == false)
     }
 }

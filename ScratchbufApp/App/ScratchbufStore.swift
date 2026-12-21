@@ -50,16 +50,25 @@ public final class ScratchbufStore {
     public var findTriggerID: Int = 0
     public var jumpToBottomTriggerID: Int = 0
 
-    /// Pending initial link dialog when both local `*scratch*` and chosen file are non-empty.
+    /// Pending initial link dialog when both local `*scratch*` and chosen file/folder are non-empty.
     public var pendingLinkURL: URL?
     public var pendingLinkRemoteText: String?
     public var pendingLinkFilename: String?
     public var pendingLinkBookmarkBase64: String?
     public var pendingLinkRemoteModDate: Date?
+    public var pendingLinkTargetKind: ScratchbufSyncTargetKind = .file
+    public var pendingLinkFolderBufferFilename: String?
 
     /// Pending import dialog when local `*scratch*` is non-empty.
     public var pendingImportText: String?
     public var pendingImportFilename: String?
+
+    /// Attachment QuickLook preview, Share sheet, delete confirmation, orphan cleanup, and caret insert snippet.
+    public var previewAttachmentURL: URL?
+    public var shareAttachmentURL: URL?
+    public var pendingDeleteAttachmentFilename: String?
+    public var orphanAttachments: [ScratchbufOrphanAttachment] = []
+    public var pendingInsertSnippet: (id: Int, text: String)?
 
     /// Non-observed live cursor & scroll state so 120Hz scrolling never invalidates SwiftUI.
     @ObservationIgnored public var liveCursorUTF16: Int = 0
@@ -95,6 +104,10 @@ public final class ScratchbufStore {
     @ObservationIgnored private var importTask: Task<Void, Never>?
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var pushTask: Task<Void, Never>?
+    @ObservationIgnored private var attachmentTask: Task<Void, Never>?
+    @ObservationIgnored private var orphanScanTask: Task<Void, Never>?
+    @ObservationIgnored private var preserveAttachmentsTask: Task<Void, Never>?
+    @ObservationIgnored private var nextInsertSnippetID: Int = 0
 
     public init(
         bridge: ScratchbufBridge = ScratchbufBridge(),
@@ -632,6 +645,395 @@ public final class ScratchbufStore {
         }
     }
 
+    // MARK: - Plain-Text Attachments (Local-First + Optional Folder Sync)
+
+    public var isFolderSyncActive: Bool {
+        syncState.isFolderSync
+            && (syncState.status == .active || syncState.status == .conflictResolved)
+            && syncState.bookmarkDataBase64 != nil
+    }
+
+    public var orphanAttachmentsTotalBytes: Int64 {
+        orphanAttachments.reduce(0) { $0 + $1.byteCount }
+    }
+
+    private func activeSyncFolderBookmark(preferences: ScratchbufPreferences? = nil) -> String? {
+        if let preferences, !preferences.icloudSyncEnabled {
+            return nil
+        }
+        guard isFolderSyncActive else { return nil }
+        return syncState.bookmarkDataBase64
+    }
+
+    public func formattedAttachmentLink(
+        filename: String,
+        displayLabel: String,
+        formatMode: ScratchbufFormatMode
+    ) -> String {
+        let safeLabel = displayLabel
+            .replacingOccurrences(of: "[", with: "")
+            .replacingOccurrences(of: "]", with: "")
+            .replacingOccurrences(of: "(", with: "")
+            .replacingOccurrences(of: ")", with: "")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = safeLabel.isEmpty ? filename : safeLabel
+        switch formatMode {
+        case .markdown:
+            return "[\(label)](attachments/\(filename))"
+        case .orgMode:
+            return "[[file:attachments/\(filename)][\(label)]]"
+        case .none:
+            return "attachments/\(filename)"
+        }
+    }
+
+    public func queuePendingInsertSnippet(_ text: String) {
+        guard !text.isEmpty else { return }
+        nextInsertSnippetID &+= 1
+        pendingInsertSnippet = (id: nextInsertSnippetID, text: text)
+    }
+
+    public func consumePendingInsertSnippet(id: Int) {
+        if pendingInsertSnippet?.id == id {
+            pendingInsertSnippet = nil
+        }
+    }
+
+    public func allReferencedAttachmentFilenames() -> Set<String> {
+        var texts: [String] = [bufferText]
+        texts.reserveCapacity(1 + archiveStore.snapshots.count)
+        for snapshot in archiveStore.snapshots {
+            texts.append(snapshot.content)
+        }
+        return ScratchbufDocumentIO.extractReferencedAttachmentFilenames(from: texts)
+    }
+
+    /// Removes Markdown, Org-Mode, and bare links referencing `attachments/<filename>` cleanly,
+    /// dropping lines that contained only the attachment link while preserving indentation and prose.
+    public static func removingAttachmentLinks(for filename: String, from text: String) -> String {
+        guard ScratchbufDocumentIO.isValidAttachmentFilename(filename), !text.isEmpty else {
+            return text
+        }
+        let escaped = NSRegularExpression.escapedPattern(for: filename)
+        let pattern =
+            "(?:!?\\[[^\\]\\n]*\\]\\((?:\\./)?attachments/\(escaped)\\))"
+            + "|(?:\\[\\[(?:file:)?(?:\\./)?attachments/\(escaped)\\]\\[[^\\]\\n]*\\]\\])"
+            + "|(?:\\[\\[(?:file:)?(?:\\./)?attachments/\(escaped)\\]\\])"
+            + "|(?:(?:\\./)?attachments/\(escaped)(?![A-Za-z0-9._/-]))"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+            return text
+        }
+
+        let lines = text.components(separatedBy: "\n")
+        var keptLines: [String] = []
+        keptLines.reserveCapacity(lines.count)
+
+        for line in lines {
+            let nsLine = line as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+            let matches = regex.matches(in: line, options: [], range: fullRange)
+            if matches.isEmpty {
+                keptLines.append(line)
+                continue
+            }
+            let stripped = regex.stringByReplacingMatches(
+                in: line,
+                options: [],
+                range: fullRange,
+                withTemplate: ""
+            )
+            if stripped.trimmingCharacters(in: .whitespaces).isEmpty {
+                continue
+            }
+            // Preserve leading indentation, collapse internal double spaces, trim trailing whitespace.
+            let leadingIndent = String(stripped.prefix(while: { $0 == " " || $0 == "\t" }))
+            var body = String(stripped.dropFirst(leadingIndent.count))
+            while body.contains("  ") {
+                body = body.replacingOccurrences(of: "  ", with: " ")
+            }
+            while body.last == " " || body.last == "\t" {
+                body.removeLast()
+            }
+            keptLines.append(leadingIndent + body)
+        }
+
+        return keptLines.joined(separator: "\n")
+    }
+
+    @discardableResult
+    public func attachFromStagedFile(
+        url: URL,
+        suggestedName: String? = nil,
+        preferredExtension: String? = nil,
+        preferences: ScratchbufPreferences,
+        insertViaPendingSnippet: Bool = false
+    ) async -> String? {
+        let io = documentIO
+        let folderBookmark = activeSyncFolderBookmark(preferences: preferences)
+        let isFolder = folderBookmark != nil
+        do {
+            let saved = try await io.saveAttachmentAsync(
+                sourceFileURL: url,
+                suggestedName: suggestedName,
+                preferredExtension: preferredExtension,
+                folderBookmarkBase64: folderBookmark,
+                isFolderSync: isFolder
+            )
+            let link = formattedAttachmentLink(
+                filename: saved.filename,
+                displayLabel: saved.displayLabel,
+                formatMode: preferences.formatMode
+            )
+            if insertViaPendingSnippet {
+                nextInsertSnippetID &+= 1
+                pendingInsertSnippet = (id: nextInsertSnippetID, text: link)
+            }
+            showToast("Attached \(saved.displayLabel)")
+            return link
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func attachFromData(
+        _ data: Data,
+        suggestedName: String? = nil,
+        preferredExtension: String,
+        preferences: ScratchbufPreferences,
+        insertViaPendingSnippet: Bool = false
+    ) async -> String? {
+        let io = documentIO
+        let folderBookmark = activeSyncFolderBookmark(preferences: preferences)
+        let isFolder = folderBookmark != nil
+        do {
+            let saved = try await io.saveAttachmentDataAsync(
+                data: data,
+                suggestedName: suggestedName,
+                preferredExtension: preferredExtension,
+                folderBookmarkBase64: folderBookmark,
+                isFolderSync: isFolder
+            )
+            let link = formattedAttachmentLink(
+                filename: saved.filename,
+                displayLabel: saved.displayLabel,
+                formatMode: preferences.formatMode
+            )
+            if insertViaPendingSnippet {
+                nextInsertSnippetID &+= 1
+                pendingInsertSnippet = (id: nextInsertSnippetID, text: link)
+            }
+            showToast("Attached \(saved.displayLabel)")
+            return link
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+            return nil
+        }
+    }
+
+    public func openAttachmentPreview(filename: String) {
+        guard ScratchbufDocumentIO.isValidAttachmentFilename(filename) else {
+            showToast("Invalid attachment filename.", isError: true)
+            return
+        }
+        let io = documentIO
+        let folderBookmark = activeSyncFolderBookmark()
+        let isFolder = folderBookmark != nil
+
+        attachmentTask?.cancel()
+        attachmentTask = Task { @MainActor [weak self] in
+            let downloadingMessage = "Downloading \(filename)…"
+            let slowToastTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let self else { return }
+                self.showToast(downloadingMessage)
+            }
+            defer { slowToastTask.cancel() }
+
+            do {
+                let stagedURL = try await io.stageAttachmentForPreviewAsync(
+                    filename: filename,
+                    folderBookmarkBase64: folderBookmark,
+                    isFolderSync: isFolder
+                )
+                slowToastTask.cancel()
+                guard !Task.isCancelled, let self else { return }
+                if self.toast?.text == downloadingMessage {
+                    self.dismissToast()
+                }
+                self.previewAttachmentURL = stagedURL
+            } catch {
+                slowToastTask.cancel()
+                guard !Task.isCancelled, let self else { return }
+                self.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    public func dismissAttachmentPreview() {
+        previewAttachmentURL = nil
+        if shareAttachmentURL == nil {
+            documentIO.clearQuickLookStagingCache()
+        }
+    }
+
+    public func prepareAttachmentShare(filename: String) {
+        guard ScratchbufDocumentIO.isValidAttachmentFilename(filename) else {
+            showToast("Invalid attachment filename.", isError: true)
+            return
+        }
+        let io = documentIO
+        let folderBookmark = activeSyncFolderBookmark()
+        let isFolder = folderBookmark != nil
+
+        attachmentTask?.cancel()
+        attachmentTask = Task { @MainActor [weak self] in
+            let downloadingMessage = "Downloading \(filename)…"
+            let slowToastTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let self else { return }
+                self.showToast(downloadingMessage)
+            }
+            defer { slowToastTask.cancel() }
+
+            do {
+                let stagedURL = try await io.stageAttachmentForPreviewAsync(
+                    filename: filename,
+                    folderBookmarkBase64: folderBookmark,
+                    isFolderSync: isFolder
+                )
+                slowToastTask.cancel()
+                guard !Task.isCancelled, let self else { return }
+                if self.toast?.text == downloadingMessage {
+                    self.dismissToast()
+                }
+                self.shareAttachmentURL = stagedURL
+            } catch {
+                slowToastTask.cancel()
+                guard !Task.isCancelled, let self else { return }
+                self.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    public func dismissAttachmentShare() {
+        shareAttachmentURL = nil
+        if previewAttachmentURL == nil {
+            documentIO.clearQuickLookStagingCache()
+        }
+    }
+
+    public func requestDeleteAttachment(filename: String) {
+        guard ScratchbufDocumentIO.isValidAttachmentFilename(filename) else { return }
+        pendingDeleteAttachmentFilename = filename
+    }
+
+    public func cancelDeleteAttachment() {
+        pendingDeleteAttachmentFilename = nil
+    }
+
+    public func confirmDeleteAttachment(preferences: ScratchbufPreferences) {
+        guard pendingDeleteAttachmentFilename != nil else { return }
+        attachmentTask?.cancel()
+        attachmentTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.confirmDeleteAttachmentAsync(preferences: preferences)
+        }
+    }
+
+    public func confirmDeleteAttachmentAsync(preferences: ScratchbufPreferences) async {
+        guard let filename = pendingDeleteAttachmentFilename else { return }
+        pendingDeleteAttachmentFilename = nil
+
+        let updatedText = Self.removingAttachmentLinks(for: filename, from: bufferText)
+        if updatedText != bufferText {
+            updateBufferText(updatedText, preferences: preferences)
+            flushPersistence(preferences: preferences, reloadWidgets: false)
+        }
+
+        orphanAttachments.removeAll { $0.filename == filename }
+
+        let io = documentIO
+        let folderBookmark = activeSyncFolderBookmark(preferences: preferences)
+        let isFolder = folderBookmark != nil
+
+        do {
+            try await io.deleteAttachmentAsync(
+                filename: filename,
+                folderBookmarkBase64: folderBookmark,
+                isFolderSync: isFolder
+            )
+            guard !Task.isCancelled else { return }
+            showToast("Deleted \(filename)")
+        } catch {
+            guard !Task.isCancelled else { return }
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func refreshOrphanAttachments(preferences: ScratchbufPreferences? = nil) {
+        orphanScanTask?.cancel()
+        orphanScanTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.refreshOrphanAttachmentsAsync(preferences: preferences)
+        }
+    }
+
+    public func refreshOrphanAttachmentsAsync(preferences: ScratchbufPreferences? = nil) async {
+        let referenced = allReferencedAttachmentFilenames()
+        let io = documentIO
+        let folderBookmark = activeSyncFolderBookmark(preferences: preferences)
+        let isFolder = folderBookmark != nil
+        let found = await io.scanOrphanAttachmentsAsync(
+            referenced: referenced,
+            folderBookmarkBase64: folderBookmark,
+            isFolderSync: isFolder
+        )
+        guard !Task.isCancelled else { return }
+        orphanAttachments = found
+    }
+
+    public func cleanUnusedAttachments(preferences: ScratchbufPreferences? = nil) {
+        orphanScanTask?.cancel()
+        orphanScanTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.cleanUnusedAttachmentsAsync(preferences: preferences)
+        }
+    }
+
+    @discardableResult
+    public func cleanUnusedAttachmentsAsync(preferences: ScratchbufPreferences? = nil) async -> Int {
+        // Re-scan right before deleting so files referenced by buffer or archives are NEVER removed.
+        let referenced = allReferencedAttachmentFilenames()
+        let io = documentIO
+        let folderBookmark = activeSyncFolderBookmark(preferences: preferences)
+        let isFolder = folderBookmark != nil
+        let freshOrphans = await io.scanOrphanAttachmentsAsync(
+            referenced: referenced,
+            folderBookmarkBase64: folderBookmark,
+            isFolderSync: isFolder
+        )
+        guard !Task.isCancelled else { return 0 }
+        guard !freshOrphans.isEmpty else {
+            orphanAttachments = []
+            return 0
+        }
+        let deleted = await io.deleteOrphanAttachmentsAsync(
+            freshOrphans,
+            folderBookmarkBase64: folderBookmark,
+            isFolderSync: isFolder
+        )
+        guard !Task.isCancelled else { return deleted }
+        orphanAttachments = []
+        if deleted > 0 {
+            showToast("Cleaned \(deleted) unused attachment\(deleted == 1 ? "" : "s")")
+        }
+        return deleted
+    }
+
     // MARK: - Optional Two-Way Files / iCloud Drive Sync (100% Off-MainActor NSFileCoordinator)
 
     public func beginLinkSyncFile(_ url: URL, preferences: ScratchbufPreferences) {
@@ -646,6 +1048,8 @@ public final class ScratchbufStore {
                 let remoteNonEmpty = !read.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 self.pendingLinkBookmarkBase64 = bookmarkBase64
                 self.pendingLinkRemoteModDate = read.modifiedAt
+                self.pendingLinkTargetKind = .file
+                self.pendingLinkFolderBufferFilename = nil
                 if localNonEmpty && remoteNonEmpty && read.text != self.bufferText {
                     self.pendingLinkURL = url
                     self.pendingLinkRemoteText = read.text
@@ -670,6 +1074,88 @@ public final class ScratchbufStore {
                 self.showToast(error.localizedDescription, isError: true)
             }
         }
+    }
+
+    public func beginLinkSyncFolder(url: URL, preferences: ScratchbufPreferences) {
+        let io = documentIO
+        let preferredFormat = preferences.formatMode
+        pushTask?.cancel()
+        syncTask?.cancel()
+        syncTask = Task { @MainActor [weak self] in
+            do {
+                let probe = try await io.makeFolderBookmarkAndProbeAsync(
+                    folderURL: url,
+                    preferredFormat: preferredFormat
+                )
+                guard !Task.isCancelled, let self else { return }
+                let existingText = probe.existingText ?? ""
+                let localNonEmpty = !self.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let remoteNonEmpty = !existingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                self.pendingLinkBookmarkBase64 = probe.bookmarkBase64
+                self.pendingLinkRemoteModDate = probe.modifiedAt
+                self.pendingLinkTargetKind = .folder
+                self.pendingLinkFolderBufferFilename = probe.bufferFilename
+                if localNonEmpty && remoteNonEmpty && existingText != self.bufferText {
+                    self.pendingLinkURL = url
+                    self.pendingLinkRemoteText = existingText
+                    self.pendingLinkFilename = "\(probe.folderName)/\(probe.bufferFilename)"
+                } else if remoteNonEmpty && !localNonEmpty {
+                    try await self.completeLinkSyncFolderAsync(
+                        url: url,
+                        filename: probe.bufferFilename,
+                        remoteText: existingText,
+                        choice: .loadLinkedFile,
+                        preferences: preferences
+                    )
+                } else {
+                    try await self.completeLinkSyncFolderAsync(
+                        url: url,
+                        filename: probe.bufferFilename,
+                        remoteText: existingText,
+                        choice: .keepLocalAndPush,
+                        preferences: preferences
+                    )
+                }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    public func completePendingLink(
+        choice: ScratchbufInitialSyncChoice,
+        preferences: ScratchbufPreferences
+    ) {
+        guard let url = pendingLinkURL, let remote = pendingLinkRemoteText else { return }
+        if pendingLinkTargetKind == .folder {
+            let filename = pendingLinkFolderBufferFilename
+                ?? ScratchbufExportFormat.defaultFormat(for: preferences.formatMode).defaultFilename
+            completeLinkSyncFolder(
+                url: url,
+                filename: filename,
+                remoteText: remote,
+                choice: choice,
+                preferences: preferences
+            )
+        } else {
+            completeLinkSyncFile(
+                url: url,
+                remoteText: remote,
+                choice: choice,
+                preferences: preferences
+            )
+        }
+    }
+
+    public func cancelPendingLink() {
+        pendingLinkURL = nil
+        pendingLinkRemoteText = nil
+        pendingLinkFilename = nil
+        pendingLinkBookmarkBase64 = nil
+        pendingLinkRemoteModDate = nil
+        pendingLinkTargetKind = .file
+        pendingLinkFolderBufferFilename = nil
     }
 
     public func completeLinkSyncFile(
@@ -705,11 +1191,7 @@ public final class ScratchbufStore {
         let io = documentIO
         let cachedBookmark = pendingLinkBookmarkBase64
         let cachedRemoteMod = pendingLinkRemoteModDate
-        pendingLinkURL = nil
-        pendingLinkRemoteText = nil
-        pendingLinkFilename = nil
-        pendingLinkBookmarkBase64 = nil
-        pendingLinkRemoteModDate = nil
+        cancelPendingLink()
 
         let bookmarkBase64: String
         if let cachedBookmark {
@@ -752,6 +1234,8 @@ public final class ScratchbufStore {
         syncState.updatedAt = now
         syncState.bookmarkDataBase64 = bookmarkBase64
         syncState.linkedFilename = url.lastPathComponent
+        syncState.targetKind = .file
+        syncState.folderBufferFilename = nil
         syncState.lastSyncedSHA256 = sha
         syncState.lastSyncedAt = now
         syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(remoteMod ?? Date())
@@ -771,6 +1255,126 @@ public final class ScratchbufStore {
         showToast("Linked \(url.lastPathComponent)")
     }
 
+    public func completeLinkSyncFolder(
+        url: URL,
+        filename: String,
+        remoteText: String,
+        choice: ScratchbufInitialSyncChoice,
+        preferences: ScratchbufPreferences
+    ) {
+        pushTask?.cancel()
+        syncTask?.cancel()
+        syncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.completeLinkSyncFolderAsync(
+                    url: url,
+                    filename: filename,
+                    remoteText: remoteText,
+                    choice: choice,
+                    preferences: preferences
+                )
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    public func completeLinkSyncFolderAsync(
+        url: URL,
+        filename: String,
+        remoteText: String,
+        choice: ScratchbufInitialSyncChoice,
+        preferences: ScratchbufPreferences
+    ) async throws {
+        let io = documentIO
+        let cachedBookmark = pendingLinkBookmarkBase64
+        let cachedRemoteMod = pendingLinkRemoteModDate
+        cancelPendingLink()
+
+        let bookmarkBase64: String
+        if let cachedBookmark {
+            bookmarkBase64 = cachedBookmark
+        } else {
+            bookmarkBase64 = try await io.makeBookmarkAsync(for: url)
+        }
+        guard !Task.isCancelled else { return }
+
+        if !bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = saveArchiveSnapshot(
+                content: bufferText,
+                reason: .syncInitialLink,
+                preferences: preferences
+            )
+        }
+
+        let safeFilename = ScratchbufDocumentIO.isValidAttachmentFilename(filename)
+            ? filename
+            : ScratchbufExportFormat.defaultFormat(for: preferences.formatMode).defaultFilename
+        let childFileURL = url.appendingPathComponent(safeFilename)
+
+        let finalText: String
+        let remoteMod: Date?
+        switch choice {
+        case .keepLocalAndPush:
+            finalText = bufferText
+            remoteMod = try await io.writeExternalPlainTextAsync(
+                finalText,
+                to: childFileURL,
+                securityScopeURL: url
+            )
+        case .loadLinkedFile:
+            finalText = remoteText
+            remoteMod = cachedRemoteMod
+        case .mergeBoth:
+            let sep = bufferText.hasSuffix("\n") ? "\n" : "\n\n"
+            finalText = bufferText + sep + remoteText
+            remoteMod = try await io.writeExternalPlainTextAsync(
+                finalText,
+                to: childFileURL,
+                securityScopeURL: url
+            )
+        }
+        guard !Task.isCancelled else { return }
+
+        let now = ScratchbufCodec.rfc3339UTC()
+        preferences.icloudSyncEnabled = true
+        let sha = ScratchbufCodec.sha256Hex(finalText)
+
+        syncState = ScratchbufSyncStateDocument()
+        syncState.status = .active
+        syncState.updatedAt = now
+        syncState.bookmarkDataBase64 = bookmarkBase64
+        syncState.linkedFilename = url.lastPathComponent
+        syncState.targetKind = .folder
+        syncState.folderBufferFilename = safeFilename
+        syncState.lastSyncedSHA256 = sha
+        syncState.lastSyncedAt = now
+        syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(remoteMod ?? Date())
+        syncState.lastErrorMessage = nil
+        io.saveSyncState(syncState)
+
+        bufferText = finalText
+        bufferRevision += 1
+        lastBufferModifiedAt = now
+        reanalyze(preferences: preferences)
+        do {
+            try io.saveBuffer(bufferText)
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+        publishKeychainSnapshot(preferences: preferences, reloadWidgets: true)
+
+        let migratedCount = await io.migrateLocalAttachmentsToFolderAsync(folderBookmarkBase64: bookmarkBase64)
+        guard !Task.isCancelled else { return }
+        if migratedCount > 0 {
+            showToast("Linked \(url.lastPathComponent) · synced \(migratedCount) attachment\(migratedCount == 1 ? "" : "s")")
+        } else {
+            showToast("Linked folder \(url.lastPathComponent)")
+        }
+    }
+
     public func syncWithLinkedFile(preferences: ScratchbufPreferences) {
         guard preferences.icloudSyncEnabled,
               syncState.status == .active || syncState.status == .conflictResolved,
@@ -779,6 +1383,8 @@ public final class ScratchbufStore {
         }
         let io = documentIO
         let baseSHA = syncState.lastSyncedSHA256
+        let targetKind = syncState.effectiveTargetKind
+        let folderBufferFilename = syncState.folderBufferFilename
         let expectedLocalText = bufferText
         let expectedLocalModified = lastBufferModifiedAt
 
@@ -786,12 +1392,21 @@ public final class ScratchbufStore {
         syncTask?.cancel()
         syncTask = Task { @MainActor [weak self] in
             do {
-                let outcome = try await io.resolveBookmarkAndReadAsync(base64: bookmark)
+                let outcome = try await io.resolveBookmarkAndReadAsync(
+                    base64: bookmark,
+                    targetKind: targetKind,
+                    folderBufferFilename: folderBufferFilename
+                )
                 guard !Task.isCancelled, let self, preferences.icloudSyncEnabled else { return }
                 let now = ScratchbufCodec.rfc3339UTC()
                 if let refreshed = outcome.resolved.refreshedBookmark {
                     self.syncState.bookmarkDataBase64 = refreshed
                 }
+
+                let scopeURL = outcome.resolved.url
+                let targetFileURL: URL = targetKind == .folder
+                    ? scopeURL.appendingPathComponent(outcome.read.filename)
+                    : scopeURL
 
                 let currentLocal = self.bufferText
                 let localSHA = ScratchbufCodec.sha256Hex(currentLocal)
@@ -813,7 +1428,11 @@ public final class ScratchbufStore {
                 let remoteChanged = remoteSHA != baseSHA
 
                 if localChanged && !remoteChanged {
-                    let writtenMod = try await io.writeExternalPlainTextAsync(currentLocal, to: outcome.resolved.url)
+                    let writtenMod = try await io.writeExternalPlainTextAsync(
+                        currentLocal,
+                        to: targetFileURL,
+                        securityScopeURL: scopeURL
+                    )
                     guard !Task.isCancelled else { return }
                     self.syncState.lastSyncedSHA256 = localSHA
                     if let mod = writtenMod {
@@ -843,7 +1462,8 @@ public final class ScratchbufStore {
                         remoteSHA: remoteSHA,
                         remoteFilename: outcome.read.filename,
                         remoteModifiedAt: outcome.read.modifiedAt,
-                        remoteURL: outcome.resolved.url,
+                        remoteURL: targetFileURL,
+                        securityScopeURL: scopeURL,
                         preferences: preferences
                     )
                     guard !Task.isCancelled else { return }
@@ -875,6 +1495,8 @@ public final class ScratchbufStore {
         guard localSHA != baseSHA else { return }
 
         let io = documentIO
+        let targetKind = syncState.effectiveTargetKind
+        let folderBufferFilename = syncState.folderBufferFilename
         let expectedLocalModified = lastBufferModifiedAt
 
         pushTask?.cancel()
@@ -884,7 +1506,9 @@ public final class ScratchbufStore {
                     text: textToPush,
                     localSHA256: localSHA,
                     expectedBaseSHA256: baseSHA,
-                    bookmarkBase64: bookmark
+                    bookmarkBase64: bookmark,
+                    targetKind: targetKind,
+                    folderBufferFilename: folderBufferFilename
                 )
                 guard !Task.isCancelled, let self, preferences.icloudSyncEnabled else { return }
                 let now = ScratchbufCodec.rfc3339UTC()
@@ -901,7 +1525,7 @@ public final class ScratchbufStore {
                     self.syncState.lastErrorMessage = nil
                     io.saveSyncState(self.syncState)
 
-                case .remoteChanged(let refreshed, let remoteURL, let remoteText, let filename, let remoteMod):
+                case .remoteChanged(let refreshed, let remoteURL, let securityScopeURL, let remoteText, let filename, let remoteMod):
                     if let fresh = refreshed {
                         self.syncState.bookmarkDataBase64 = fresh
                     }
@@ -917,6 +1541,7 @@ public final class ScratchbufStore {
                         remoteFilename: filename,
                         remoteModifiedAt: remoteMod,
                         remoteURL: remoteURL,
+                        securityScopeURL: securityScopeURL,
                         preferences: preferences
                     )
                     guard !Task.isCancelled else { return }
@@ -941,6 +1566,7 @@ public final class ScratchbufStore {
         remoteFilename: String,
         remoteModifiedAt: Date?,
         remoteURL: URL,
+        securityScopeURL: URL,
         preferences: ScratchbufPreferences
     ) async throws {
         let io = documentIO
@@ -974,7 +1600,11 @@ public final class ScratchbufStore {
                 reason: .syncConflictRemote,
                 preferences: preferences
             )
-            let writtenMod = try await io.writeExternalPlainTextAsync(localText, to: remoteURL)
+            let writtenMod = try await io.writeExternalPlainTextAsync(
+                localText,
+                to: remoteURL,
+                securityScopeURL: securityScopeURL
+            )
             guard !Task.isCancelled else { return }
             syncState.lastSyncedSHA256 = localSHA
             if let mod = writtenMod {
@@ -994,12 +1624,32 @@ public final class ScratchbufStore {
         showToast("Sync paused: \(error.localizedDescription)", isError: true)
     }
 
-    public func unlinkSyncFile() {
+    public func unlinkSyncFile(preferences: ScratchbufPreferences? = nil) {
         syncTask?.cancel()
         pushTask?.cancel()
+
+        let wasFolderSync = syncState.isFolderSync
+        let oldBookmark = syncState.bookmarkDataBase64
+        let referenced = wasFolderSync ? allReferencedAttachmentFilenames() : []
+
         syncState = ScratchbufSyncStateDocument()
         documentIO.saveSyncState(syncState)
-        showToast("File sync unlinked")
+
+        if wasFolderSync, let bookmark = oldBookmark, !referenced.isEmpty {
+            let io = documentIO
+            preserveAttachmentsTask?.cancel()
+            preserveAttachmentsTask = Task { @MainActor [weak self] in
+                _ = await io.preserveFolderAttachmentsLocallyAsync(
+                    filenames: referenced,
+                    folderBookmarkBase64: bookmark
+                )
+                guard !Task.isCancelled else { return }
+                _ = self
+            }
+        }
+
+        _ = preferences
+        showToast(wasFolderSync ? "Folder sync unlinked" : "File sync unlinked")
     }
 
     // MARK: - Deep Link Handling (`scratchbuf://open`, `scratchbuf://append`)

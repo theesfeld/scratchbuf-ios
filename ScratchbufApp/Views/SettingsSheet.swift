@@ -8,10 +8,24 @@ public struct SettingsSheet: View {
     @Bindable var preferences: ScratchbufPreferences
     let haptics: HapticsEngine
     let palette: ScratchbufPalette
+    let onLinkSyncFolder: @MainActor () -> Void
     let onLinkSyncFile: @MainActor () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var showCleanOrphansAlert = false
+
+    private var formattedOrphanBytes: String {
+        ByteCountFormatter.string(fromByteCount: store.orphanAttachmentsTotalBytes, countStyle: .file)
+    }
+
+    private var linkedFolderDisplayLabel: String {
+        let folder = store.syncState.linkedFilename ?? "Linked Folder"
+        if let bufferName = store.syncState.folderBufferFilename, !bufferName.isEmpty {
+            return "\(folder)/\(bufferName)"
+        }
+        return folder
+    }
 
     private var themeColumns: [GridItem] {
         let minWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 156 : 96
@@ -90,19 +104,42 @@ public struct SettingsSheet: View {
                         .listRowBackground(palette.bgElevated)
 
                     if preferences.icloudSyncEnabled {
-                        Button {
-                            onLinkSyncFile()
-                        } label: {
-                            LabeledContent {
-                                Text(store.syncState.linkedFilename ?? "Choose File…")
-                                    .foregroundStyle(palette.fgSecondary)
+                        if store.syncState.bookmarkDataBase64 == nil {
+                            Button {
+                                onLinkSyncFolder()
                             } label: {
-                                Label("Linked Sync File", systemImage: "icloud")
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Label("Link Sync Folder…", systemImage: "folder")
+                                    Text(verbatim: "Syncs *scratch* and attached photos or files across devices.")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.fgSecondary)
+                                }
+                                .padding(.vertical, 2)
                             }
-                        }
-                        .listRowBackground(palette.bgElevated)
+                            .listRowBackground(palette.bgElevated)
 
-                        if store.syncState.bookmarkDataBase64 != nil {
+                            Button {
+                                onLinkSyncFile()
+                            } label: {
+                                Label("Link Single File…", systemImage: "doc.text")
+                                    .foregroundStyle(palette.fgPrimary)
+                            }
+                            .listRowBackground(palette.bgElevated)
+                        } else if store.syncState.isFolderSync {
+                            Button {
+                                onLinkSyncFolder()
+                            } label: {
+                                LabeledContent {
+                                    Text(linkedFolderDisplayLabel)
+                                        .foregroundStyle(palette.fgSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                } label: {
+                                    Label("Linked Sync Folder", systemImage: "folder")
+                                }
+                            }
+                            .listRowBackground(palette.bgElevated)
+
                             if let errMsg = store.syncState.lastErrorMessage, !errMsg.isEmpty {
                                 Text(errMsg)
                                     .font(.caption)
@@ -115,11 +152,65 @@ public struct SettingsSheet: View {
                             }
                             .listRowBackground(palette.bgElevated)
 
+                            Button("Unlink Sync Folder", role: .destructive) {
+                                store.unlinkSyncFile(preferences: preferences)
+                            }
+                            .listRowBackground(palette.bgElevated)
+                        } else {
+                            Button {
+                                onLinkSyncFile()
+                            } label: {
+                                LabeledContent {
+                                    Text(store.syncState.linkedFilename ?? "Choose File…")
+                                        .foregroundStyle(palette.fgSecondary)
+                                } label: {
+                                    Label("Linked Sync File", systemImage: "icloud")
+                                }
+                            }
+                            .listRowBackground(palette.bgElevated)
+
+                            if let errMsg = store.syncState.lastErrorMessage, !errMsg.isEmpty {
+                                Text(errMsg)
+                                    .font(.caption)
+                                    .foregroundStyle(palette.danger)
+                                    .listRowBackground(palette.bgElevated)
+                            }
+
+                            Button("Sync Now") {
+                                store.syncWithLinkedFile(preferences: preferences)
+                            }
+                            .listRowBackground(palette.bgElevated)
+
+                            Button {
+                                onLinkSyncFolder()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Label("Switch to Sync Folder…", systemImage: "folder")
+                                    Text("Single-file sync keeps attachments on this device only; folder sync shares them across iCloud Drive.")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.fgSecondary)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .listRowBackground(palette.bgElevated)
+
                             Button("Unlink Sync File", role: .destructive) {
-                                store.unlinkSyncFile()
+                                store.unlinkSyncFile(preferences: preferences)
                             }
                             .listRowBackground(palette.bgElevated)
                         }
+                    }
+
+                    if !store.orphanAttachments.isEmpty {
+                        Button(role: .destructive) {
+                            showCleanOrphansAlert = true
+                        } label: {
+                            Label(
+                                "Clean Unused Attachments (\(store.orphanAttachments.count) · \(formattedOrphanBytes))",
+                                systemImage: "trash"
+                            )
+                        }
+                        .listRowBackground(palette.bgElevated)
                     }
                 } header: {
                     Text("Feedback & Sync")
@@ -159,6 +250,21 @@ public struct SettingsSheet: View {
                     Button("Done") { dismiss() }
                         .fontWeight(.semibold)
                 }
+            }
+            .task {
+                store.refreshOrphanAttachments(preferences: preferences)
+            }
+            .onChange(of: preferences.icloudSyncEnabled) { _, _ in
+                store.refreshOrphanAttachments(preferences: preferences)
+            }
+            .alert("Clean Unused Attachments?", isPresented: $showCleanOrphansAlert) {
+                Button("Delete Unused Files", role: .destructive) {
+                    haptics.warning()
+                    store.cleanUnusedAttachments(preferences: preferences)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(verbatim: "Delete \(store.orphanAttachments.count) attachment file\(store.orphanAttachments.count == 1 ? "" : "s") (\(formattedOrphanBytes)) no longer referenced by *scratch* or Archive Snapshots?")
             }
         }
     }

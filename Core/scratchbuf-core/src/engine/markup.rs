@@ -5,7 +5,7 @@
 
 use super::types::{
     CheckboxSource, CheckboxToken, HighlightSpan, LineSlice, MAX_CHECKBOXES, MAX_SPANS, SpanKind,
-    utf16_len,
+    scan_bare_attachment_end, utf16_len,
 };
 
 fn push_span(
@@ -245,31 +245,41 @@ fn scan_inline_range(
             continue;
         }
 
-        // 2. Markdown link: [label](url)
-        if bytes[i] == b'['
-            && let Some((close_br, url_start, url_end, close_par)) = parse_md_link(s, i)
+        // 2. Markdown link or image: [label](url) or ![alt](url)
+        let (md_link_prefix_len, md_link_bracket_idx) =
+            if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+                (2usize, i + 1)
+            } else if bytes[i] == b'[' {
+                (1usize, i)
+            } else {
+                (0usize, i)
+            };
+        if md_link_prefix_len > 0
+            && let Some((close_br, url_start, url_end, close_par)) =
+                parse_md_link(s, md_link_bracket_idx)
         {
-            let label_u16 = utf16_len(&s[i + 1..close_br]);
+            let prefix_u16 = md_link_prefix_len as u32;
+            let label_u16 = utf16_len(&s[md_link_bracket_idx + 1..close_br]);
             let tail_u16 = utf16_len(&s[close_br..=close_par]);
             let target = s[url_start..url_end].to_string();
 
-            truncated |= push_span(spans, u16_cur, 1, SpanKind::MdDimSyntax, None);
+            truncated |= push_span(spans, u16_cur, prefix_u16, SpanKind::MdDimSyntax, None);
             truncated |= push_span(
                 spans,
-                u16_cur.saturating_add(1),
+                u16_cur.saturating_add(prefix_u16),
                 label_u16,
                 SpanKind::MdLink,
                 Some(target),
             );
             truncated |= push_span(
                 spans,
-                u16_cur.saturating_add(1).saturating_add(label_u16),
+                u16_cur.saturating_add(prefix_u16).saturating_add(label_u16),
                 tail_u16,
                 SpanKind::MdDimSyntax,
                 None,
             );
             u16_cur = u16_cur
-                .saturating_add(1)
+                .saturating_add(prefix_u16)
                 .saturating_add(label_u16)
                 .saturating_add(tail_u16);
             i = close_par + 1;
@@ -289,6 +299,17 @@ fn scan_inline_range(
                 Some(url_slice.to_string()),
             );
             u16_cur = u16_cur.saturating_add(url_u16);
+            i = end;
+            continue;
+        }
+
+        // 3b. Bare local attachments: attachments/<name> or file:attachments/<name>
+        if let Some(end) = scan_bare_attachment_end(s, i) {
+            let raw = &s[i..end];
+            let target = raw.strip_prefix("file:").unwrap_or(raw).to_string();
+            let link_u16 = utf16_len(raw);
+            truncated |= push_span(spans, u16_cur, link_u16, SpanKind::MdLink, Some(target));
+            u16_cur = u16_cur.saturating_add(link_u16);
             i = end;
             continue;
         }

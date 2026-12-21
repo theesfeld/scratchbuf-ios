@@ -273,9 +273,567 @@ private final class ExpandedHitButton: UIButton {
     }
 }
 
-// MARK: - TextKit 2 ScratchUITextView (Zero Layout Loops, Native UIPasteControl Plain-Text Paste)
+// MARK: - Swift 6 Concurrency-Safe Attachment Staging & ItemProvider Loader
+
+private enum IncomingAttachmentStaging {
+    static let plainTextExtensions: Set<String> = ["txt", "md", "markdown", "org"]
+
+    enum StagedFileResult: Sendable {
+        case staged(url: URL, originalFilename: String?, pathExtension: String)
+        case plainText(String)
+        case error(ScratchbufIOError)
+        case failed
+    }
+
+    enum FileURLItemResult: Sendable {
+        case staged(url: URL, originalFilename: String?, pathExtension: String)
+        case plainText(String)
+        case error(ScratchbufIOError)
+        case failed
+    }
+
+    static func preferredExtension(forTypeIdentifier typeID: String) -> String? {
+        guard let utType = UTType(typeID) else { return nil }
+        if utType == .jpeg { return "jpg" }
+        return utType.preferredFilenameExtension
+    }
+
+    static func inferredImageExtension(from data: Data, fallback: String? = nil) -> String {
+        if let fallback, !fallback.isEmpty {
+            return fallback
+        }
+        let bytes = [UInt8](data.prefix(16))
+        if bytes.count >= 8,
+           bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 {
+            return "png"
+        }
+        if bytes.count >= 3,
+           bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF {
+            return "jpg"
+        }
+        if bytes.count >= 4,
+           bytes[0] == 0x47, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x38 {
+            return "gif"
+        }
+        if bytes.count >= 12,
+           bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+           bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50 {
+            return "webp"
+        }
+        if bytes.count >= 12,
+           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 {
+            let brand = String(decoding: bytes[8..<12], as: UTF8.self)
+            if brand == "heic" || brand == "heix" || brand == "mif1" || brand == "msf1" {
+                return "heic"
+            }
+        }
+        return "png"
+    }
+
+    private static func cleanExtensionToken(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
+        var out = ""
+        for scalar in trimmed.unicodeScalars where out.count < 16 {
+            let v = scalar.value
+            if (v >= 97 && v <= 122) || (v >= 48 && v <= 57) {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    /// Synchronously copies `tempURL` to a unique file in `FileManager.default.temporaryDirectory`
+    /// BEFORE `loadFileRepresentation` returns (UIKit deletes `tempURL` immediately upon return).
+    static func stageTempFile(
+        _ tempURL: URL?,
+        fallbackExtension: String?,
+        treatPlainTextExtensionAsText: Bool = false
+    ) -> StagedFileResult {
+        guard let tempURL else { return .failed }
+        let fm = FileManager.default
+        let vals = try? tempURL.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+        if vals?.isDirectory == true {
+            return .failed
+        }
+
+        let rawExt = cleanExtensionToken(tempURL.pathExtension)
+        let effectiveExt = rawExt.isEmpty ? cleanExtensionToken(fallbackExtension) : rawExt
+
+        if treatPlainTextExtensionAsText && plainTextExtensions.contains(effectiveExt) {
+            if let size = vals?.fileSize, size > ScratchbufBranding.maxBufferBytes {
+                return .error(.exceedsSizeLimit(bytes: size))
+            }
+            if let data = try? Data(contentsOf: tempURL) {
+                if data.count > ScratchbufBranding.maxBufferBytes {
+                    return .error(.exceedsSizeLimit(bytes: data.count))
+                }
+                if let rawText = String(data: data, encoding: .utf8), !rawText.isEmpty {
+                    let cleaned = rawText
+                        .replacingOccurrences(of: "\r\n", with: "\n")
+                        .replacingOccurrences(of: "\r", with: "\n")
+                    return .plainText(cleaned)
+                }
+            }
+            return .failed
+        }
+
+        if let size = vals?.fileSize, size > ScratchbufDocumentIO.maxAttachmentBytes {
+            return .error(.attachmentExceedsSizeLimit(bytes: Int64(size)))
+        }
+
+        let extSuffix = effectiveExt.isEmpty ? "" : ".\(effectiveExt)"
+        let destURL = fm.temporaryDirectory
+            .appendingPathComponent("scratchbuf-incoming-\(UUID().uuidString)\(extSuffix)")
+
+        do {
+            try fm.copyItem(at: tempURL, to: destURL)
+            let copiedVals = try? destURL.resourceValues(forKeys: [.fileSizeKey])
+            if let copiedSize = copiedVals?.fileSize, copiedSize > ScratchbufDocumentIO.maxAttachmentBytes {
+                try? fm.removeItem(at: destURL)
+                return .error(.attachmentExceedsSizeLimit(bytes: Int64(copiedSize)))
+            }
+            let originalName = tempURL.lastPathComponent.isEmpty ? nil : tempURL.lastPathComponent
+            return .staged(url: destURL, originalFilename: originalName, pathExtension: effectiveExt)
+        } catch {
+            try? fm.removeItem(at: destURL)
+            return .failed
+        }
+    }
+
+    static func stageFromFileURLItem(_ item: (any NSSecureCoding)?) -> FileURLItemResult {
+        let resolvedURL: URL?
+        if let url = item as? URL, url.isFileURL {
+            resolvedURL = url
+        } else if let data = item as? Data,
+                  let url = URL(dataRepresentation: data, relativeTo: nil),
+                  url.isFileURL {
+            resolvedURL = url
+        } else if let str = item as? String,
+                  let url = URL(string: str),
+                  url.isFileURL {
+            resolvedURL = url
+        } else {
+            resolvedURL = nil
+        }
+
+        guard let fileURL = resolvedURL else { return .failed }
+        let didAccess = fileURL.startAccessingSecurityScopedResource()
+        defer { if didAccess { fileURL.stopAccessingSecurityScopedResource() } }
+
+        switch stageTempFile(
+            fileURL,
+            fallbackExtension: fileURL.pathExtension,
+            treatPlainTextExtensionAsText: true
+        ) {
+        case .staged(let url, let originalFilename, let pathExtension):
+            return .staged(url: url, originalFilename: originalFilename, pathExtension: pathExtension)
+        case .plainText(let text):
+            return .plainText(text)
+        case .error(let ioErr):
+            return .error(ioErr)
+        case .failed:
+            return .failed
+        }
+    }
+
+    static func extractTextFromLoadedItem(_ item: (any NSSecureCoding)?) -> String? {
+        if let str = item as? String {
+            return str
+        }
+        if let url = item as? URL {
+            if url.isFileURL {
+                let ext = cleanExtensionToken(url.pathExtension)
+                if plainTextExtensions.contains(ext) {
+                    let didAccess = url.startAccessingSecurityScopedResource()
+                    defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url),
+                       data.count <= ScratchbufBranding.maxBufferBytes,
+                       let text = String(data: data, encoding: .utf8) {
+                        return text
+                    }
+                }
+            }
+            return url.absoluteString
+        }
+        if let attr = item as? NSAttributedString {
+            return attr.string
+        }
+        if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return nil
+    }
+}
+
+@MainActor
+private final class OrderedBatchCollector<ResultType: Sendable> {
+    private var slots: [ResultType?]
+    private var remaining: Int
+    private var onComplete: (@MainActor ([ResultType]) -> Void)?
+
+    init(count: Int, onComplete: @escaping @MainActor ([ResultType]) -> Void) {
+        self.slots = Array(repeating: nil, count: count)
+        self.remaining = count
+        self.onComplete = onComplete
+    }
+
+    func finish(index: Int, value: ResultType?) {
+        guard index >= 0 && index < slots.count, remaining > 0 else { return }
+        slots[index] = value
+        remaining -= 1
+        if remaining == 0 {
+            let callback = onComplete
+            onComplete = nil
+            callback?(slots.compactMap { $0 })
+        }
+    }
+}
+
+/// `@MainActor`-isolated loader so `NSItemProvider` is NEVER captured across actor boundaries under Swift 6 strict concurrency.
+@MainActor
+private final class ProviderItemLoader {
+    enum Outcome: Sendable {
+        case attachment(ScratchUITextView.IncomingAttachmentPayload)
+        case plainText(String)
+        case error(String)
+        case none
+    }
+
+    private let provider: NSItemProvider
+    private var onFinish: (@MainActor (Outcome) -> Void)?
+    private var didFinish = false
+
+    private var fileAttemptTypes: [String] = []
+    private var dataAttemptTypes: [String] = []
+    private var textAttemptTypes: [String] = []
+    private var suggestedName: String?
+    private var useOriginalFilenameAsSuggestedName = false
+    private var treatPlainTextExtensionAsText = false
+    private var fixedPreferredExtension: String?
+    private var isImageLoad = false
+    private var fallbackToFileURLItem = false
+
+    init(provider: NSItemProvider, onFinish: @escaping @MainActor (Outcome) -> Void) {
+        self.provider = provider
+        self.onFinish = onFinish
+    }
+
+    func startForPaste() {
+        let trimmedSuggested: String? = {
+            let s = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return s.isEmpty ? nil : s
+        }()
+
+        let hasPDF = provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier)
+        let hasImage = provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        let hasPlainText = provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+        let hasTextFileType = hasPlainText
+            || provider.hasItemConformingToTypeIdentifier(UTType.scratchbufOrg.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.scratchbufMarkdown.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.sourceCode.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.text.identifier)
+        let hasFileURL = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+        let hasURL = provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
+
+        // Precedence 1: PDF -> always save as attachment
+        if hasPDF {
+            suggestedName = trimmedSuggested
+            useOriginalFilenameAsSuggestedName = true
+            fixedPreferredExtension = "pdf"
+            fileAttemptTypes = [UTType.pdf.identifier]
+            dataAttemptTypes = [UTType.pdf.identifier]
+            runNextFileAttempt()
+            return
+        }
+
+        // Precedence 2: Image when NOT rich-text-with-plain-text (Photos, Screenshots, Safari Copy Image)
+        if hasImage && !hasPlainText {
+            let preferredImageTypes: [UTType] = [.heic, .png, .jpeg, .gif, .image]
+            var matched = preferredImageTypes
+                .filter { provider.hasItemConformingToTypeIdentifier($0.identifier) }
+                .map(\.identifier)
+            if matched.isEmpty {
+                matched = [UTType.image.identifier]
+            }
+            suggestedName = trimmedSuggested
+            useOriginalFilenameAsSuggestedName = false
+            isImageLoad = true
+            fileAttemptTypes = matched
+            dataAttemptTypes = matched
+            runNextFileAttempt()
+            return
+        }
+
+        // Precedence 3: Non-text UTType.fileURL (e.g. copied ZIP/audio/video/document from Files app)
+        if hasFileURL && !hasTextFileType {
+            suggestedName = trimmedSuggested
+            useOriginalFilenameAsSuggestedName = true
+            treatPlainTextExtensionAsText = true
+            fallbackToFileURLItem = true
+            let concreteTypes = provider.registeredTypeIdentifiers.filter {
+                $0 != UTType.fileURL.identifier && $0 != UTType.url.identifier
+            }
+            var attempts = concreteTypes
+            if provider.hasItemConformingToTypeIdentifier(UTType.item.identifier),
+               !attempts.contains(UTType.item.identifier) {
+                attempts.append(UTType.item.identifier)
+            }
+            fileAttemptTypes = attempts
+            runNextFileAttempt()
+            return
+        }
+
+        // Precedence 4: Clean plain-text / URL paste
+        var textTypes: [String] = []
+        if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+            textTypes.append(UTType.plainText.identifier)
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier),
+           !textTypes.contains(UTType.utf8PlainText.identifier) {
+            textTypes.append(UTType.utf8PlainText.identifier)
+        }
+        if hasURL, !textTypes.contains(UTType.url.identifier) {
+            textTypes.append(UTType.url.identifier)
+        }
+        if hasTextFileType {
+            for t in [
+                UTType.scratchbufOrg.identifier,
+                UTType.scratchbufMarkdown.identifier,
+                UTType.sourceCode.identifier,
+                UTType.text.identifier,
+            ] where provider.hasItemConformingToTypeIdentifier(t) && !textTypes.contains(t) {
+                textTypes.append(t)
+            }
+        }
+        textAttemptTypes = textTypes
+        runNextTextAttempt()
+    }
+
+    func startForAttachmentDrop() {
+        let trimmedSuggested: String? = {
+            let s = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return s.isEmpty ? nil : s
+        }()
+
+        if provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) {
+            suggestedName = trimmedSuggested
+            useOriginalFilenameAsSuggestedName = true
+            fixedPreferredExtension = "pdf"
+            fileAttemptTypes = [UTType.pdf.identifier]
+            dataAttemptTypes = [UTType.pdf.identifier]
+            runNextFileAttempt()
+            return
+        }
+
+        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            let preferredImageTypes: [UTType] = [.heic, .png, .jpeg, .gif, .image]
+            var matched = preferredImageTypes
+                .filter { provider.hasItemConformingToTypeIdentifier($0.identifier) }
+                .map(\.identifier)
+            if matched.isEmpty {
+                matched = [UTType.image.identifier]
+            }
+            suggestedName = trimmedSuggested
+            useOriginalFilenameAsSuggestedName = false
+            isImageLoad = true
+            fileAttemptTypes = matched
+            dataAttemptTypes = matched
+            runNextFileAttempt()
+            return
+        }
+
+        suggestedName = trimmedSuggested
+        useOriginalFilenameAsSuggestedName = true
+        treatPlainTextExtensionAsText = true
+        fallbackToFileURLItem = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+
+        var attempts = provider.registeredTypeIdentifiers.filter {
+            $0 != UTType.fileURL.identifier && $0 != UTType.url.identifier
+        }
+        for fallbackType in [
+            UTType.audiovisualContent.identifier,
+            UTType.archive.identifier,
+            UTType.data.identifier,
+            UTType.item.identifier,
+        ] where provider.hasItemConformingToTypeIdentifier(fallbackType) && !attempts.contains(fallbackType) {
+            attempts.append(fallbackType)
+        }
+        fileAttemptTypes = attempts
+        runNextFileAttempt()
+    }
+
+    private func runNextFileAttempt() {
+        guard !didFinish else { return }
+        guard !fileAttemptTypes.isEmpty else {
+            if fallbackToFileURLItem {
+                fallbackToFileURLItem = false
+                runFileURLItemAttempt()
+            } else {
+                runNextDataAttempt()
+            }
+            return
+        }
+        let typeID = fileAttemptTypes.removeFirst()
+        let fallbackExt = fixedPreferredExtension ?? IncomingAttachmentStaging.preferredExtension(forTypeIdentifier: typeID)
+        let checkPlainText = treatPlainTextExtensionAsText
+
+        _ = provider.loadFileRepresentation(forTypeIdentifier: typeID) { @Sendable [self] tempURL, _ in
+            let staged = IncomingAttachmentStaging.stageTempFile(
+                tempURL,
+                fallbackExtension: fallbackExt,
+                treatPlainTextExtensionAsText: checkPlainText
+            )
+            Task { @MainActor in
+                self.handleFileStageResult(staged, fallbackExtension: fallbackExt)
+            }
+        }
+    }
+
+    private func handleFileStageResult(_ result: IncomingAttachmentStaging.StagedFileResult, fallbackExtension: String?) {
+        guard !didFinish else { return }
+        switch result {
+        case .staged(let url, let originalFilename, let pathExtension):
+            let resolvedSuggested = resolvedSuggestedName(originalFilename: originalFilename)
+            let preferredExt = fixedPreferredExtension
+                ?? (pathExtension.isEmpty ? fallbackExtension : pathExtension)
+            complete(.attachment(.stagedFile(url: url, suggestedName: resolvedSuggested, preferredExtension: preferredExt)))
+        case .plainText(let text):
+            complete(.plainText(text))
+        case .error(let ioErr):
+            complete(.error(ioErr.localizedDescription))
+        case .failed:
+            runNextFileAttempt()
+        }
+    }
+
+    private func runFileURLItemAttempt() {
+        guard !didFinish else { return }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { @Sendable [self] item, _ in
+            let result = IncomingAttachmentStaging.stageFromFileURLItem(item)
+            Task { @MainActor in
+                self.handleFileURLItemResult(result)
+            }
+        }
+    }
+
+    private func handleFileURLItemResult(_ result: IncomingAttachmentStaging.FileURLItemResult) {
+        guard !didFinish else { return }
+        switch result {
+        case .staged(let url, let originalFilename, let pathExtension):
+            let resolvedSuggested = resolvedSuggestedName(originalFilename: originalFilename)
+            let preferredExt = fixedPreferredExtension ?? (pathExtension.isEmpty ? nil : pathExtension)
+            complete(.attachment(.stagedFile(url: url, suggestedName: resolvedSuggested, preferredExtension: preferredExt)))
+        case .plainText(let text):
+            complete(.plainText(text))
+        case .error(let ioErr):
+            complete(.error(ioErr.localizedDescription))
+        case .failed:
+            runNextDataAttempt()
+        }
+    }
+
+    private func runNextDataAttempt() {
+        guard !didFinish else { return }
+        guard !dataAttemptTypes.isEmpty else {
+            complete(.none)
+            return
+        }
+        let typeID = dataAttemptTypes.removeFirst()
+        let fallbackExt = fixedPreferredExtension ?? IncomingAttachmentStaging.preferredExtension(forTypeIdentifier: typeID)
+
+        _ = provider.loadDataRepresentation(forTypeIdentifier: typeID) { @Sendable [self] data, _ in
+            let payloadData: Data? = data
+            Task { @MainActor in
+                self.handleDataResult(payloadData, fallbackExtension: fallbackExt)
+            }
+        }
+    }
+
+    private func handleDataResult(_ data: Data?, fallbackExtension: String?) {
+        guard !didFinish else { return }
+        guard let data, !data.isEmpty else {
+            runNextDataAttempt()
+            return
+        }
+        if data.count > ScratchbufDocumentIO.maxAttachmentBytes {
+            complete(.error(ScratchbufIOError.attachmentExceedsSizeLimit(bytes: Int64(data.count)).localizedDescription))
+            return
+        }
+        let ext: String
+        if let fixed = fixedPreferredExtension, !fixed.isEmpty {
+            ext = fixed
+        } else if isImageLoad {
+            ext = IncomingAttachmentStaging.inferredImageExtension(from: data, fallback: fallbackExtension)
+        } else {
+            ext = fallbackExtension ?? "bin"
+        }
+        complete(.attachment(.data(data, suggestedName: suggestedName, preferredExtension: ext)))
+    }
+
+    private func runNextTextAttempt() {
+        guard !didFinish else { return }
+        guard !textAttemptTypes.isEmpty else {
+            complete(.none)
+            return
+        }
+        let typeID = textAttemptTypes.removeFirst()
+        provider.loadItem(forTypeIdentifier: typeID, options: nil) { @Sendable [self] item, _ in
+            let extracted = IncomingAttachmentStaging.extractTextFromLoadedItem(item)
+            Task { @MainActor in
+                self.handleTextResult(extracted)
+            }
+        }
+    }
+
+    private func handleTextResult(_ extracted: String?) {
+        guard !didFinish else { return }
+        if let raw = extracted, !raw.isEmpty {
+            let cleaned = raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            complete(.plainText(cleaned))
+        } else {
+            runNextTextAttempt()
+        }
+    }
+
+    private func resolvedSuggestedName(originalFilename: String?) -> String? {
+        guard useOriginalFilenameAsSuggestedName else {
+            return suggestedName
+        }
+        if let suggested = suggestedName, !suggested.isEmpty {
+            if (suggested as NSString).pathExtension.isEmpty,
+               let orig = originalFilename, !orig.isEmpty,
+               orig.lowercased().hasPrefix(suggested.lowercased() + ".") {
+                return orig
+            }
+            return suggested
+        }
+        return originalFilename
+    }
+
+    private func complete(_ outcome: Outcome) {
+        guard !didFinish else { return }
+        didFinish = true
+        let finish = onFinish
+        onFinish = nil
+        finish?(outcome)
+    }
+}
+
+// MARK: - TextKit 2 ScratchUITextView (Zero Layout Loops, Native UIPasteControl Plain-Text & Attachment Paste)
 
 public final class ScratchUITextView: UITextView {
+    public enum IncomingAttachmentPayload: Sendable {
+        case stagedFile(url: URL, suggestedName: String?, preferredExtension: String?)
+        case data(Data, suggestedName: String?, preferredExtension: String)
+    }
+
     public var markdownEnabled: Bool = true
     public var orgModeEnabled: Bool = false {
         didSet {
@@ -286,6 +844,8 @@ public final class ScratchUITextView: UITextView {
         }
     }
     public var onPlainTextPasteRequest: (@MainActor (String) -> Void)?
+    public var onAttachmentPasteRequest: (@MainActor ([IncomingAttachmentPayload]) -> Void)?
+    public var onAttachmentError: (@MainActor (String) -> Void)?
     public var onEmptyClipboardPaste: (@MainActor () -> Void)?
     public var onHardwareShortcut: (@MainActor (String) -> Void)?
     public var onLayoutWidthChanged: (@MainActor () -> Void)?
@@ -310,9 +870,14 @@ public final class ScratchUITextView: UITextView {
         autocorrectionType = .default
         smartQuotesType = .no
         smartDashesType = .no
-        let pasteCfg = UIPasteConfiguration(forAccepting: NSString.self)
-        pasteCfg.addTypeIdentifiers(forAccepting: NSURL.self)
-        pasteConfiguration = pasteCfg
+        pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: [
+            UTType.plainText.identifier,
+            UTType.utf8PlainText.identifier,
+            UTType.url.identifier,
+            UTType.image.identifier,
+            UTType.pdf.identifier,
+            UTType.item.identifier,
+        ])
 
         accessibilityLabel = "*scratch* buffer"
         accessibilityHint = "Start typing, paste text, or enter math ending with equals"
@@ -332,6 +897,16 @@ public final class ScratchUITextView: UITextView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)) {
+            let pb = UIPasteboard.general
+            if isEditable && (pb.hasStrings || pb.hasURLs || pb.hasImages || pb.numberOfItems > 0) {
+                return true
+            }
+        }
+        return super.canPerformAction(action, withSender: sender)
     }
 
     public func updatePlaceholder(isEmpty: Bool, font: UIFont, color: UIColor) {
@@ -388,65 +963,104 @@ public final class ScratchUITextView: UITextView {
             onEmptyClipboardPaste?()
             return
         }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            var extracted: String?
-            for provider in itemProviders {
-                if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
-                   let str = await Self.loadString(from: provider, typeID: UTType.plainText.identifier),
-                   !str.isEmpty {
-                    extracted = str
-                    break
-                }
-                if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
-                   let str = await Self.loadString(from: provider, typeID: UTType.url.identifier),
-                   !str.isEmpty {
-                    extracted = str
-                    break
-                }
-            }
-            guard let raw = extracted, !raw.isEmpty else {
-                self.onEmptyClipboardPaste?()
-                return
-            }
-            let cleaned = raw.replacingOccurrences(of: "\r\n", with: "\n")
-                .replacingOccurrences(of: "\r", with: "\n")
-            self.onPlainTextPasteRequest?(cleaned)
-        }
+        handlePaste(itemProviders: itemProviders, allowPasteboardFallback: false)
     }
 
-    private static func loadString(from provider: NSItemProvider, typeID: String) async -> String? {
-        await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: typeID, options: nil) { item, _ in
-                if let str = item as? String {
-                    continuation.resume(returning: str)
-                } else if let url = item as? URL {
-                    continuation.resume(returning: url.absoluteString)
-                } else if let attr = item as? NSAttributedString {
-                    continuation.resume(returning: attr.string)
-                } else if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
-                    continuation.resume(returning: str)
-                } else {
-                    continuation.resume(returning: nil)
-                }
-            }
-        }
-    }
-
-    /// Always strips rich HTML formatting on Cmd+V or system menu Paste.
+    /// Always strips rich HTML formatting on Cmd+V or system menu Paste, and saves pasted images/PDFs/files as plain-text links.
     public override func paste(_ sender: Any?) {
-        let raw = UIPasteboard.general.string ?? UIPasteboard.general.url?.absoluteString
-        guard let raw, !raw.isEmpty else {
-            onEmptyClipboardPaste?()
+        let providers = UIPasteboard.general.itemProviders
+        if !providers.isEmpty {
+            handlePaste(itemProviders: providers, allowPasteboardFallback: true)
             return
         }
-        let cleaned = raw.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        if let handler = onPlainTextPasteRequest {
-            handler(cleaned)
-        } else if let range = selectedTextRange {
-            replace(range, withText: cleaned)
+        performDirectPasteboardFallback()
+    }
+
+    private func handlePaste(itemProviders: [NSItemProvider], allowPasteboardFallback: Bool) {
+        let collector = OrderedBatchCollector<ProviderItemLoader.Outcome>(count: itemProviders.count) { [weak self] outcomes in
+            guard let self else {
+                for outcome in outcomes {
+                    if case .attachment(.stagedFile(let stagedURL, _, _)) = outcome {
+                        try? FileManager.default.removeItem(at: stagedURL)
+                    }
+                }
+                return
+            }
+            var attachments: [IncomingAttachmentPayload] = []
+            var plainTexts: [String] = []
+            var firstError: String?
+
+            for outcome in outcomes {
+                switch outcome {
+                case .attachment(let payload):
+                    attachments.append(payload)
+                case .plainText(let text):
+                    if !text.isEmpty {
+                        plainTexts.append(text)
+                    }
+                case .error(let msg):
+                    if firstError == nil { firstError = msg }
+                case .none:
+                    break
+                }
+            }
+
+            if !attachments.isEmpty {
+                self.onAttachmentPasteRequest?(attachments)
+                if let firstError {
+                    self.onAttachmentError?(firstError)
+                }
+                return
+            }
+
+            if !plainTexts.isEmpty {
+                let combined = plainTexts.joined(separator: "\n")
+                if let handler = self.onPlainTextPasteRequest {
+                    handler(combined)
+                } else if let range = self.selectedTextRange {
+                    self.replace(range, withText: combined)
+                }
+                return
+            }
+
+            if let firstError {
+                self.onAttachmentError?(firstError)
+                return
+            }
+
+            if allowPasteboardFallback {
+                self.performDirectPasteboardFallback()
+            } else {
+                self.onEmptyClipboardPaste?()
+            }
         }
+
+        for (index, provider) in itemProviders.enumerated() {
+            let loader = ProviderItemLoader(provider: provider) { outcome in
+                collector.finish(index: index, value: outcome)
+            }
+            loader.startForPaste()
+        }
+    }
+
+    private func performDirectPasteboardFallback() {
+        let pb = UIPasteboard.general
+        if let raw = pb.string ?? pb.url?.absoluteString, !raw.isEmpty {
+            let cleaned = raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            if let handler = onPlainTextPasteRequest {
+                handler(cleaned)
+            } else if let range = selectedTextRange {
+                replace(range, withText: cleaned)
+            }
+            return
+        }
+        if let image = pb.image, let pngData = image.pngData() {
+            onAttachmentPasteRequest?([.data(pngData, suggestedName: nil, preferredExtension: "png")])
+            return
+        }
+        onEmptyClipboardPaste?()
     }
 
     private static func makePriorityKeyCommand(
@@ -544,8 +1158,15 @@ public struct ScratchEditorView: UIViewRepresentable {
             guard let tv else { return }
             coordinator?.insertText(text, into: tv)
         }
+        tv.onAttachmentPasteRequest = { [weak coordinator = context.coordinator, weak tv] payloads in
+            guard let tv else { return }
+            coordinator?.handleIncomingAttachments(payloads, dropVisibleOffset: nil, in: tv)
+        }
+        tv.onAttachmentError = { [weak store] message in
+            store?.showToast(message, isError: true)
+        }
         tv.onEmptyClipboardPaste = { [weak store] in
-            store?.showToast("Clipboard has no text to paste")
+            store?.showToast("Clipboard has nothing to paste")
         }
         tv.onHardwareShortcut = { [weak coordinator = context.coordinator, weak tv] action in
             guard let tv else { return }
@@ -675,12 +1296,14 @@ public struct ScratchEditorView: UIViewRepresentable {
         private var lastAppliedRevision: Int64 = -1
         private var lastAppliedStyleFingerprint: String = ""
         private var lastDetectorScannedRange: NSRange = NSRange(location: 0, length: 0)
+        private var lastProtectedLinkRanges: [NSRange] = []
         private var lastSyncedRawText: String = ""
         private var lastSyncedRawCaret: Int = 0
 
         // Trigger & launch restoration state
         private var lastHandledFindTriggerID: Int
         private var lastHandledJumpToBottomTriggerID: Int
+        private var lastHandledInsertSnippetID: Int = -1
         private var hasCompletedInitialLayoutRestore = false
         private var didScrollToRequestedCursorOnLaunch = false
 
@@ -891,6 +1514,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             // Read observable triggers before any early exit so SwiftUI always tracks them
             let currentFindTrigger = store.findTriggerID
             let currentJumpTrigger = store.jumpToBottomTriggerID
+            let pendingInsertSnippet = store.pendingInsertSnippet
             let currentRevision = store.bufferRevision
             let currentRawText = store.bufferText
             let hidden = store.hiddenOrgLines(preferences: preferences)
@@ -966,6 +1590,7 @@ public struct ScratchEditorView: UIViewRepresentable {
                     }
                     refreshOverlays(in: tv, force: false)
                 }
+                schedulePendingInsertSnippetIfNeeded(pendingInsertSnippet, in: tv)
                 return
             }
 
@@ -1040,6 +1665,54 @@ public struct ScratchEditorView: UIViewRepresentable {
             )
 
             refreshOverlays(in: tv, force: true)
+            schedulePendingInsertSnippetIfNeeded(pendingInsertSnippet, in: tv)
+        }
+
+        private func schedulePendingInsertSnippetIfNeeded(
+            _ snippet: (id: Int, text: String)?,
+            in tv: ScratchUITextView
+        ) {
+            guard let snippet, snippet.id != lastHandledInsertSnippetID else { return }
+            lastHandledInsertSnippetID = snippet.id
+            let snippetID = snippet.id
+            let snippetText = snippet.text
+            // Defer state mutation off SwiftUI's updateUIView pass to avoid modifying @Observable state mid-update.
+            Task { @MainActor [weak self, weak tv] in
+                guard let self, let tv else { return }
+                self.insertSnippetUndoablyAtCaretOrEnd(snippetText, in: tv)
+                self.store.consumePendingInsertSnippet(id: snippetID)
+            }
+        }
+
+        private func insertSnippetUndoablyAtCaretOrEnd(_ snippet: String, in tv: ScratchUITextView) {
+            guard !snippet.isEmpty else { return }
+            haptics.subtleTap()
+            let maxLen = (tv.text as NSString).length
+            let visRange: NSRange
+            if tv.isFirstResponder, tv.selectedRange.location != NSNotFound {
+                let loc = min(max(0, tv.selectedRange.location), maxLen)
+                let len = min(max(0, tv.selectedRange.length), maxLen - loc)
+                visRange = NSRange(location: loc, length: len)
+            } else if tv.selectedTextRange != nil,
+                      tv.selectedRange.location != NSNotFound,
+                      tv.selectedRange.location <= maxLen {
+                let loc = min(max(0, tv.selectedRange.location), maxLen)
+                let len = min(max(0, tv.selectedRange.length), maxLen - loc)
+                visRange = NSRange(location: loc, length: len)
+            } else {
+                visRange = NSRange(location: maxLen, length: 0)
+            }
+            let rawRange = projection.visibleToRawRange(visRange)
+            let insertedLen = (snippet as NSString).length
+            let targetRawCaret = rawRange.location + insertedLen
+            replaceRawRangeUndoably(rawRange, with: snippet, targetRawCaret: targetRawCaret, in: tv)
+            let updatedMaxLen = (tv.text as NSString).length
+            let newVisLoc = mapRawToVisibleCaret(targetRawCaret, fallbackLength: updatedMaxLen)
+            scrollToRangeCleanly(
+                NSRange(location: newVisLoc, length: 0),
+                in: tv,
+                toBottom: newVisLoc >= updatedMaxLen
+            )
         }
 
         private func scrollToRangeCleanly(_ range: NSRange, in tv: ScratchUITextView, toBottom: Bool) {
@@ -1106,11 +1779,43 @@ public struct ScratchEditorView: UIViewRepresentable {
             }
         }
 
-        // MARK: - Attributed Styling (All 32 Wave 1 SpanKinds + Tappable Links/Phones/Addresses)
+        // MARK: - Attributed Styling (All 32 Wave 1 SpanKinds + Tappable Links/Attachments/Phones/Addresses)
+
+        private static let attachmentURLScheme = "scratchbuf-attachment"
+
+        private static func extractValidatedAttachmentFilename(from raw: String) -> String? {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            var candidate = trimmed
+            if candidate.hasPrefix("file:") {
+                candidate = String(candidate.dropFirst(5))
+            }
+            if candidate.hasPrefix("./") {
+                candidate = String(candidate.dropFirst(2))
+            }
+            guard candidate.hasPrefix("attachments/") else { return nil }
+            let filename = String(candidate.dropFirst("attachments/".count))
+            guard ScratchbufDocumentIO.isValidAttachmentFilename(filename) else { return nil }
+            return filename
+        }
+
+        private static func attachmentFilename(from url: URL) -> String? {
+            guard url.scheme?.lowercased() == attachmentURLScheme else { return nil }
+            let filename = url.lastPathComponent
+            guard ScratchbufDocumentIO.isValidAttachmentFilename(filename) else { return nil }
+            return filename
+        }
 
         private static func normalizedURL(from raw: String) -> URL? {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
+            if let filename = extractValidatedAttachmentFilename(from: trimmed) {
+                return URL(string: "\(attachmentURLScheme):///attachments/\(filename)")
+            }
+            // Reject invalid/traversal `file:` references instead of turning them into broken `file:` links.
+            if trimmed.lowercased().hasPrefix("file:") {
+                return nil
+            }
             if let url = URL(string: trimmed), url.scheme != nil {
                 return url
             }
@@ -1233,6 +1938,7 @@ public struct ScratchEditorView: UIViewRepresentable {
                     ], range: r)
                 case .mdDimSyntax, .orgDimSyntax:
                     storage.addAttribute(.foregroundColor, value: palette.uiFgSyntaxDim, range: r)
+                    protectedLinkRanges.append(r)
 
                 // Org-Mode
                 case .orgTodo:
@@ -1279,6 +1985,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             }
 
             // Detect phone numbers & addresses (plus bare URLs in Plain Text mode) scoped cleanly to the visible window
+            lastProtectedLinkRanges = protectedLinkRanges
             let scanRange = detectorWindowRange(in: tv, storageLength: storage.length)
             applyDataDetectorLinks(to: storage, storageNS: storageNS, scanRange: scanRange, protectedRanges: protectedLinkRanges)
             lastDetectorScannedRange = scanRange
@@ -1309,6 +2016,21 @@ public struct ScratchEditorView: UIViewRepresentable {
         ) {
             guard scanRange.length > 0, scanRange.location + scanRange.length <= storage.length else { return }
             let isPlainMode = !preferences.markdownEnabled && !preferences.orgModeEnabled
+
+            var effectiveProtected = protectedRanges
+            // Belt-and-suspenders bare `attachments/<name>` detection in Plain Text mode (also protects timestamp filenames from NSDataDetector).
+            if isPlainMode {
+                let extraProtected = applyBareAttachmentLinksIfNeeded(
+                    to: storage,
+                    storageNS: storageNS,
+                    scanRange: scanRange,
+                    protectedRanges: effectiveProtected
+                )
+                if !extraProtected.isEmpty {
+                    effectiveProtected.append(contentsOf: extraProtected)
+                }
+            }
+
             guard let detector = isPlainMode ? Self.plainTextDetector : Self.phoneAndAddressDetector else { return }
 
             let matches = detector.matches(in: storage.string, options: [], range: scanRange)
@@ -1317,7 +2039,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             for match in matches {
                 let r = match.range
                 guard r.length > 0, r.location + r.length <= storage.length else { continue }
-                if protectedRanges.contains(where: { NSIntersectionRange($0, r).length > 0 }) { continue }
+                if effectiveProtected.contains(where: { NSIntersectionRange($0, r).length > 0 }) { continue }
                 if storage.attribute(.link, at: r.location, effectiveRange: nil) != nil { continue }
 
                 var resolvedURL: URL?
@@ -1355,6 +2077,81 @@ public struct ScratchEditorView: UIViewRepresentable {
             }
         }
 
+        private func applyBareAttachmentLinksIfNeeded(
+            to storage: NSTextStorage,
+            storageNS: NSString,
+            scanRange: NSRange,
+            protectedRanges: [NSRange]
+        ) -> [NSRange] {
+            var added: [NSRange] = []
+            var cursor = scanRange.location
+            let scanEnd = scanRange.location + scanRange.length
+            let prefix = "attachments/"
+            let prefixLen = 12
+
+            while cursor + prefixLen < scanEnd {
+                let searchRange = NSRange(location: cursor, length: scanEnd - cursor)
+                let found = storageNS.range(of: prefix, options: .literal, range: searchRange)
+                if found.location == NSNotFound { break }
+
+                let prefixStart = found.location
+                let nameStart = prefixStart + prefixLen
+
+                // Verify valid left boundary (start of text, whitespace, or delimiter).
+                if prefixStart > 0 {
+                    let prev = storageNS.character(at: prefixStart - 1)
+                    let isBoundary = prev == 0x20 || prev == 0x09 || prev == 0x0A || prev == 0x0D
+                        || prev == 0x28 || prev == 0x5B || prev == 0x3C || prev == 0x22 || prev == 0x27 || prev == 0x3A
+                    if !isBoundary {
+                        cursor = nameStart
+                        continue
+                    }
+                }
+
+                var nameEnd = nameStart
+                while nameEnd < scanEnd {
+                    let ch = storageNS.character(at: nameEnd)
+                    let isAllowed = (ch >= 0x41 && ch <= 0x5A)
+                        || (ch >= 0x61 && ch <= 0x7A)
+                        || (ch >= 0x30 && ch <= 0x39)
+                        || ch == 0x2E || ch == 0x5F || ch == 0x2D
+                    if !isAllowed { break }
+                    nameEnd += 1
+                }
+
+                // Reject nested paths like `attachments/sub/file.png`.
+                if nameEnd < scanEnd && storageNS.character(at: nameEnd) == 0x2F {
+                    cursor = nameEnd + 1
+                    continue
+                }
+
+                // Trim trailing sentence dot.
+                var trimmedEnd = nameEnd
+                while trimmedEnd > nameStart && storageNS.character(at: trimmedEnd - 1) == 0x2E {
+                    trimmedEnd -= 1
+                }
+
+                if trimmedEnd > nameStart {
+                    let fullRange = NSRange(location: prefixStart, length: trimmedEnd - prefixStart)
+                    let filename = storageNS.substring(with: NSRange(location: nameStart, length: trimmedEnd - nameStart))
+                    if ScratchbufDocumentIO.isValidAttachmentFilename(filename),
+                       !protectedRanges.contains(where: { NSIntersectionRange($0, fullRange).length > 0 }),
+                       storage.attribute(.link, at: fullRange.location, effectiveRange: nil) == nil,
+                       let url = URL(string: "\(Self.attachmentURLScheme):///attachments/\(filename)") {
+                        storage.addAttributes([
+                            .link: url,
+                            .foregroundColor: palette.uiLink,
+                            .underlineStyle: NSUnderlineStyle.single.rawValue,
+                        ], range: fullRange)
+                        added.append(fullRange)
+                    }
+                }
+
+                cursor = max(nameEnd, nameStart)
+            }
+            return added
+        }
+
         private static func looksLikeISODate(_ s: String) -> Bool {
             let trimmed = s.trimmingCharacters(in: .whitespaces)
             let bytes = Array(trimmed.utf8)
@@ -1379,7 +2176,12 @@ public struct ScratchEditorView: UIViewRepresentable {
 
             let nextWindow = detectorWindowRange(in: tv, storageLength: storage.length)
             storage.beginEditing()
-            applyDataDetectorLinks(to: storage, storageNS: storage.string as NSString, scanRange: nextWindow, protectedRanges: [])
+            applyDataDetectorLinks(
+                to: storage,
+                storageNS: storage.string as NSString,
+                scanRange: nextWindow,
+                protectedRanges: lastProtectedLinkRanges
+            )
             storage.endEditing()
             lastDetectorScannedRange = nextWindow
         }
@@ -1778,6 +2580,47 @@ public struct ScratchEditorView: UIViewRepresentable {
                 })
             }
 
+            // Attachment preview actions for VoiceOver (current line prioritized, then buffer links, capped at 6)
+            var seenAttachments = Set<String>()
+            var orderedAttachments: [String] = []
+            let currentLineStr = ns.substring(with: lineRange)
+            for name in ScratchbufDocumentIO.extractReferencedAttachmentFilenames(from: [currentLineStr]).sorted() {
+                if seenAttachments.insert(name).inserted {
+                    orderedAttachments.append(name)
+                }
+            }
+            for span in store.analysis.spans where span.kind == .mdLink || span.kind == .orgLink {
+                if orderedAttachments.count >= 6 { break }
+                let rawTarget: String
+                if let target = span.targetURL {
+                    rawTarget = target
+                } else if span.utf16Start >= 0, span.utf16Start + span.utf16Len <= ns.length {
+                    rawTarget = ns.substring(with: NSRange(location: span.utf16Start, length: span.utf16Len))
+                } else {
+                    continue
+                }
+                if let filename = Self.extractValidatedAttachmentFilename(from: rawTarget),
+                   seenAttachments.insert(filename).inserted {
+                    orderedAttachments.append(filename)
+                }
+            }
+            if orderedAttachments.count < 6 {
+                for name in ScratchbufDocumentIO.extractReferencedAttachmentFilenames(from: [store.bufferText]).sorted() {
+                    if orderedAttachments.count >= 6 { break }
+                    if seenAttachments.insert(name).inserted {
+                        orderedAttachments.append(name)
+                    }
+                }
+            }
+            for filename in orderedAttachments.prefix(6) {
+                actions.append(UIAccessibilityCustomAction(name: "Preview attachment \(filename)") { [weak self] _ in
+                    guard let self else { return false }
+                    self.haptics.subtleTap()
+                    self.store.openAttachmentPreview(filename: filename)
+                    return true
+                })
+            }
+
             tv.accessibilityCustomActions = actions.isEmpty ? nil : actions
         }
 
@@ -1789,6 +2632,13 @@ public struct ScratchEditorView: UIViewRepresentable {
             defaultAction: UIAction
         ) -> UIAction? {
             if case .link(let url) = textItem.content {
+                if let filename = Self.attachmentFilename(from: url) {
+                    return UIAction(title: "Preview") { [weak self] _ in
+                        guard let self else { return }
+                        self.haptics.subtleTap()
+                        self.store.openAttachmentPreview(filename: filename)
+                    }
+                }
                 return UIAction(title: "Open") { _ in
                     UIApplication.shared.open(url)
                 }
@@ -1804,6 +2654,49 @@ public struct ScratchEditorView: UIViewRepresentable {
             guard case .link(let url) = textItem.content else {
                 return UITextItem.MenuConfiguration(menu: defaultMenu)
             }
+            if let filename = Self.attachmentFilename(from: url) {
+                let previewAction = UIAction(
+                    title: "Preview",
+                    image: UIImage(systemName: "eye")
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    self.haptics.subtleTap()
+                    self.store.openAttachmentPreview(filename: filename)
+                }
+                let shareAction = UIAction(
+                    title: "Share / Save…",
+                    image: UIImage(systemName: "square.and.arrow.up")
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    self.haptics.subtleTap()
+                    self.store.prepareAttachmentShare(filename: filename)
+                }
+                let copyLinkAction = UIAction(
+                    title: "Copy Link",
+                    image: UIImage(systemName: "doc.on.doc")
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    self.haptics.subtleTap()
+                    UIPasteboard.general.string = "attachments/\(filename)"
+                    self.store.showToast("Copied link")
+                }
+                let deleteAction = UIAction(
+                    title: "Delete File…",
+                    image: UIImage(systemName: "trash"),
+                    attributes: .destructive
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    self.haptics.subtleTap()
+                    self.store.requestDeleteAttachment(filename: filename)
+                }
+                return UITextItem.MenuConfiguration(
+                    menu: UIMenu(
+                        title: filename,
+                        children: [previewAction, shareAction, copyLinkAction, deleteAction]
+                    )
+                )
+            }
+
             let scheme = url.scheme?.lowercased() ?? ""
             let isPhone = scheme == "tel"
             let isMaps = url.host?.lowercased().contains("maps.apple.com") == true
@@ -2257,6 +3150,11 @@ public struct ScratchEditorView: UIViewRepresentable {
                 UTType.sourceCode.identifier,
                 UTType.text.identifier,
                 UTType.fileURL.identifier,
+                UTType.pdf.identifier,
+                UTType.image.identifier,
+                UTType.audiovisualContent.identifier,
+                UTType.archive.identifier,
+                UTType.data.identifier,
             ]
             guard drop.dropSession.hasItemsConforming(toTypeIdentifiers: supportedTypes) else {
                 return UITextDropProposal(operation: .cancel)
@@ -2281,76 +3179,233 @@ public struct ScratchEditorView: UIViewRepresentable {
                 UTType.sourceCode.identifier,
                 UTType.text.identifier,
             ]
+            let attachmentTypeCandidates = [
+                UTType.pdf.identifier,
+                UTType.image.identifier,
+                UTType.audiovisualContent.identifier,
+                UTType.archive.identifier,
+                UTType.data.identifier,
+                UTType.fileURL.identifier,
+            ]
+
+            var attachmentProviders: [NSItemProvider] = []
 
             for item in drop.dropSession.items {
                 let provider = item.itemProvider
-                guard let matchedTypeID = fileTypePriority.first(where: { provider.hasItemConformingToTypeIdentifier($0) }) else {
+                let isPDF = provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier)
+                let hasPlainText = provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+                    || provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+                let isImageAttachment = provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) && !hasPlainText
+
+                if isPDF || isImageAttachment {
+                    attachmentProviders.append(provider)
                     continue
                 }
-                let isFileDrop = provider.suggestedName != nil
-                    || provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-                let suggestedName = provider.suggestedName ?? "Dropped File"
 
-                if isFileDrop {
-                    _ = provider.loadFileRepresentation(forTypeIdentifier: matchedTypeID) { [weak self] tempURL, _ in
-                        let result: Result<(String, String), ScratchbufIOError>
-                        if let tempURL {
-                            do {
-                                let attrs = try? tempURL.resourceValues(forKeys: [.fileSizeKey])
-                                if let sz = attrs?.fileSize, sz > ScratchbufBranding.maxBufferBytes {
-                                    result = .failure(.exceedsSizeLimit(bytes: sz))
-                                } else {
-                                    let data = try Data(contentsOf: tempURL)
-                                    if data.count > ScratchbufBranding.maxBufferBytes {
-                                        result = .failure(.exceedsSizeLimit(bytes: data.count))
-                                    } else if let text = String(data: data, encoding: .utf8) {
-                                        let cleaned = text.replacingOccurrences(of: "\r\n", with: "\n")
-                                            .replacingOccurrences(of: "\r", with: "\n")
-                                        let name = tempURL.lastPathComponent.isEmpty ? suggestedName : tempURL.lastPathComponent
-                                        result = .success((cleaned, name))
+                if let matchedTypeID = fileTypePriority.first(where: { provider.hasItemConformingToTypeIdentifier($0) }) {
+                    let isFileDrop = provider.suggestedName != nil
+                        || provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+                    let suggestedName = provider.suggestedName ?? "Dropped File"
+
+                    if isFileDrop {
+                        _ = provider.loadFileRepresentation(forTypeIdentifier: matchedTypeID) { @Sendable [weak self] tempURL, _ in
+                            let result: Result<(String, String), ScratchbufIOError>
+                            if let tempURL {
+                                do {
+                                    let attrs = try? tempURL.resourceValues(forKeys: [.fileSizeKey])
+                                    if let sz = attrs?.fileSize, sz > ScratchbufBranding.maxBufferBytes {
+                                        result = .failure(.exceedsSizeLimit(bytes: sz))
                                     } else {
-                                        result = .failure(.unreadableUTF8)
+                                        let data = try Data(contentsOf: tempURL)
+                                        if data.count > ScratchbufBranding.maxBufferBytes {
+                                            result = .failure(.exceedsSizeLimit(bytes: data.count))
+                                        } else if let text = String(data: data, encoding: .utf8) {
+                                            let cleaned = text.replacingOccurrences(of: "\r\n", with: "\n")
+                                                .replacingOccurrences(of: "\r", with: "\n")
+                                            let name = tempURL.lastPathComponent.isEmpty ? suggestedName : tempURL.lastPathComponent
+                                            result = .success((cleaned, name))
+                                        } else {
+                                            result = .failure(.unreadableUTF8)
+                                        }
                                     }
+                                } catch {
+                                    result = .failure(.unreadableUTF8)
                                 }
-                            } catch {
+                            } else {
                                 result = .failure(.unreadableUTF8)
                             }
-                        } else {
-                            result = .failure(.unreadableUTF8)
-                        }
 
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            switch result {
-                            case .success(let (cleaned, filename)):
-                                let isEmpty = self.store.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                self.store.applyImportedText(
-                                    cleaned,
-                                    filename: filename,
-                                    mode: isEmpty ? .replaceWithAutoArchive : .append,
-                                    preferences: self.preferences
-                                )
-                            case .failure(let ioErr):
-                                self.store.showToast(ioErr.localizedDescription, isError: true)
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                switch result {
+                                case .success(let (cleaned, filename)):
+                                    let isEmpty = self.store.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    self.store.applyImportedText(
+                                        cleaned,
+                                        filename: filename,
+                                        mode: isEmpty ? .replaceWithAutoArchive : .append,
+                                        preferences: self.preferences
+                                    )
+                                case .failure(let ioErr):
+                                    self.store.showToast(ioErr.localizedDescription, isError: true)
+                                }
+                            }
+                        }
+                    } else {
+                        _ = provider.loadDataRepresentation(forTypeIdentifier: matchedTypeID) { @Sendable [weak self, weak tv] data, _ in
+                            guard let data,
+                                  data.count <= ScratchbufBranding.maxBufferBytes,
+                                  let raw = String(data: data, encoding: .utf8),
+                                  !raw.isEmpty else { return }
+                            let cleaned = raw.replacingOccurrences(of: "\r\n", with: "\n")
+                                .replacingOccurrences(of: "\r", with: "\n")
+                            Task { @MainActor [weak self, weak tv] in
+                                guard let self, let tv else { return }
+                                let maxLen = (tv.text as NSString).length
+                                let clamped = min(max(0, dropVisOffset), maxLen)
+                                tv.selectedRange = NSRange(location: clamped, length: 0)
+                                self.insertText(cleaned, into: tv)
                             }
                         }
                     }
-                } else {
-                    _ = provider.loadDataRepresentation(forTypeIdentifier: matchedTypeID) { [weak self, weak tv] data, _ in
-                        guard let data,
-                              data.count <= ScratchbufBranding.maxBufferBytes,
-                              let raw = String(data: data, encoding: .utf8),
-                              !raw.isEmpty else { return }
-                        let cleaned = raw.replacingOccurrences(of: "\r\n", with: "\n")
-                            .replacingOccurrences(of: "\r", with: "\n")
-                        Task { @MainActor [weak self, weak tv] in
-                            guard let self, let tv else { return }
-                            let maxLen = (tv.text as NSString).length
-                            let clamped = min(max(0, dropVisOffset), maxLen)
-                            tv.selectedRange = NSRange(location: clamped, length: 0)
-                            self.insertText(cleaned, into: tv)
+                    continue
+                }
+
+                if attachmentTypeCandidates.contains(where: { provider.hasItemConformingToTypeIdentifier($0) }) {
+                    attachmentProviders.append(provider)
+                }
+            }
+
+            guard !attachmentProviders.isEmpty else { return }
+
+            let collector = OrderedBatchCollector<ProviderItemLoader.Outcome>(count: attachmentProviders.count) { [weak self, weak tv] outcomes in
+                guard let self, let tv else {
+                    for outcome in outcomes {
+                        if case .attachment(.stagedFile(let stagedURL, _, _)) = outcome {
+                            try? FileManager.default.removeItem(at: stagedURL)
                         }
                     }
+                    return
+                }
+                var payloads: [ScratchUITextView.IncomingAttachmentPayload] = []
+                var plainTexts: [String] = []
+                var firstError: String?
+
+                for outcome in outcomes {
+                    switch outcome {
+                    case .attachment(let payload):
+                        payloads.append(payload)
+                    case .plainText(let text):
+                        if !text.isEmpty {
+                            plainTexts.append(text)
+                        }
+                    case .error(let msg):
+                        if firstError == nil { firstError = msg }
+                    case .none:
+                        break
+                    }
+                }
+
+                if !payloads.isEmpty {
+                    self.handleIncomingAttachments(payloads, dropVisibleOffset: dropVisOffset, in: tv)
+                } else if !plainTexts.isEmpty {
+                    let combined = plainTexts.joined(separator: "\n")
+                    let maxLen = (tv.text as NSString).length
+                    let clamped = min(max(0, dropVisOffset), maxLen)
+                    tv.selectedRange = NSRange(location: clamped, length: 0)
+                    self.insertText(combined, into: tv)
+                }
+
+                if let firstError {
+                    self.store.showToast(firstError, isError: true)
+                }
+            }
+
+            for (index, provider) in attachmentProviders.enumerated() {
+                let loader = ProviderItemLoader(provider: provider) { outcome in
+                    collector.finish(index: index, value: outcome)
+                }
+                loader.startForAttachmentDrop()
+            }
+        }
+
+        func handleIncomingAttachments(
+            _ payloads: [ScratchUITextView.IncomingAttachmentPayload],
+            dropVisibleOffset: Int?,
+            in tv: ScratchUITextView
+        ) {
+            guard !payloads.isEmpty else { return }
+            Task { @MainActor [weak self, weak tv] in
+                defer {
+                    for payload in payloads {
+                        if case .stagedFile(let stagedURL, _, _) = payload {
+                            try? FileManager.default.removeItem(at: stagedURL)
+                        }
+                    }
+                }
+                guard let self, let tv else { return }
+                var links: [String] = []
+                links.reserveCapacity(payloads.count)
+
+                for payload in payloads {
+                    switch payload {
+                    case .stagedFile(let stagedURL, let suggestedName, let preferredExtension):
+                        if let link = await self.store.attachFromStagedFile(
+                            url: stagedURL,
+                            suggestedName: suggestedName,
+                            preferredExtension: preferredExtension,
+                            preferences: self.preferences,
+                            insertViaPendingSnippet: false
+                        ) {
+                            links.append(link)
+                        }
+                    case .data(let data, let suggestedName, let preferredExtension):
+                        if let link = await self.store.attachFromData(
+                            data,
+                            suggestedName: suggestedName,
+                            preferredExtension: preferredExtension,
+                            preferences: self.preferences,
+                            insertViaPendingSnippet: false
+                        ) {
+                            links.append(link)
+                        }
+                    }
+                }
+
+                guard !links.isEmpty else { return }
+                let combined = links.joined(separator: "\n")
+                self.haptics.subtleTap()
+                let maxLen = (tv.text as NSString).length
+                let visRange: NSRange
+                if let dropVisibleOffset {
+                    let clamped = min(max(0, dropVisibleOffset), maxLen)
+                    visRange = NSRange(location: clamped, length: 0)
+                } else if tv.isFirstResponder, tv.selectedRange.location != NSNotFound {
+                    let loc = min(max(0, tv.selectedRange.location), maxLen)
+                    let len = min(max(0, tv.selectedRange.length), maxLen - loc)
+                    visRange = NSRange(location: loc, length: len)
+                } else if tv.selectedTextRange != nil,
+                          tv.selectedRange.location != NSNotFound,
+                          tv.selectedRange.location <= maxLen {
+                    let loc = min(max(0, tv.selectedRange.location), maxLen)
+                    let len = min(max(0, tv.selectedRange.length), maxLen - loc)
+                    visRange = NSRange(location: loc, length: len)
+                } else {
+                    visRange = NSRange(location: maxLen, length: 0)
+                }
+
+                let rawRange = self.projection.visibleToRawRange(visRange)
+                let targetRawCaret = rawRange.location + (combined as NSString).length
+                self.replaceRawRangeUndoably(rawRange, with: combined, targetRawCaret: targetRawCaret, in: tv)
+                let updatedMaxLen = (tv.text as NSString).length
+                let newVisLoc = self.mapRawToVisibleCaret(targetRawCaret, fallbackLength: updatedMaxLen)
+                self.scrollToRangeCleanly(
+                    NSRange(location: newVisLoc, length: 0),
+                    in: tv,
+                    toBottom: newVisLoc >= updatedMaxLen
+                )
+                if links.count > 1 {
+                    self.store.showToast("Attached \(links.count) items")
                 }
             }
         }
@@ -2439,13 +3494,25 @@ public struct ScratchEditorView: UIViewRepresentable {
 
         func insertText(_ snippet: String, into tv: ScratchUITextView) {
             haptics.subtleTap()
-            if projection.isIdentity {
-                if let range = tv.selectedTextRange {
-                    tv.replace(range, withText: snippet)
-                }
+            if projection.isIdentity, let range = tv.selectedTextRange {
+                tv.replace(range, withText: snippet)
             } else {
-                let rawRange = projection.visibleToRawRange(tv.selectedRange)
-                applyRawMutation(rawRange: rawRange, replacement: snippet, in: tv)
+                let maxLen = (tv.text as NSString).length
+                let visRange: NSRange
+                if tv.selectedRange.location != NSNotFound {
+                    let loc = min(max(0, tv.selectedRange.location), maxLen)
+                    let len = min(max(0, tv.selectedRange.length), maxLen - loc)
+                    visRange = NSRange(location: loc, length: len)
+                } else {
+                    visRange = NSRange(location: maxLen, length: 0)
+                }
+                let rawRange = projection.visibleToRawRange(visRange)
+                replaceRawRangeUndoably(
+                    rawRange,
+                    with: snippet,
+                    targetRawCaret: rawRange.location + (snippet as NSString).length,
+                    in: tv
+                )
             }
         }
 

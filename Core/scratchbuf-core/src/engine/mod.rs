@@ -12,8 +12,49 @@ pub mod types;
 
 use types::{
     AnalyzeError, AnalyzeOptions, AnalyzeResponse, BufferStats, CheckboxToken, HighlightSpan,
-    MAX_BUFFER_BYTES, MAX_CHECKBOXES, MAX_SPANS, split_lines_verbatim, utf16_len,
+    LineSlice, MAX_BUFFER_BYTES, MAX_CHECKBOXES, MAX_SPANS, SpanKind, scan_bare_attachment_end,
+    split_lines_verbatim, utf16_len,
 };
+
+/// Lightweight plain-text scan for bare `attachments/<name>` (and `file:attachments/<name>`)
+/// links when both Org-Mode and Markdown formatting are disabled.
+fn scan_plain_text_attachments(lines: &[LineSlice<'_>]) -> (Vec<HighlightSpan>, bool) {
+    let mut spans = Vec::new();
+    let mut truncated = false;
+
+    for line in lines {
+        let s = line.content;
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        let mut u16_cur = line.utf16_start;
+
+        while i < bytes.len() {
+            if let Some(end) = scan_bare_attachment_end(s, i) {
+                let raw = &s[i..end];
+                let target = raw.strip_prefix("file:").unwrap_or(raw).to_string();
+                let link_u16 = utf16_len(raw);
+                if spans.len() >= MAX_SPANS {
+                    truncated = true;
+                    return (spans, truncated);
+                }
+                spans.push(HighlightSpan {
+                    utf16_start: u16_cur,
+                    utf16_len: link_u16,
+                    kind: SpanKind::MdLink,
+                    target_url: Some(target),
+                });
+                u16_cur = u16_cur.saturating_add(link_u16);
+                i = end;
+                continue;
+            }
+            let ch = s[i..].chars().next().unwrap_or(' ');
+            u16_cur = u16_cur.saturating_add(ch.len_utf16() as u32);
+            i += ch.len_utf8();
+        }
+    }
+
+    (spans, truncated)
+}
 
 /// Compute buffer statistics in a single linear pass.
 fn compute_stats(text: &str, line_count: usize) -> BufferStats {
@@ -82,6 +123,10 @@ pub fn analyze(text: &str, options: &AnalyzeOptions) -> AnalyzeResponse {
         spans.extend(md_spans);
         checkboxes.extend(md_boxes);
         response.truncated |= md_trunc;
+    } else {
+        let (plain_spans, plain_trunc) = scan_plain_text_attachments(&lines);
+        spans.extend(plain_spans);
+        response.truncated |= plain_trunc;
     }
 
     // Sort deterministically (outer spans before inner spans at identical start)
@@ -601,5 +646,177 @@ SCHEDULED: <2026-12-21 Mon>
         assert_eq!(org_resp.org_headings.len(), 1);
         assert!(!org_resp.spans.iter().any(|s| s.kind == SpanKind::MdItalic));
         assert!(!org_resp.spans.iter().any(|s| s.kind == SpanKind::MdHeading1));
+    }
+
+    #[test]
+    fn markdown_attachment_links_images_and_bare_paths() {
+        let text = "\
+[photo 14:30](attachments/2026-12-21-1430-photo.heic)
+![diagram](attachments/2026-12-21-diagram.png)
+See attachments/2026-12-21-photo.heic.
+Also (file:attachments/2026-12-21-receipt.pdf), and `attachments/in-code.png`.
+";
+        let resp = analyze(text, &AnalyzeOptions::default());
+        assert!(resp.error.is_none());
+
+        let md_links: Vec<&str> = resp
+            .spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::MdLink)
+            .filter_map(|s| s.target_url.as_deref())
+            .collect();
+        assert_eq!(
+            md_links,
+            vec![
+                "attachments/2026-12-21-1430-photo.heic",
+                "attachments/2026-12-21-diagram.png",
+                "attachments/2026-12-21-photo.heic",
+                "attachments/2026-12-21-receipt.pdf",
+            ]
+        );
+        // `![` prefix on Markdown image syntax is dimmed with length 2
+        let img_line_start = "[photo 14:30](attachments/2026-12-21-1430-photo.heic)\n".len() as u32;
+        assert!(resp.spans.iter().any(|s| {
+            s.kind == SpanKind::MdDimSyntax && s.utf16_start == img_line_start && s.utf16_len == 2
+        }));
+    }
+
+    #[test]
+    fn org_attachment_links_and_bare_paths_never_trigger_italic() {
+        let text = "\
+[[file:attachments/2026-12-21-invoice.pdf][invoice.pdf]]
+[[file:attachments/2026-12-21-notes.pdf]]
+Compare attachments/2026-12-21-photo.heic. and file:attachments/2026-12-21-second.png;
+";
+        let resp = analyze(
+            text,
+            &AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: true,
+                ghost_math_enabled: true,
+            },
+        );
+        assert!(resp.error.is_none());
+        assert!(
+            !resp.spans.iter().any(|s| s.kind == SpanKind::OrgItalic),
+            "bare attachment slashes must never trigger Org /italic/"
+        );
+
+        let org_links: Vec<&str> = resp
+            .spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::OrgLink)
+            .filter_map(|s| s.target_url.as_deref())
+            .collect();
+        assert_eq!(
+            org_links,
+            vec![
+                "file:attachments/2026-12-21-invoice.pdf",
+                "file:attachments/2026-12-21-notes.pdf",
+                "attachments/2026-12-21-photo.heic",
+                "attachments/2026-12-21-second.png",
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_text_mode_detects_bare_attachments_and_trims_punctuation() {
+        let text = "\
+📷 See attachments/2026-12-21-photo.heic.
+Check (attachments/2026-12-21-doc.pdf), [file:attachments/2026-12-21-scan.jpg]: done!
+Not a match: https://example.com/attachments/remote.png or myattachments/foo.png
+";
+        let resp = analyze(
+            text,
+            &AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: false,
+                ghost_math_enabled: false,
+            },
+        );
+        assert!(resp.error.is_none());
+
+        let links: Vec<(u32, u32, &str)> = resp
+            .spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::MdLink)
+            .filter_map(|s| Some((s.utf16_start, s.utf16_len, s.target_url.as_deref()?)))
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                // `📷 ` is 3 UTF-16 code units + `See ` (4) = 7
+                (7, 33, "attachments/2026-12-21-photo.heic"),
+                (
+                    "📷 See attachments/2026-12-21-photo.heic.\nCheck (".encode_utf16().count()
+                        as u32,
+                    30,
+                    "attachments/2026-12-21-doc.pdf",
+                ),
+                (
+                    "📷 See attachments/2026-12-21-photo.heic.\nCheck (attachments/2026-12-21-doc.pdf), ["
+                        .encode_utf16()
+                        .count() as u32,
+                    36,
+                    "attachments/2026-12-21-scan.jpg",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_attachment_scanner_rejects_traversal_and_unsafe_paths() {
+        let invalid_cases = [
+            "attachments/../secret",
+            "attachments/a/b.png",
+            "attachments/a\\b.png",
+            "attachments/.hidden",
+            "attachments/..foo.png",
+            "attachments/foo..bar.png",
+            "attachments/..",
+            "attachments/",
+            "file:attachments/../secret",
+            "file:attachments/a/b.png",
+            "foo/attachments/ok.png",
+            "https://example.com/attachments/ok.png",
+        ];
+
+        for mode in [
+            AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: false,
+                ghost_math_enabled: false,
+            },
+            AnalyzeOptions {
+                markdown_enabled: true,
+                org_mode_enabled: false,
+                ghost_math_enabled: false,
+            },
+            AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: true,
+                ghost_math_enabled: false,
+            },
+        ] {
+            for sample in invalid_cases {
+                let resp = analyze(sample, &mode);
+                let has_attachment_link = resp.spans.iter().any(|s| {
+                    s.target_url
+                        .as_deref()
+                        .is_some_and(|u| u.starts_with("attachments/") || u.starts_with("file:attachments/"))
+                });
+                assert!(
+                    !has_attachment_link,
+                    "unsafe path `{sample}` must be rejected (mode md={} org={})",
+                    mode.markdown_enabled, mode.org_mode_enabled
+                );
+            }
+        }
+
+        // Bounded length check: 256 bytes allowed, 257 bytes rejected
+        let max_valid = format!("attachments/{}", "a".repeat(256));
+        assert_eq!(scan_bare_attachment_end(&max_valid, 0), Some(max_valid.len()));
+        let too_long = format!("attachments/{}", "a".repeat(257));
+        assert_eq!(scan_bare_attachment_end(&too_long, 0), None);
     }
 }

@@ -13,6 +13,7 @@ pub const MAX_SPANS: usize = 50_000;
 pub const MAX_ORG_HEADINGS: usize = 5_000;
 pub const MAX_CHECKBOXES: usize = 5_000;
 pub const MAX_VARIABLES: usize = 256;
+pub const MAX_ATTACHMENT_FILENAME_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzeOptions {
@@ -328,4 +329,78 @@ pub fn fingerprint_16hex(level: u8, normalized_title: &str) -> String {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+#[inline]
+const fn is_safe_attachment_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
+/// Scan a bare `attachments/<filename>` (or `file:attachments/<filename>`) reference
+/// starting at UTF-8 byte index `start`.
+///
+/// `<filename>` must be a non-empty, safe single-segment ASCII token matching
+/// `[A-Za-z0-9._-]`, bounded to `<= 256` bytes, not starting with `.`, containing no
+/// `..`, `/`, or `\`. Trailing prose punctuation (`.`, `,`, `;`, `:`, `)`, `]`) is
+/// trimmed so text like `see attachments/photo.heic.` parses cleanly.
+pub fn scan_bare_attachment_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let first = *bytes.get(start)?;
+    if first != b'a' && first != b'f' {
+        return None;
+    }
+    if !s.is_char_boundary(start) {
+        return None;
+    }
+    if start > 0 {
+        let prev = s[..start].chars().next_back()?;
+        if prev.is_alphanumeric() || matches!(prev, '/' | '\\' | '_' | '-' | '.' | ':') {
+            return None;
+        }
+    }
+
+    let rest = &s[start..];
+    let prefix_len = if rest.starts_with("file:attachments/") {
+        "file:attachments/".len()
+    } else if rest.starts_with("attachments/") {
+        "attachments/".len()
+    } else {
+        return None;
+    };
+
+    let name_start = start + prefix_len;
+    let scan_limit = bytes
+        .len()
+        .min(name_start.saturating_add(MAX_ATTACHMENT_FILENAME_BYTES + 16));
+    let mut end = name_start;
+    while end < scan_limit && is_safe_attachment_byte(bytes[end]) {
+        end += 1;
+    }
+
+    if end < bytes.len() {
+        let next = bytes[end];
+        if is_safe_attachment_byte(next) || matches!(next, b'/' | b'\\' | b'\0') {
+            return None;
+        }
+        if s[end..].chars().next().is_some_and(char::is_alphanumeric) {
+            return None;
+        }
+    }
+
+    while end > name_start
+        && matches!(bytes[end - 1], b'.' | b',' | b';' | b':' | b')' | b']')
+    {
+        end -= 1;
+    }
+
+    let filename = &s[name_start..end];
+    if filename.is_empty()
+        || filename.len() > MAX_ATTACHMENT_FILENAME_BYTES
+        || filename.starts_with('.')
+        || filename.contains("..")
+    {
+        return None;
+    }
+
+    Some(end)
 }

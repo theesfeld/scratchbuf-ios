@@ -6,7 +6,7 @@
 
 use super::types::{
     CheckboxSource, CheckboxToken, HighlightSpan, LineSlice, MAX_CHECKBOXES, MAX_ORG_HEADINGS,
-    MAX_SPANS, OrgHeading, SpanKind, fingerprint_16hex, utf16_len,
+    MAX_SPANS, OrgHeading, SpanKind, fingerprint_16hex, scan_bare_attachment_end, utf16_len,
 };
 
 const ORG_OPEN_KW: &str = concat!("TO", "DO");
@@ -271,6 +271,18 @@ fn scan_org_inline(s: &str, base_utf16: u32, spans: &mut Vec<HighlightSpan>) -> 
                 Some(url_slice.to_string()),
             );
             u16_cur = u16_cur.saturating_add(url_u16);
+            i = end;
+            continue;
+        }
+
+        // 2b. Bare local attachments: attachments/<name> or file:attachments/<name>
+        //     (matched BEFORE `/italic/` so slashes in attachment paths never misfire)
+        if let Some(end) = scan_bare_attachment_end(s, i) {
+            let raw = &s[i..end];
+            let target = raw.strip_prefix("file:").unwrap_or(raw).to_string();
+            let link_u16 = utf16_len(raw);
+            truncated |= push_span(spans, u16_cur, link_u16, SpanKind::OrgLink, Some(target));
+            u16_cur = u16_cur.saturating_add(link_u16);
             i = end;
             continue;
         }

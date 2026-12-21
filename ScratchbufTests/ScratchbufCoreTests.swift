@@ -215,4 +215,86 @@ struct ScratchbufCoreTests {
         #expect(on.spans.contains(where: { $0.kind == .orgBlock }))
         #expect(!on.spans.contains(where: { $0.kind == .mdItalic }))
     }
+
+    @Test("Detects attachment links across Plain Text, Markdown, and Org modes and rejects traversal")
+    func detectsAttachmentLinksAcrossAllModesAndRejectsTraversal() {
+        let plainBuffer = """
+        See attachments/2026-12-21-photo.heic.
+        Also file:attachments/2026-12-21-scan.pdf,
+        """
+        let plainDto = bridge.analyze(
+            text: plainBuffer,
+            options: ScratchbufAnalyzeOptionsDTO(
+                markdownEnabled: false,
+                orgModeEnabled: false,
+                ghostMathEnabled: false
+            )
+        )
+        #expect(plainDto.spans.contains(where: {
+            $0.kind == .mdLink && $0.targetURL == "attachments/2026-12-21-photo.heic"
+        }))
+        #expect(plainDto.spans.contains(where: {
+            $0.kind == .mdLink && $0.targetURL == "attachments/2026-12-21-scan.pdf"
+        }))
+
+        let mdBuffer = """
+        [photo 14:30](attachments/2026-12-21-1430-photo.heic)
+        ![diagram](attachments/2026-12-21-diagram.png)
+        Bare attachments/2026-12-21-bare.jpg.
+        """
+        let mdDto = bridge.analyze(
+            text: mdBuffer,
+            options: ScratchbufAnalyzeOptionsDTO(
+                markdownEnabled: true,
+                orgModeEnabled: false,
+                ghostMathEnabled: false
+            )
+        )
+        #expect(mdDto.spans.contains(where: {
+            $0.kind == .mdLink && $0.targetURL == "attachments/2026-12-21-1430-photo.heic"
+        }))
+        #expect(mdDto.spans.contains(where: {
+            $0.kind == .mdLink && $0.targetURL == "attachments/2026-12-21-diagram.png"
+        }))
+        #expect(mdDto.spans.contains(where: {
+            $0.kind == .mdLink && $0.targetURL == "attachments/2026-12-21-bare.jpg"
+        }))
+
+        let orgBuffer = """
+        [[file:attachments/2026-12-21-invoice.pdf][invoice.pdf]]
+        Compare attachments/2026-12-21-a.heic and attachments/2026-12-21-b.heic.
+        """
+        let orgDto = bridge.analyze(
+            text: orgBuffer,
+            options: ScratchbufAnalyzeOptionsDTO(
+                markdownEnabled: false,
+                orgModeEnabled: true,
+                ghostMathEnabled: false
+            )
+        )
+        #expect(orgDto.spans.contains(where: {
+            $0.kind == .orgLink && $0.targetURL == "file:attachments/2026-12-21-invoice.pdf"
+        }))
+        #expect(orgDto.spans.contains(where: {
+            $0.kind == .orgLink && $0.targetURL == "attachments/2026-12-21-a.heic"
+        }))
+        #expect(orgDto.spans.contains(where: {
+            $0.kind == .orgLink && $0.targetURL == "attachments/2026-12-21-b.heic"
+        }))
+        #expect(!orgDto.spans.contains(where: { $0.kind == .orgItalic }))
+
+        let traversalBuffer = """
+        attachments/../secret
+        attachments/a/b.png
+        attachments/.hidden
+        """
+        for opts in [
+            ScratchbufAnalyzeOptionsDTO(markdownEnabled: false, orgModeEnabled: false, ghostMathEnabled: false),
+            ScratchbufAnalyzeOptionsDTO(markdownEnabled: true, orgModeEnabled: false, ghostMathEnabled: false),
+            ScratchbufAnalyzeOptionsDTO(markdownEnabled: false, orgModeEnabled: true, ghostMathEnabled: false),
+        ] {
+            let dto = bridge.analyze(text: traversalBuffer, options: opts)
+            #expect(!dto.spans.contains(where: { $0.kind == .mdLink || $0.kind == .orgLink }))
+        }
+    }
 }
