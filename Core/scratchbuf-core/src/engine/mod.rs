@@ -32,7 +32,10 @@ fn scan_plain_text_attachments(lines: &[LineSlice<'_>]) -> (Vec<HighlightSpan>, 
         let mut u16_cur = line.utf16_start;
 
         while i < bytes.len() {
-            if let Some(end) = scan_bare_attachment_end(s, i) {
+            let b = bytes[i];
+            if matches!(b, b'a' | b'f')
+                && let Some(end) = scan_bare_attachment_end(s, i)
+            {
                 let raw = &s[i..end];
                 let target = raw.strip_prefix("file:").unwrap_or(raw).to_string();
                 let link_u16 = utf16_len(raw);
@@ -50,9 +53,14 @@ fn scan_plain_text_attachments(lines: &[LineSlice<'_>]) -> (Vec<HighlightSpan>, 
                 i = end;
                 continue;
             }
-            let ch = s[i..].chars().next().unwrap_or(' ');
-            u16_cur = u16_cur.saturating_add(ch.len_utf16() as u32);
-            i += ch.len_utf8();
+            if b < 0x80 {
+                u16_cur = u16_cur.saturating_add(1);
+                i += 1;
+            } else {
+                let ch = s[i..].chars().next().unwrap_or(' ');
+                u16_cur = u16_cur.saturating_add(ch.len_utf16() as u32);
+                i += ch.len_utf8();
+            }
         }
     }
 
@@ -921,5 +929,91 @@ $10/3=
                 );
             }
         }
+    }
+
+    #[test]
+    fn perf_org_eq_math_collision_strict_linear() {
+        let pathological = format!("{} : 1+1=\n", " =a".repeat(4_000));
+        let opts = AnalyzeOptions {
+            markdown_enabled: false,
+            org_mode_enabled: true,
+            ghost_math_enabled: true,
+        };
+        let t0 = Instant::now();
+        let resp = analyze(&pathological, &opts);
+        let elapsed = t0.elapsed();
+        assert!(resp.error.is_none());
+        assert_eq!(resp.ghosts.len(), 1);
+        assert_eq!(resp.ghosts[0].formatted_result, "2");
+        assert!(
+            !resp.spans.iter().any(|s| s.kind == SpanKind::OrgCode),
+            "trailing-`=` math collision must not emit OrgCode spans"
+        );
+        assert!(
+            elapsed.as_millis() < 100,
+            "Org `=` math collision took {elapsed:?} (expected strict O(L))"
+        );
+    }
+
+    #[test]
+    fn running_o1_vertical_agg_blocks_currencies_and_empty_sum() {
+        let input = "\
+Rent:$1,200
+Food: $300
+Utilities $150
+sum=
+sum=
+
+$10
+€20
+sum=
+
+$50
+25
+avg=
+
+Coffee: 4
+Tea: 6
+avg=
+100
+200
+total=
+";
+        let resp = analyze(input, &AnalyzeOptions::default());
+        assert!(resp.error.is_none());
+        let results: Vec<(u32, &str)> = resp
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                (3, "$1,650"),
+                // line 4 (`sum=` right after barrier) is empty -> no ghost
+                (8, "30"),    // mixed currencies ($ + €) drop currency symbol
+                (12, "37.5"), // currency + unitless drops currency symbol
+                (16, "5"),    // avg resets block barrier
+                (19, "300"),  // next block starts clean after avg= barrier
+            ]
+        );
+
+        // Repeated empty `sum=` lines after long prose must remain strict O(1) per line
+        let mut many_empty = String::new();
+        for _ in 0..4_000 {
+            many_empty.push_str("just plain prose with no trailing number here\n");
+        }
+        for _ in 0..500 {
+            many_empty.push_str("sum=\n");
+        }
+        let t0 = Instant::now();
+        let empty_resp = analyze(&many_empty, &AnalyzeOptions::default());
+        let elapsed = t0.elapsed();
+        assert!(empty_resp.error.is_none());
+        assert_eq!(empty_resp.ghosts.len(), 0);
+        assert!(
+            elapsed.as_millis() < 250,
+            "Empty `sum=` after 4k prose lines took {elapsed:?} (expected O(1) accumulator)"
+        );
     }
 }

@@ -30,8 +30,34 @@ pub struct UnitDef {
 }
 
 pub fn lookup_unit(raw: &str) -> Option<UnitDef> {
-    let norm = raw.trim().to_ascii_lowercase().replace('°', "");
-    let def = match norm.as_str() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut buf = [0u8; 24];
+    let mut len = 0usize;
+    if trimmed.is_ascii() {
+        if trimmed.len() > buf.len() {
+            return None;
+        }
+        for &b in trimmed.as_bytes() {
+            buf[len] = b.to_ascii_lowercase();
+            len += 1;
+        }
+    } else {
+        for ch in trimmed.chars() {
+            if ch == '°' {
+                continue;
+            }
+            if !ch.is_ascii() || len >= buf.len() {
+                return None;
+            }
+            buf[len] = (ch as u8).to_ascii_lowercase();
+            len += 1;
+        }
+    }
+    let norm = std::str::from_utf8(&buf[..len]).ok()?;
+    let def = match norm {
         // Length (base: meter)
         "mm" | "millimeter" | "millimeters" => UnitDef { dim: Dim::Length, canonical: "mm", to_base: 0.001, offset: 0.0 },
         "cm" | "centimeter" | "centimeters" => UnitDef { dim: Dim::Length, canonical: "cm", to_base: 0.01, offset: 0.0 },
@@ -88,20 +114,37 @@ pub fn lookup_unit(raw: &str) -> Option<UnitDef> {
     Some(def)
 }
 
+/// Zero-allocation lookup for supported two-word units (`fl oz`, `sq ft`, `sq m`).
+pub fn lookup_unit_two_words(w1: &str, w2: &str) -> Option<UnitDef> {
+    if w1.eq_ignore_ascii_case("fl") && w2.eq_ignore_ascii_case("oz") {
+        lookup_unit("fl oz")
+    } else if w1.eq_ignore_ascii_case("sq") && w2.eq_ignore_ascii_case("ft") {
+        lookup_unit("sq ft")
+    } else if w1.eq_ignore_ascii_case("sq") && w2.eq_ignore_ascii_case("m") {
+        lookup_unit("sq m")
+    } else {
+        None
+    }
+}
+
 /// Duration unit multiplier in seconds (lowercase `m` = minutes, uppercase `M` rejected).
 pub fn duration_unit_seconds(unit: &str) -> Option<(f64, bool)> {
     if unit == "m" {
         return Some((60.0, false));
     }
-    if unit == "M" {
+    if unit == "M" || unit.is_empty() || unit.len() > 7 || !unit.is_ascii() {
         return None;
     }
-    match unit.to_ascii_lowercase().as_str() {
-        "w" | "wk" | "wks" | "week" | "weeks" => Some((604_800.0, true)),
-        "d" | "day" | "days" => Some((86_400.0, true)),
-        "h" | "hr" | "hrs" | "hour" | "hours" => Some((3_600.0, false)),
-        "min" | "mins" | "minute" | "minutes" => Some((60.0, false)),
-        "s" | "sec" | "secs" | "second" | "seconds" => Some((1.0, false)),
+    let mut buf = [0u8; 8];
+    for (dst, &b) in buf.iter_mut().zip(unit.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    match &buf[..unit.len()] {
+        b"w" | b"wk" | b"wks" | b"week" | b"weeks" => Some((604_800.0, true)),
+        b"d" | b"day" | b"days" => Some((86_400.0, true)),
+        b"h" | b"hr" | b"hrs" | b"hour" | b"hours" => Some((3_600.0, false)),
+        b"min" | b"mins" | b"minute" | b"minutes" => Some((60.0, false)),
+        b"s" | b"sec" | b"secs" | b"second" | b"seconds" => Some((1.0, false)),
         _ => None,
     }
 }
@@ -178,17 +221,12 @@ pub fn parse_duration_atom(s: &str) -> Option<(f64, bool)> {
     } else {
         (false, trimmed)
     };
-    let words: Vec<&str> = body.split_whitespace().collect();
-    if words.is_empty() {
-        return None;
-    }
-    let mut i = 0usize;
+    let mut iter = body.split_whitespace();
     let mut total_secs = 0.0f64;
     let mut has_days = false;
     let mut matched_any = false;
 
-    while i < words.len() {
-        let w = words[i];
+    while let Some(w) = iter.next() {
         if let Some((num_s, unit_s)) = split_attached_number_unit(w)
             && let Some((mult, is_day)) = duration_unit_seconds(unit_s)
             && let Some(val) = parse_strict_decimal(num_s)
@@ -196,17 +234,15 @@ pub fn parse_duration_atom(s: &str) -> Option<(f64, bool)> {
             total_secs += val * mult;
             has_days |= is_day;
             matched_any = true;
-            i += 1;
             continue;
         }
-        if i + 1 < words.len()
-            && let Some((mult, is_day)) = duration_unit_seconds(words[i + 1])
+        if let Some(unit_w) = iter.next()
+            && let Some((mult, is_day)) = duration_unit_seconds(unit_w)
             && let Some(val) = parse_strict_decimal(w)
         {
             total_secs += val * mult;
             has_days |= is_day;
             matched_any = true;
-            i += 2;
             continue;
         }
         return None;
@@ -219,6 +255,18 @@ pub fn parse_duration_atom(s: &str) -> Option<(f64, bool)> {
     }
 }
 
+fn lookup_var_ci(vars: &HashMap<String, MathVal>, raw_name: &str) -> Option<MathVal> {
+    if vars.is_empty() || raw_name.is_empty() || raw_name.len() > 32 || !raw_name.is_ascii() {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    for (dst, &b) in buf.iter_mut().zip(raw_name.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let key = std::str::from_utf8(&buf[..raw_name.len()]).ok()?;
+    vars.get(key).copied()
+}
+
 fn resolve_duration_operand(
     seg: &str,
     vars: &HashMap<String, MathVal>,
@@ -227,13 +275,13 @@ fn resolve_duration_operand(
     if let Some(atom) = parse_duration_atom(seg) {
         return Some(atom);
     }
-    let lower = seg.trim().to_ascii_lowercase();
-    if matches!(lower.as_str(), "ans" | "prev")
+    let trimmed = seg.trim();
+    if (trimmed.eq_ignore_ascii_case("ans") || trimmed.eq_ignore_ascii_case("prev"))
         && let Some(MathVal::Duration(secs, has_days)) = last_result
     {
         return Some((secs, has_days));
     }
-    if let Some(&MathVal::Duration(secs, has_days)) = vars.get(&lower) {
+    if let Some(MathVal::Duration(secs, has_days)) = lookup_var_ci(vars, trimmed) {
         return Some((secs, has_days));
     }
     None
@@ -274,7 +322,8 @@ pub fn eval_duration_expr(
         }
     }
 
-    let mut terms: Vec<(f64, &str)> = Vec::new();
+    let mut total_secs = 0.0f64;
+    let mut has_days = false;
     let mut sign = 1.0f64;
     let mut start = 0usize;
     let mut has_op = false;
@@ -292,7 +341,9 @@ pub fn eval_duration_expr(
             if segment.is_empty() {
                 return None;
             }
-            terms.push((sign, segment));
+            let (secs, is_day) = resolve_duration_operand(segment, vars, last_result)?;
+            total_secs += sign * secs;
+            has_days |= is_day;
             has_op = true;
             sign = if ch == '+' { 1.0 } else { -1.0 };
             start = idx + ch.len_utf8();
@@ -302,16 +353,32 @@ pub fn eval_duration_expr(
     if tail.is_empty() || !has_op {
         return None;
     }
-    terms.push((sign, tail));
-
-    let mut total_secs = 0.0f64;
-    let mut has_days = false;
-    for (term_sign, seg) in terms {
-        let (secs, is_day) = resolve_duration_operand(seg, vars, last_result)?;
-        total_secs += term_sign * secs;
-        has_days |= is_day;
-    }
+    let (secs, is_day) = resolve_duration_operand(tail, vars, last_result)?;
+    total_secs += sign * secs;
+    has_days |= is_day;
     total_secs.is_finite().then_some((total_secs, has_days))
+}
+
+fn rfind_ascii_ci_4(s: &str, needle: [u8; 4]) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    (0..=bytes.len() - 4).rev().find(|&i| {
+        bytes[i] == needle[0]
+            && bytes[i + 3] == needle[3]
+            && bytes[i + 1].eq_ignore_ascii_case(&needle[1])
+            && bytes[i + 2].eq_ignore_ascii_case(&needle[2])
+    })
+}
+
+fn split_to_or_in(clause: &str) -> Option<(&str, &str)> {
+    if let Some(idx) = rfind_ascii_ci_4(clause, *b" to ") {
+        Some((&clause[..idx], &clause[idx + 4..]))
+    } else {
+        let idx = rfind_ascii_ci_4(clause, *b" in ")?;
+        Some((&clause[..idx], &clause[idx + 4..]))
+    }
 }
 
 /// Evaluate `<expr> (to|in) (hex|bin|oct)` (F7.1).
@@ -320,19 +387,16 @@ pub fn eval_base_conversion(
     vars: &HashMap<String, MathVal>,
     last_result: Option<MathVal>,
 ) -> Option<(String, f64)> {
-    let lower = clause.to_ascii_lowercase();
-    let (lhs_raw, rhs_raw) = if let Some(idx) = lower.rfind(" to ") {
-        (&clause[..idx], &clause[idx + 4..])
+    let (lhs_raw, rhs_raw) = split_to_or_in(clause)?;
+    let target = rhs_raw.trim();
+    let radix = if target.eq_ignore_ascii_case("hex") || target.eq_ignore_ascii_case("hexadecimal") {
+        16u32
+    } else if target.eq_ignore_ascii_case("bin") || target.eq_ignore_ascii_case("binary") {
+        2u32
+    } else if target.eq_ignore_ascii_case("oct") || target.eq_ignore_ascii_case("octal") {
+        8u32
     } else {
-        let idx = lower.rfind(" in ")?;
-        (&clause[..idx], &clause[idx + 4..])
-    };
-    let target = rhs_raw.trim().to_ascii_lowercase();
-    let radix = match target.as_str() {
-        "hex" | "hexadecimal" => 16u32,
-        "bin" | "binary" => 2u32,
-        "oct" | "octal" => 8u32,
-        _ => return None,
+        return None;
     };
 
     let eval = eval_arithmetic(lhs_raw.trim(), vars, last_result)?;
@@ -354,18 +418,37 @@ pub fn eval_base_conversion(
     Some((formatted, int_val as f64))
 }
 
+fn is_feet_unit(u: &str) -> bool {
+    u.eq_ignore_ascii_case("ft")
+        || u.eq_ignore_ascii_case("foot")
+        || u.eq_ignore_ascii_case("feet")
+        || u == "'"
+}
+
+fn is_inch_unit(u: &str) -> bool {
+    u.eq_ignore_ascii_case("in")
+        || u.eq_ignore_ascii_case("inch")
+        || u.eq_ignore_ascii_case("inches")
+        || u == "\""
+}
+
 fn try_feet_inches_conversion(lhs: &str, dst: &UnitDef) -> Option<(f64, &'static str)> {
-    let parts: Vec<&str> = lhs.split_whitespace().collect();
-    let (ft, inches) = if parts.len() == 4
-        && matches!(parts[1].to_ascii_lowercase().as_str(), "ft" | "foot" | "feet" | "'")
-        && matches!(parts[3].to_ascii_lowercase().as_str(), "in" | "inch" | "inches" | "\"")
-    {
+    let mut parts = [""; 4];
+    let mut count = 0usize;
+    for w in lhs.split_whitespace() {
+        if count >= 4 {
+            return None;
+        }
+        parts[count] = w;
+        count += 1;
+    }
+    let (ft, inches) = if count == 4 && is_feet_unit(parts[1]) && is_inch_unit(parts[3]) {
         (parse_strict_decimal(parts[0])?, parse_strict_decimal(parts[2])?)
-    } else if parts.len() == 2
+    } else if count == 2
         && let Some((ft_num, ft_unit)) = split_attached_number_unit(parts[0])
         && let Some((in_num, in_unit)) = split_attached_number_unit(parts[1])
-        && matches!(ft_unit.to_ascii_lowercase().as_str(), "ft" | "foot" | "feet" | "'")
-        && matches!(in_unit.to_ascii_lowercase().as_str(), "in" | "inch" | "inches" | "\"")
+        && is_feet_unit(ft_unit)
+        && is_inch_unit(in_unit)
     {
         (parse_strict_decimal(ft_num)?, parse_strict_decimal(in_num)?)
     } else {
@@ -376,6 +459,21 @@ fn try_feet_inches_conversion(lhs: &str, dst: &UnitDef) -> Option<(f64, &'static
     converted.is_finite().then_some((converted, dst.canonical))
 }
 
+fn split_last_word(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_whitespace())
+    {
+        Some((idx, ch)) => Some((trimmed[..idx].trim_end(), &trimmed[idx + ch.len_utf8()..])),
+        None => Some(("", trimmed)),
+    }
+}
+
 /// Evaluate `<value> <from_unit> (to|in) <to_unit>`, including attached area units (`100m^2 to sq ft`),
 /// feet+inches, compound durations (`1h 30m to min`), and duration `ans` chaining (`ans to min`).
 pub fn eval_conversion(
@@ -383,13 +481,7 @@ pub fn eval_conversion(
     vars: &HashMap<String, MathVal>,
     last_result: Option<MathVal>,
 ) -> Option<(f64, &'static str, Dim)> {
-    let lower = clause.to_ascii_lowercase();
-    let (lhs_raw, rhs_raw) = if let Some(idx) = lower.rfind(" to ") {
-        (&clause[..idx], &clause[idx + 4..])
-    } else {
-        let idx = lower.rfind(" in ")?;
-        (&clause[..idx], &clause[idx + 4..])
-    };
+    let (lhs_raw, rhs_raw) = split_to_or_in(clause)?;
 
     let dst = lookup_unit(rhs_raw.trim())?;
     let lhs = lhs_raw.trim();
@@ -412,31 +504,22 @@ pub fn eval_conversion(
         }
     }
 
-    let words: Vec<&str> = lhs.split_whitespace().collect();
-    if words.is_empty() {
-        return None;
-    }
+    let (before_last, last_word) = split_last_word(lhs)?;
 
-    let (value_str, src) = if words.len() >= 3
-        && let Some(two_word) = lookup_unit(&format!(
-            "{} {}",
-            words[words.len() - 2],
-            words[words.len() - 1]
-        )) {
-        (words[..words.len() - 2].join(" "), two_word)
-    } else if words.len() >= 2
-        && let Some(one_word) = lookup_unit(words[words.len() - 1])
+    let (value_str, src) = if !before_last.is_empty()
+        && let Some((before_two, prev_word)) = split_last_word(before_last)
+        && !before_two.is_empty()
+        && let Some(two_word) = lookup_unit_two_words(prev_word, last_word)
     {
-        (words[..words.len() - 1].join(" "), one_word)
-    } else if let Some((num_part, unit_part)) = split_attached_number_unit(words[words.len() - 1])
+        (before_two, two_word)
+    } else if !before_last.is_empty()
+        && let Some(one_word) = lookup_unit(last_word)
+    {
+        (before_last, one_word)
+    } else if let Some((_, unit_part)) = split_attached_number_unit(last_word)
         && let Some(attached) = lookup_unit(unit_part)
     {
-        let mut prefix = words[..words.len() - 1].join(" ");
-        if !prefix.is_empty() {
-            prefix.push(' ');
-        }
-        prefix.push_str(num_part);
-        (prefix, attached)
+        (&lhs[..lhs.len() - unit_part.len()], attached)
     } else {
         return None;
     };
@@ -445,7 +528,7 @@ pub fn eval_conversion(
         return None;
     }
 
-    let evaluated = eval_arithmetic(&value_str, vars, last_result)?;
+    let evaluated = eval_arithmetic(value_str, vars, last_result)?;
     let num = evaluated.val.as_scalar()?;
     let base = num * src.to_base + src.offset;
     let out = (base - dst.offset) / dst.to_base;
@@ -526,35 +609,41 @@ pub fn parse_iso_date(input: &str) -> Option<i64> {
 }
 
 fn parse_date_offset_days(s: &str) -> Option<i64> {
-    let words: Vec<&str> = s.split_whitespace().collect();
-    if words.is_empty() {
-        return None;
-    }
-    let mut i = 0usize;
+    let mut iter = s.split_whitespace();
     let mut total_days: i64 = 0;
+    let mut matched_any = false;
 
-    while i < words.len() {
-        let (num_s, unit_s, step) = if let Some((n, u)) = split_attached_number_unit(words[i]) {
-            (n, u, 1usize)
-        } else if i + 1 < words.len() {
-            (words[i], words[i + 1], 2usize)
+    while let Some(w) = iter.next() {
+        let (num_s, unit_s) = if let Some((n, u)) = split_attached_number_unit(w) {
+            (n, u)
+        } else {
+            let u = iter.next()?;
+            (w, u)
+        };
+        let mult: i64 = if unit_s.eq_ignore_ascii_case("d")
+            || unit_s.eq_ignore_ascii_case("day")
+            || unit_s.eq_ignore_ascii_case("days")
+        {
+            1
+        } else if unit_s.eq_ignore_ascii_case("w")
+            || unit_s.eq_ignore_ascii_case("wk")
+            || unit_s.eq_ignore_ascii_case("wks")
+            || unit_s.eq_ignore_ascii_case("week")
+            || unit_s.eq_ignore_ascii_case("weeks")
+        {
+            7
         } else {
             return None;
-        };
-        let mult: i64 = match unit_s.to_ascii_lowercase().as_str() {
-            "d" | "day" | "days" => 1,
-            "w" | "wk" | "wks" | "week" | "weeks" => 7,
-            _ => return None,
         };
         let val = parse_strict_decimal(num_s)?;
         if (val - val.round()).abs() > 1e-9 || val.abs() > 1_000_000.0 {
             return None;
         }
         total_days = total_days.checked_add((val.round() as i64).checked_mul(mult)?)?;
-        i += step;
+        matched_any = true;
     }
 
-    Some(total_days)
+    matched_any.then_some(total_days)
 }
 
 fn resolve_date_operand(
@@ -565,13 +654,12 @@ fn resolve_date_operand(
     if let Some(days) = parse_iso_date(s) {
         return Some(days);
     }
-    let lower = s.to_ascii_lowercase();
-    if matches!(lower.as_str(), "ans" | "prev")
+    if (s.eq_ignore_ascii_case("ans") || s.eq_ignore_ascii_case("prev"))
         && let Some(MathVal::Date(days)) = last_result
     {
         return Some(days);
     }
-    if let Some(&MathVal::Date(days)) = vars.get(&lower) {
+    if let Some(MathVal::Date(days)) = lookup_var_ci(vars, s) {
         return Some(days);
     }
     None

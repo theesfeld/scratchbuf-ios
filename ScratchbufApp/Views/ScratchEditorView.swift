@@ -101,6 +101,28 @@ public struct ScratchEditorView: UIViewRepresentable {
             let focusKeyboard: Bool
         }
 
+        struct ApplyStyleConfig: Equatable {
+            let themeID: ScratchbufThemeID
+            let isDark: Bool
+            let isHighContrast: Bool
+            let oledBlack: Bool
+            let fontChoice: ScratchbufFontChoice
+            let fontSize: Double
+            let formatMode: ScratchbufFormatMode
+            let ghostMathEnabled: Bool
+            let smartTypingEnabled: Bool
+            let dataDetectionEnabled: Bool
+            let headingFoldingEnabled: Bool
+            let autocorrectEnabled: Bool
+            let keyboardToolbarEnabled: Bool
+            let calendarHandoffEnabled: Bool
+            let isSyncActive: Bool
+            let contentSizeCategory: UIContentSizeCategory
+            let spanCount: Int
+            let ghostCount: Int
+            let dismissedGhostCount: Int
+        }
+
         var store: ScratchbufStore
         var preferences: ScratchbufPreferences
         var palette: ScratchbufPalette = ScratchbufPalette.resolve(theme: .auto, colorScheme: .dark)
@@ -152,6 +174,9 @@ public struct ScratchEditorView: UIViewRepresentable {
         var isApplyingProgrammaticUpdate = false
         var isWritingToolsActive = false
         var lastAppliedRevision: Int64 = -1
+        var lastAppliedFoldRevision: Int64 = -1
+        var lastAppliedStyleConfig: ApplyStyleConfig?
+        var styleGeneration: Int = 0
         var lastAppliedStyleFingerprint = ""
         var lastSyncedRawText: String
         var lastSyncedRawCaret: Int
@@ -201,6 +226,7 @@ public struct ScratchEditorView: UIViewRepresentable {
 
         func handleContentSizeCategoryChanged(in tv: ScratchUITextView) {
             styler.invalidateStyleCache()
+            overlayManager.invalidateFontCache()
             applyAll(to: tv, palette: palette, forceTextSync: false, allowExternalUndoRegistration: false, forceFullStyle: true)
         }
 
@@ -209,41 +235,79 @@ public struct ScratchEditorView: UIViewRepresentable {
             palette: ScratchbufPalette,
             forceTextSync: Bool,
             allowExternalUndoRegistration: Bool = true,
-            forceFullStyle: Bool = false
+            forceFullStyle: Bool = false,
+            fromTextViewDidChangeIdentity: Bool = false
         ) {
             self.palette = palette
-            tv.markdownEnabled = preferences.markdownEnabled
-            tv.orgModeEnabled = preferences.orgModeEnabled
-            tv.headingFoldingEnabled = preferences.headingFoldingEnabled
-            tv.hasFoldGutter = preferences.headingFoldingEnabled && (preferences.orgModeEnabled || (preferences.markdownEnabled && store.analysis.headings.contains { $0.subtreeUtf16Len > 0 }))
-            tv.tintColor = palette.uiAccent
-            tv.keyboardAppearance = palette.isDark ? .dark : .light
-            tv.linkTextAttributes = [.foregroundColor: palette.uiLink, .underlineStyle: NSUnderlineStyle.single.rawValue]
-            let targetAutocorrect: UITextAutocorrectionType = preferences.autocorrectEnabled ? .default : .no
-            if tv.autocorrectionType != targetAutocorrect { tv.autocorrectionType = targetAutocorrect }
-            let targetSpellCheck: UITextSpellCheckingType = preferences.autocorrectEnabled ? .default : .no
-            if tv.spellCheckingType != targetSpellCheck { tv.spellCheckingType = targetSpellCheck }
-            let desiredAccessoryView: UIView? = preferences.keyboardToolbarEnabled ? ownedAccessoryBar : nil
-            if tv.inputAccessoryView !== desiredAccessoryView {
-                tv.inputAccessoryView = desiredAccessoryView
-                tv.reloadInputViews()
-            }
+            guard !isWritingToolsActive else { return }
 
             let currentFindTrigger = store.findTriggerID
             let currentJumpTrigger = store.jumpToBottomTriggerID
             let currentQuickCaptureTrigger = store.quickCaptureTriggerID
             let pendingInsertSnippet = store.pendingInsertSnippet
             let currentRevision = store.bufferRevision
-            let currentRawText = store.bufferText
-            let hidden = store.hiddenOrgLines(preferences: preferences)
+            let currentFoldRevision = store.foldRevision
+            let requestedRawCaret = store.requestedCursorLocation
+            let requestedScroll = store.shouldScrollToRequestedCursor
+            let contentSizeCategory = tv.traitCollection.preferredContentSizeCategory
+            let isSyncActive = store.isSyncCurrentlyActive
 
-            guard !isWritingToolsActive else { return }
-            overlayManager.pruneChangedDismissedGhosts(rawText: currentRawText)
-            let baseFontSize = CGFloat(preferences.fontSize)
-            let baseFont = preferences.fontChoice.uiFont(size: baseFontSize)
-            let lineSpacing = ScratchbufPalette.lineSpacingPoints(forFontSize: baseFontSize)
-            tv.updatePlaceholder(isEmpty: currentRawText.isEmpty)
-            tv.updatePlaceholder(text: preferences.emptyBufferPlaceholderText(syncActive: store.isSyncCurrentlyActive), font: baseFont, color: palette.uiFgSyntaxDim, lineSpacing: lineSpacing)
+            let styleConfig = ApplyStyleConfig(
+                themeID: preferences.themeID,
+                isDark: palette.isDark,
+                isHighContrast: palette.isHighContrast,
+                oledBlack: preferences.oledBlack,
+                fontChoice: preferences.fontChoice,
+                fontSize: preferences.fontSize,
+                formatMode: preferences.formatMode,
+                ghostMathEnabled: preferences.ghostMathEnabled,
+                smartTypingEnabled: preferences.smartTypingEnabled,
+                dataDetectionEnabled: preferences.dataDetectionEnabled,
+                headingFoldingEnabled: preferences.headingFoldingEnabled,
+                autocorrectEnabled: preferences.autocorrectEnabled,
+                keyboardToolbarEnabled: preferences.keyboardToolbarEnabled,
+                calendarHandoffEnabled: preferences.calendarHandoffEnabled,
+                isSyncActive: isSyncActive,
+                contentSizeCategory: contentSizeCategory,
+                spanCount: store.analysis.spans.count,
+                ghostCount: store.analysis.ghosts.count,
+                dismissedGhostCount: overlayManager.dismissedGhostCount
+            )
+
+            let hasTriggers = (currentFindTrigger != lastHandledFindTriggerID)
+                || (currentJumpTrigger != lastHandledJumpToBottomTriggerID)
+                || (currentQuickCaptureTrigger != lastHandledQuickCaptureTriggerID)
+                || (requestedRawCaret != nil)
+                || requestedScroll
+                || (pendingInsertSnippet != nil && pendingInsertSnippet?.id != lastHandledInsertSnippetID)
+
+            let styleChanged = (styleConfig != lastAppliedStyleConfig)
+            let foldChanged = (currentFoldRevision != lastAppliedFoldRevision)
+            let revisionChanged = (currentRevision != lastAppliedRevision)
+            let needsRebuild = forceTextSync || forceFullStyle || revisionChanged || foldChanged || styleChanged
+
+            // Fast-path exit eliminates redundant 2nd applyAll from SwiftUI updateUIView on every keystroke.
+            if !needsRebuild && !hasTriggers {
+                return
+            }
+
+            if styleChanged || forceTextSync || forceFullStyle {
+                tv.markdownEnabled = preferences.markdownEnabled
+                tv.orgModeEnabled = preferences.orgModeEnabled
+                tv.headingFoldingEnabled = preferences.headingFoldingEnabled
+                tv.tintColor = palette.uiAccent
+                tv.keyboardAppearance = palette.isDark ? .dark : .light
+                tv.linkTextAttributes = [.foregroundColor: palette.uiLink, .underlineStyle: NSUnderlineStyle.single.rawValue]
+                let targetAutocorrect: UITextAutocorrectionType = preferences.autocorrectEnabled ? .default : .no
+                if tv.autocorrectionType != targetAutocorrect { tv.autocorrectionType = targetAutocorrect }
+                let targetSpellCheck: UITextSpellCheckingType = preferences.autocorrectEnabled ? .default : .no
+                if tv.spellCheckingType != targetSpellCheck { tv.spellCheckingType = targetSpellCheck }
+                let desiredAccessoryView: UIView? = preferences.keyboardToolbarEnabled ? ownedAccessoryBar : nil
+                if tv.inputAccessoryView !== desiredAccessoryView {
+                    tv.inputAccessoryView = desiredAccessoryView
+                    tv.reloadInputViews()
+                }
+            }
 
             // Defer cursor/jump/rewrite triggers while IME markedTextRange is active (never drop them!)
             guard tv.markedTextRange == nil else {
@@ -257,56 +321,128 @@ public struct ScratchEditorView: UIViewRepresentable {
             let didTriggerJumpToBottom = (currentJumpTrigger != lastHandledJumpToBottomTriggerID) || didTriggerQuickCapture
             if currentJumpTrigger != lastHandledJumpToBottomTriggerID { lastHandledJumpToBottomTriggerID = currentJumpTrigger }
 
-            let requestedRawCaret = store.requestedCursorLocation
-            let shouldScrollToCaret = store.shouldScrollToRequestedCursor || didTriggerJumpToBottom
+            let shouldScrollToCaret = requestedScroll || didTriggerJumpToBottom
             if requestedRawCaret != nil { store.requestedCursorLocation = nil }
-            if store.shouldScrollToRequestedCursor { store.shouldScrollToRequestedCursor = false }
+            if requestedScroll { store.shouldScrollToRequestedCursor = false }
 
-            let foldedSig = store.foldState.foldedHeadings.map { "\($0.lineIndex):\($0.foldVisibility.rawValue)" }.joined(separator: ",")
-            let styleFingerprint = "\(preferences.themeID.rawValue)|\(palette.isDark)|\(palette.isHighContrast)|\(preferences.oledBlack)|\(preferences.fontChoice.rawValue)|\(preferences.fontSize)|\(preferences.formatMode.rawValue)|\(preferences.ghostMathEnabled)|\(preferences.smartTypingEnabled)|\(preferences.dataDetectionEnabled)|\(preferences.headingFoldingEnabled)|\(preferences.autocorrectEnabled)|\(preferences.keyboardToolbarEnabled)|\(preferences.calendarHandoffEnabled)|\(store.isSyncCurrentlyActive)|\(tv.traitCollection.preferredContentSizeCategory.rawValue)|\(store.analysis.spans.count)|\(store.analysis.ghosts.count)|\(foldedSig)|\(overlayManager.dismissedGhostCount)"
-
-            let needsRebuild = forceTextSync || forceFullStyle || currentRevision != lastAppliedRevision || styleFingerprint != lastAppliedStyleFingerprint
             if !needsRebuild {
                 handleCursorNavigationOnly(in: tv, didJumpBottom: didTriggerJumpToBottom, focusKeyboard: didTriggerQuickCapture, requestedRawCaret: requestedRawCaret, shouldScroll: shouldScrollToCaret)
-                refreshAccessoryBar(in: tv)
                 schedulePendingInsertSnippetIfNeeded(pendingInsertSnippet, in: tv)
                 return
             }
 
+            let currentRawText = store.bufferText
+            tv.hasFoldGutter = preferences.headingFoldingEnabled && (preferences.orgModeEnabled || (preferences.markdownEnabled && store.hasFoldableHeadings))
+            overlayManager.pruneChangedDismissedGhosts(rawText: currentRawText)
+            tv.updatePlaceholder(isEmpty: currentRawText.isEmpty)
+            if currentRawText.isEmpty {
+                let baseFontSize = CGFloat(preferences.fontSize)
+                let baseFont = styler.cachedBaseFont(
+                    fontChoice: preferences.fontChoice,
+                    fontSize: preferences.fontSize,
+                    contentSizeCategory: contentSizeCategory
+                )
+                let lineSpacing = ScratchbufPalette.lineSpacingPoints(forFontSize: baseFontSize)
+                tv.updatePlaceholder(
+                    text: preferences.emptyBufferPlaceholderText(syncActive: isSyncActive),
+                    font: baseFont,
+                    color: palette.uiFgSyntaxDim,
+                    lineSpacing: lineSpacing
+                )
+            }
+
+            let hidden = store.hiddenOrgLines(preferences: preferences)
             let nextProjection = VisibleProjection.build(rawText: currentRawText, hiddenLines: hidden)
-            let textChanged = tv.text != nextProjection.visibleText
+            let foldTopologyChanged = foldChanged
+                || (nextProjection.isIdentity != projection.isIdentity)
+                || (nextProjection.hiddenLines != projection.hiddenLines)
+
+            let currentTVText: String
+            let textChanged: Bool
+            if fromTextViewDidChangeIdentity && nextProjection.isIdentity && !forceTextSync {
+                currentTVText = ""
+                textChanged = false
+            } else {
+                currentTVText = tv.textStorage.string
+                textChanged = (currentTVText != nextProjection.visibleText)
+            }
+
             self.projection = nextProjection
             let previousRaw = lastSyncedRawText
             let previousCaret = lastSyncedRawCaret
             let isExternalRawMutation = allowExternalUndoRegistration && !forceTextSync && currentRawText != previousRaw
 
             lastAppliedRevision = currentRevision
-            lastAppliedStyleFingerprint = styleFingerprint
+            lastAppliedFoldRevision = currentFoldRevision
+            let postPruneDismissedCount = overlayManager.dismissedGhostCount
+            lastAppliedStyleConfig = ApplyStyleConfig(
+                themeID: styleConfig.themeID,
+                isDark: styleConfig.isDark,
+                isHighContrast: styleConfig.isHighContrast,
+                oledBlack: styleConfig.oledBlack,
+                fontChoice: styleConfig.fontChoice,
+                fontSize: styleConfig.fontSize,
+                formatMode: styleConfig.formatMode,
+                ghostMathEnabled: styleConfig.ghostMathEnabled,
+                smartTypingEnabled: styleConfig.smartTypingEnabled,
+                dataDetectionEnabled: styleConfig.dataDetectionEnabled,
+                headingFoldingEnabled: styleConfig.headingFoldingEnabled,
+                autocorrectEnabled: styleConfig.autocorrectEnabled,
+                keyboardToolbarEnabled: styleConfig.keyboardToolbarEnabled,
+                calendarHandoffEnabled: styleConfig.calendarHandoffEnabled,
+                isSyncActive: styleConfig.isSyncActive,
+                contentSizeCategory: styleConfig.contentSizeCategory,
+                spanCount: styleConfig.spanCount,
+                ghostCount: styleConfig.ghostCount,
+                dismissedGhostCount: postPruneDismissedCount
+            )
+            if styleChanged || foldChanged || forceTextSync || forceFullStyle || postPruneDismissedCount != styleConfig.dismissedGhostCount {
+                styleGeneration += 1
+                lastAppliedStyleFingerprint = String(styleGeneration)
+            }
             lastSyncedRawText = currentRawText
-            let dirtyRange = pendingDirtyVisibleRange
+            var effectiveDirtyRange = pendingDirtyVisibleRange
             pendingDirtyVisibleRange = nil
 
             isApplyingProgrammaticUpdate = true
             let prevSel = tv.selectedRange
+            var didReplaceFullText = false
             if textChanged {
                 if isExternalRawMutation {
                     registerExternalCompactUndo(fromRaw: previousRaw, fromCaret: previousCaret, toRaw: currentRawText, toCaret: requestedRawCaret ?? store.liveCursorUTF16, in: tv)
                 }
-                if let diff = EditorTextTransforms.minimalUTF16Diff(from: tv.text ?? "", to: nextProjection.visibleText),
-                   !forceTextSync, diff.range.location + diff.range.length <= tv.textStorage.length {
+                if !forceTextSync,
+                   let diff = EditorTextTransforms.minimalUTF16Diff(from: currentTVText, to: nextProjection.visibleText),
+                   diff.range.location + diff.range.length <= tv.textStorage.length {
                     tv.textStorage.replaceCharacters(in: diff.range, with: diff.replacement)
+                    let replLen = (diff.replacement as NSString).length
+                    if !foldTopologyChanged && !(isExternalRawMutation && (diff.range.length > 16_384 || replLen > 16_384)) {
+                        effectiveDirtyRange = NSRange(location: diff.range.location, length: replLen)
+                    } else {
+                        didReplaceFullText = true
+                    }
                 } else {
                     tv.text = nextProjection.visibleText
+                    didReplaceFullText = true
                 }
+            } else if effectiveDirtyRange == nil && !forceFullStyle && !forceTextSync {
+                // IME commits arrive via textViewDidChange without setting pendingDirtyVisibleRange.
+                effectiveDirtyRange = tv.selectedRange
             }
 
+            let needsFullStylePass = forceFullStyle || forceTextSync || didReplaceFullText || foldTopologyChanged
             styler.applyStyling(
-                to: tv, analysis: store.analysis, projection: nextProjection, preferences: preferences,
-                palette: palette, bufferRevision: currentRevision, dirtyVisibleRange: textChanged ? nil : dirtyRange,
-                forceFullPass: forceFullStyle || forceTextSync || textChanged
+                to: tv,
+                analysis: store.analysis,
+                projection: nextProjection,
+                preferences: preferences,
+                palette: palette,
+                bufferRevision: currentRevision,
+                dirtyVisibleRange: needsFullStylePass ? nil : effectiveDirtyRange,
+                forceFullPass: needsFullStylePass
             )
 
-            let maxLen = (tv.text as NSString).length
+            let maxLen = tv.textStorage.length
             let targetRange: NSRange = didTriggerJumpToBottom
                 ? NSRange(location: maxLen, length: 0)
                 : (requestedRawCaret.map { NSRange(location: mapRawToVisibleCaret($0, fallbackLength: maxLen), length: 0) }
@@ -359,10 +495,40 @@ public struct ScratchEditorView: UIViewRepresentable {
             return true
         }
 
+        func unfoldIfMutationTouchesFolded(_ rawRanges: [NSRange], in tv: ScratchUITextView) -> Bool {
+            guard !projection.isIdentity else { return false }
+            var seenLines = Set<Int>()
+            var touched: [ScratchbufOrgHeadingDTO] = []
+            for rawRange in rawRanges {
+                for heading in projection.touchedFoldedHeadings(forRawRange: rawRange, headings: store.analysis.headings, isFolded: { store.foldVisibility(for: $0) != .expanded }) {
+                    if seenLines.insert(heading.line).inserted {
+                        touched.append(heading)
+                    }
+                }
+            }
+            guard !touched.isEmpty else { return false }
+            haptics.warning()
+            for heading in touched { store.setFoldVisibility(.expanded, for: heading, preferences: preferences) }
+            applyAll(to: tv, palette: palette, forceTextSync: true, allowExternalUndoRegistration: false)
+            store.showToast("Unfolded hidden lines — repeat action to edit")
+            return true
+        }
+
         func exceedsBufferLimit(replacing rawRange: NSRange, with replacement: String) -> Bool {
             let ns = store.bufferText as NSString
             guard rawRange.location >= 0, rawRange.location + rawRange.length <= ns.length else { return false }
             return (store.bufferText.utf8.count - ns.substring(with: rawRange).utf8.count + replacement.utf8.count) > ScratchbufBranding.maxBufferBytes
+        }
+
+        func exceedsBufferLimit(replacing rawRanges: [NSRange], with replacement: String) -> Bool {
+            let ns = store.bufferText as NSString
+            var removedBytes = 0
+            for rawRange in rawRanges {
+                guard rawRange.location >= 0, rawRange.location + rawRange.length <= ns.length else { continue }
+                removedBytes += ns.substring(with: rawRange).utf8.count
+            }
+            let addedBytes = replacement.utf8.count * rawRanges.count
+            return (store.bufferText.utf8.count - removedBytes + addedBytes) > ScratchbufBranding.maxBufferBytes
         }
 
         func registerExternalCompactUndo(fromRaw: String, fromCaret: Int, toRaw: String, toCaret: Int, in tv: ScratchUITextView) {
@@ -408,12 +574,12 @@ public struct ScratchEditorView: UIViewRepresentable {
                 activeCoalesceBox = nil
             }
 
-            pendingDirtyVisibleRange = NSRange(location: mapRawToVisibleCaret(rawRange.location, fallbackLength: (tv.text as NSString).length), length: replLen)
+            pendingDirtyVisibleRange = NSRange(location: mapRawToVisibleCaret(rawRange.location, fallbackLength: tv.textStorage.length), length: replLen)
             store.requestedCursorLocation = nextSel.length == 0 ? nextSel.location : nil
             store.shouldScrollToRequestedCursor = false
             applyAll(to: tv, palette: palette, forceTextSync: false, allowExternalUndoRegistration: false)
             if nextSel.length > 0 {
-                let maxLen = (tv.text as NSString).length
+                let maxLen = tv.textStorage.length
                 let visStart = mapRawToVisibleCaret(nextSel.location, fallbackLength: maxLen)
                 let visEnd = mapRawToVisibleCaret(nextSel.location + nextSel.length, fallbackLength: maxLen)
                 setProgrammaticSelection(NSRange(location: visStart, length: max(0, visEnd - visStart)), in: tv)
@@ -445,7 +611,7 @@ public struct ScratchEditorView: UIViewRepresentable {
                 activeCoalesceBox = nil
                 pendingDirtyVisibleRange = NSRange(location: rawRange.location, length: (replacement as NSString).length)
                 tv.replace(textRange, withText: replacement)
-                let maxLen = (tv.text as NSString).length
+                let maxLen = tv.textStorage.length
                 if let sel = targetRawSelection {
                     let loc = min(max(0, sel.location), maxLen)
                     tv.selectedRange = NSRange(location: loc, length: min(max(0, sel.length), maxLen - loc))
@@ -479,12 +645,16 @@ public struct ScratchEditorView: UIViewRepresentable {
             )
         }
 
-        public func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+        public func textView(_ textView: UITextView, editMenuForTextInRanges ranges: [NSValue], suggestedActions: [UIMenuElement]) -> UIMenu? {
             guard preferences.calendarHandoffEnabled else { return UIMenu(children: suggestedActions) }
-            let ns = (textView.text ?? "") as NSString
-            guard ns.length > 0, range.location != NSNotFound else { return UIMenu(children: suggestedActions) }
-            let clampedLoc = min(max(0, range.location), ns.length)
-            let clampedLen = min(max(0, range.length), ns.length - clampedLoc)
+            let validRanges = ranges.map(\.rangeValue).filter { $0.location != NSNotFound }
+            guard let firstRange = validRanges.first else { return UIMenu(children: suggestedActions) }
+            let range = validRanges.dropFirst().reduce(firstRange) { NSUnionRange($0, $1) }
+            let storageLen = textView.textStorage.length
+            guard storageLen > 0 else { return UIMenu(children: suggestedActions) }
+            let ns = textView.textStorage.string as NSString
+            let clampedLoc = min(max(0, range.location), storageLen)
+            let clampedLen = min(max(0, range.length), storageLen - clampedLoc)
             let extractRange: NSRange = clampedLen > 0
                 ? NSRange(location: clampedLoc, length: clampedLen)
                 : EditorTextTransforms.strictLFLineContentRange(in: ns, lineRange: EditorTextTransforms.strictLFLineRange(in: ns, at: clampedLoc))
@@ -507,7 +677,7 @@ public struct ScratchEditorView: UIViewRepresentable {
                 if scratchTV.markedTextRange != nil { scratchTV.unmarkText() }
                 isWritingToolsActive = false
                 applyAll(to: scratchTV, palette: palette, forceTextSync: true, allowExternalUndoRegistration: false)
-                let fullLen = (scratchTV.text as NSString).length
+                let fullLen = scratchTV.textStorage.length
                 let loc = min(max(0, rawSel.location), fullLen)
                 setProgrammaticSelection(NSRange(location: loc, length: min(max(0, rawSel.length), fullLen - loc)), in: scratchTV)
             }
@@ -525,8 +695,35 @@ public struct ScratchEditorView: UIViewRepresentable {
             store.updateLiveCursorAndScroll(location: rawSel.location, length: rawSel.length, scrollY: Double(scratchTV.contentOffset.y))
         }
 
-        public func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        public func textView(_ textView: UITextView, shouldChangeTextInRanges ranges: [NSValue], replacementText text: String) -> Bool {
             guard !isApplyingProgrammaticUpdate, !isWritingToolsActive, let scratchTV = textView as? ScratchUITextView else { return true }
+            let visibleRanges = ranges.map(\.rangeValue).filter { $0.location != NSNotFound }
+            guard let primaryRange = visibleRanges.first else { return true }
+
+            if visibleRanges.count > 1 {
+                let rawRanges = visibleRanges.map { projection.visibleToRawRange($0) }
+                if scratchTV.markedTextRange != nil {
+                    let nonEmptyRaw = zip(visibleRanges, rawRanges).compactMap { $0.0.length > 0 ? $0.1 : nil }
+                    return !(!nonEmptyRaw.isEmpty && unfoldIfMutationTouchesFolded(nonEmptyRaw, in: scratchTV))
+                }
+                if unfoldIfMutationTouchesFolded(rawRanges, in: scratchTV) { return false }
+                if exceedsBufferLimit(replacing: rawRanges, with: text) {
+                    store.showToast("Buffer reached the 1 MB limit.", isError: true)
+                    return false
+                }
+                if !projection.isIdentity {
+                    for rawR in rawRanges.sorted(by: { $0.location > $1.location }) {
+                        applyCompactRawMutation(rawRange: rawR, replacement: text, allowCoalesce: false, in: scratchTV)
+                    }
+                    return false
+                }
+                let unionVis = visibleRanges.dropFirst().reduce(primaryRange) { NSUnionRange($0, $1) }
+                let addedLen = (text as NSString).length * visibleRanges.count
+                pendingDirtyVisibleRange = NSRange(location: unionVis.location, length: max(1, unionVis.length + addedLen))
+                return true
+            }
+
+            let range = primaryRange
             let rawRange = projection.visibleToRawRange(range)
             if scratchTV.markedTextRange != nil {
                 return !(range.length > 0 && unfoldIfMutationTouchesFolded(rawRange, in: scratchTV))
@@ -565,7 +762,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             if projection.isIdentity {
                 if store.updateBufferText(newVisibleText, preferences: preferences) {
                     lastSyncedRawText = newVisibleText
-                    applyAll(to: scratchTV, palette: palette, forceTextSync: false, allowExternalUndoRegistration: false)
+                    applyAll(to: scratchTV, palette: palette, forceTextSync: false, allowExternalUndoRegistration: false, fromTextViewDidChangeIdentity: true)
                 } else {
                     applyAll(to: scratchTV, palette: palette, forceTextSync: true, allowExternalUndoRegistration: false)
                 }
@@ -583,7 +780,8 @@ public struct ScratchEditorView: UIViewRepresentable {
             store.updateLiveCursorAndScroll(location: rawRange.location, length: rawRange.length, scrollY: Double(scratchTV.contentOffset.y))
             if overlayManager.currentGhostCaretLine(in: scratchTV, store: store, preferences: preferences, projection: projection) != overlayManager.lastOverlayGhostCaretLine {
                 refreshOverlays(in: scratchTV, force: true)
-            } else if EditorTextTransforms.strictLFLineIndex(in: store.bufferText as NSString, at: rawRange.location) != overlayManager.lastAccessibilityCaretLine {
+            } else if (UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning),
+                      EditorTextTransforms.strictLFLineIndex(in: store.bufferText as NSString, at: rawRange.location) != overlayManager.lastAccessibilityCaretLine {
                 overlayManager.updateAccessibilityCustomActions(in: scratchTV, store: store, preferences: preferences, projection: projection)
             }
         }

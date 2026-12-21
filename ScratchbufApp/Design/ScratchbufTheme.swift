@@ -587,9 +587,11 @@ public struct ScratchbufGlassSurfaceModifier: ViewModifier {
 // MARK: - Regular-Width Trailing Sheet Presentation Modifier (iPadOS 27+)
 
 public struct ScratchbufTrailingSheetModifier: ViewModifier {
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    let horizontalSizeClass: UserInterfaceSizeClass?
 
-    public init() {}
+    public init(horizontalSizeClass: UserInterfaceSizeClass?) {
+        self.horizontalSizeClass = horizontalSizeClass
+    }
 
     public func body(content: Content) -> some View {
         #if os(iOS)
@@ -619,7 +621,8 @@ extension View {
 
     /// Docks sheets to the trailing edge ONLY on regular-width screens (iPadOS 27+) while keeping `*scratch*`
     /// interactive underneath, never leaking onto compact iPhones and falling back cleanly on iOS 26.
-    public func scratchbufTrailingSheet() -> some View {
-        modifier(ScratchbufTrailingSheetModifier())
+    /// Pass the parent view's `@Environment(\.horizontalSizeClass)` (iPadOS overrides inner sheet sizeClass to `.compact`).
+    public func scratchbufTrailingSheet(horizontalSizeClass: UserInterfaceSizeClass?) -> some View {
+        modifier(ScratchbufTrailingSheetModifier(horizontalSizeClass: horizontalSizeClass))
     }
 }

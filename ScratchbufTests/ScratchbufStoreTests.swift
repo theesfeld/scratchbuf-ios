@@ -2,8 +2,10 @@
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
 import CoreSpotlight
+import CoreTransferable
 import Foundation
 import Testing
+import UniformTypeIdentifiers
 @testable import ScratchbufApp
 
 @Suite("ScratchbufStore Persistence, Archives, Folding, Sync & IPC", .serialized)
@@ -1031,5 +1033,93 @@ struct ScratchbufStoreTests {
         #expect(store.pendingCalendarDraftText == "Dentist tomorrow 2pm")
 
         await store.waitForPendingLocalWrites()
+    }
+
+    // MARK: - v1.2.1 Fold Revision Stability, Async IPC Drain & Transferable Export
+
+    @Test("foldRevision increments only on structural fold changes and never on cursor/scroll autosaves")
+    func foldRevisionIgnoresCursorScrollAutosavesAndNonStructuralReconcile() async {
+        let (store, prefs, dir, _, _) = makeIsolatedStore()
+        defer {
+            ScratchbufIPCStore.testOverrideContainerURL = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        prefs.formatMode = .markdown
+        store.updateBufferText("# Section A\nBody A\n# Section B\nBody B\n", preferences: prefs)
+        #expect(store.foldRevision == 0)
+        #expect(store.hasFoldedHeadings == false)
+
+        // Structural fold mutation bumps foldRevision & flips hasFoldedHeadings
+        let sectionA = store.analysis.headings[0]
+        store.cycleFold(for: sectionA, preferences: prefs)
+        let revAfterFold = store.foldRevision
+        #expect(revAfterFold == 1)
+        #expect(store.hasFoldedHeadings == true)
+
+        // Cursor/scroll updates & full autosave flush MUST NOT bump foldRevision
+        store.updateLiveCursorAndScroll(location: 5, length: 0, scrollY: 142.5)
+        store.commitLiveScrollAndCursorToFoldState()
+        await store.flushPersistenceAsync(preferences: prefs)
+        #expect(store.foldRevision == revAfterFold)
+
+        // Editing text below the folded heading (no line shift) MUST NOT bump foldRevision
+        store.updateBufferText("# Section A\nBody A\n# Section B\nBody B edited\n", preferences: prefs)
+        #expect(store.foldRevision == revAfterFold)
+        #expect(store.foldVisibility(for: store.analysis.headings[0]) == .folded)
+
+        // Inserting a line ABOVE the folded heading shifts its lineIndex -> MUST bump foldRevision & rebind O(1) lookup
+        store.updateBufferText("Preamble\n# Section A\nBody A\n# Section B\nBody B edited\n", preferences: prefs)
+        #expect(store.foldRevision == revAfterFold + 1)
+        #expect(store.analysis.headings[0].line == 1)
+        #expect(store.foldVisibility(for: store.analysis.headings[0]) == .folded)
+
+        // Expanding all clears folds and bumps foldRevision
+        store.setAllFoldVisibilities(.expanded, preferences: prefs)
+        #expect(store.hasFoldedHeadings == false)
+        #expect(store.foldRevision == revAfterFold + 2)
+
+        await store.waitForPendingLocalWrites()
+    }
+
+    @Test("ScratchbufExportDocument conforms to Transferable across .plainText, .scratchbufMarkdown, and .scratchbufOrg")
+    func exportDocumentTransfersUTF8AcrossSupportedContentTypes() async throws {
+        let sample = "# Heading\n- [ ] Ship v1.2.1 — €42\n"
+        let mdDoc = ScratchbufExportDocument(text: sample, format: .md)
+        #expect(mdDoc.content == sample)
+        #expect(mdDoc.text == sample)
+        #expect(mdDoc.format == .md)
+
+        let expected = Data(sample.utf8)
+        #expect(try await mdDoc.exported(as: .scratchbufMarkdown) == expected)
+        #expect(try await mdDoc.exported(as: .scratchbufOrg) == expected)
+        #expect(try await mdDoc.exported(as: .plainText) == expected)
+
+        let compatDoc = ScratchbufExportDocument(content: sample)
+        #expect(compatDoc.format == .txt)
+        #expect(try await compatDoc.exported(as: .plainText) == expected)
+    }
+
+    @Test("drainPendingIPCQueuesAsync drains appends and Quick Capture off MainActor without duplication")
+    func drainsIPCQueuesAsyncWithoutDuplication() async {
+        let (store, prefs, dir, _, _) = makeIsolatedStore()
+        defer {
+            ScratchbufIPCStore.testOverrideContainerURL = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let token = "async-ipc-\(UUID().uuidString)"
+        #expect(ScratchbufIPCStore.enqueueAppend(PendingAppendItem(text: token, source: .siriIntent)) == true)
+        ScratchbufIPCStore.markQuickCaptureRequested()
+
+        let drained = await store.drainPendingIPCQueuesAsync(preferences: prefs)
+        #expect(drained == 1)
+        #expect(store.bufferText.contains(token))
+        #expect(store.quickCaptureTriggerID == 1)
+
+        await store.waitForPendingLocalWrites()
+        let secondDrain = await store.drainPendingIPCQueuesAsync(preferences: prefs)
+        #expect(secondDrain == 0)
+        #expect(store.quickCaptureTriggerID == 1)
     }
 }

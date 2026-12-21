@@ -21,6 +21,12 @@ fn is_org_pre_boundary(s: &str, byte_idx: usize) -> bool {
     if byte_idx == 0 {
         return true;
     }
+    let prev_b = s.as_bytes()[byte_idx - 1];
+    if prev_b < 0x80 {
+        return prev_b.is_ascii_whitespace()
+            || prev_b == 0x0B
+            || matches!(prev_b, b'(' | b'[' | b'{' | b'\'' | b'"' | b'-');
+    }
     s[..byte_idx]
         .chars()
         .next_back()
@@ -30,6 +36,15 @@ fn is_org_pre_boundary(s: &str, byte_idx: usize) -> bool {
 fn is_org_post_boundary(s: &str, byte_idx: usize) -> bool {
     if byte_idx >= s.len() {
         return true;
+    }
+    let next_b = s.as_bytes()[byte_idx];
+    if next_b < 0x80 {
+        return next_b.is_ascii_whitespace()
+            || next_b == 0x0B
+            || matches!(
+                next_b,
+                b'-' | b'.' | b',' | b':' | b';' | b'!' | b'?' | b'\'' | b'"' | b')' | b']' | b'}'
+            );
     }
     s[byte_idx..].chars().next().is_none_or(|c| {
         c.is_whitespace()
@@ -238,6 +253,9 @@ fn try_scan_org_emph(
         return None;
     };
     if marker == b'=' && is_math_assign_verbatim_collision(s, i, close, line_has_math_ghost) {
+        if line_has_math_ghost {
+            *failed_emph_mask |= fail_bit;
+        }
         return None;
     }
     let inner_u16 = utf16_len(&s[i + 1..close]);
@@ -260,48 +278,55 @@ fn try_scan_org_link_or_url(
     spans: &mut Vec<HighlightSpan>,
 ) -> Option<(usize, u32, bool)> {
     let bytes = s.as_bytes();
-    if bytes[i] == b'['
-        && bytes.get(i + 1) == Some(&b'[')
-        && let Some((end, url, (desc_start, desc_end))) = match_org_link(s, i)
-    {
-        let prefix_u16 = utf16_len(&s[i..desc_start]);
-        let desc_u16 = utf16_len(&s[desc_start..desc_end]);
-        let suffix_u16 = utf16_len(&s[desc_end..end]);
-        let mut trunc = push_span(spans, u16_cur, prefix_u16, SpanKind::OrgDimSyntax, None);
-        trunc |= push_span(
-            spans,
-            u16_cur.saturating_add(prefix_u16),
-            desc_u16,
-            SpanKind::OrgLink,
-            Some(url.to_string()),
-        );
-        trunc |= push_span(
-            spans,
-            u16_cur.saturating_add(prefix_u16).saturating_add(desc_u16),
-            suffix_u16,
-            SpanKind::OrgDimSyntax,
-            None,
-        );
-        let next_u16 = u16_cur
-            .saturating_add(prefix_u16)
-            .saturating_add(desc_u16)
-            .saturating_add(suffix_u16);
-        return Some((end, next_u16, trunc));
-    }
-    if bytes[i] == b'h'
-        && let Some(end) = scan_bare_url_end(s, i)
-    {
-        let url_slice = &s[i..end];
-        let url_u16 = utf16_len(url_slice);
-        let trunc = push_span(spans, u16_cur, url_u16, SpanKind::OrgLink, Some(url_slice.to_string()));
-        return Some((end, u16_cur.saturating_add(url_u16), trunc));
-    }
-    if let Some(end) = scan_bare_attachment_end(s, i) {
-        let raw = &s[i..end];
-        let target = raw.strip_prefix("file:").unwrap_or(raw).to_string();
-        let link_u16 = utf16_len(raw);
-        let trunc = push_span(spans, u16_cur, link_u16, SpanKind::OrgLink, Some(target));
-        return Some((end, u16_cur.saturating_add(link_u16), trunc));
+    match bytes[i] {
+        b'[' => {
+            if bytes.get(i + 1) == Some(&b'[')
+                && let Some((end, url, (desc_start, desc_end))) = match_org_link(s, i)
+            {
+                let prefix_u16 = utf16_len(&s[i..desc_start]);
+                let desc_u16 = utf16_len(&s[desc_start..desc_end]);
+                let suffix_u16 = utf16_len(&s[desc_end..end]);
+                let mut trunc = push_span(spans, u16_cur, prefix_u16, SpanKind::OrgDimSyntax, None);
+                trunc |= push_span(
+                    spans,
+                    u16_cur.saturating_add(prefix_u16),
+                    desc_u16,
+                    SpanKind::OrgLink,
+                    Some(url.to_string()),
+                );
+                trunc |= push_span(
+                    spans,
+                    u16_cur.saturating_add(prefix_u16).saturating_add(desc_u16),
+                    suffix_u16,
+                    SpanKind::OrgDimSyntax,
+                    None,
+                );
+                let next_u16 = u16_cur
+                    .saturating_add(prefix_u16)
+                    .saturating_add(desc_u16)
+                    .saturating_add(suffix_u16);
+                return Some((end, next_u16, trunc));
+            }
+        }
+        b'h' => {
+            if let Some(end) = scan_bare_url_end(s, i) {
+                let url_slice = &s[i..end];
+                let url_u16 = utf16_len(url_slice);
+                let trunc =
+                    push_span(spans, u16_cur, url_u16, SpanKind::OrgLink, Some(url_slice.to_string()));
+                return Some((end, u16_cur.saturating_add(url_u16), trunc));
+            }
+        }
+        b'a' | b'f' => {
+            if let Some(end) = scan_bare_attachment_end(s, i) {
+                let raw = &s[i..end];
+                let target = raw.strip_prefix("file:").unwrap_or(raw).to_string();
+                let link_u16 = utf16_len(raw);
+                let trunc = push_span(spans, u16_cur, link_u16, SpanKind::OrgLink, Some(target));
+                return Some((end, u16_cur.saturating_add(link_u16), trunc));
+            }
+        }
+        _ => {}
     }
     None
 }
@@ -320,60 +345,96 @@ fn scan_org_inline(
     let mut failed_emph_mask: u8 = 0;
 
     while i < bytes.len() {
-        if let Some((next_i, next_u16, trunc)) = try_scan_org_link_or_url(s, i, u16_cur, spans) {
-            truncated |= trunc;
-            i = next_i;
-            u16_cur = next_u16;
-            continue;
-        }
-        if matches!(bytes[i], b'S' | b'D' | b'C') && is_org_pre_boundary(s, i) {
-            let kw_len = if s[i..].starts_with("SCHEDULED:") {
-                10usize
-            } else if s[i..].starts_with("DEADLINE:") {
-                9usize
-            } else if s[i..].starts_with("CLOSED:") {
-                7usize
-            } else {
-                0usize
-            };
-            if kw_len > 0 {
-                let kw_u16 = kw_len as u32;
-                truncated |= push_span(spans, u16_cur, kw_u16, SpanKind::OrgTimestamp, None);
-                u16_cur = u16_cur.saturating_add(kw_u16);
-                i += kw_len;
-                continue;
+        let b = bytes[i];
+        match b {
+            b'[' => {
+                if let Some((next_i, next_u16, trunc)) =
+                    try_scan_org_link_or_url(s, i, u16_cur, spans)
+                {
+                    truncated |= trunc;
+                    i = next_i;
+                    u16_cur = next_u16;
+                    continue;
+                }
+                if let Some(end) = match_org_timestamp(s, i) {
+                    let ts_u16 = utf16_len(&s[i..end]);
+                    truncated |= push_span(spans, u16_cur, ts_u16, SpanKind::OrgTimestamp, None);
+                    u16_cur = u16_cur.saturating_add(ts_u16);
+                    i = end;
+                    continue;
+                }
+                if let Some(end) = match_progress_cookie(s, i) {
+                    let prog_u16 = (end - i) as u32;
+                    truncated |= push_span(spans, u16_cur, prog_u16, SpanKind::OrgProgress, None);
+                    u16_cur = u16_cur.saturating_add(prog_u16);
+                    i = end;
+                    continue;
+                }
             }
-        }
-        if (bytes[i] == b'<' || bytes[i] == b'[')
-            && let Some(end) = match_org_timestamp(s, i)
-        {
-            let ts_u16 = utf16_len(&s[i..end]);
-            truncated |= push_span(spans, u16_cur, ts_u16, SpanKind::OrgTimestamp, None);
-            u16_cur = u16_cur.saturating_add(ts_u16);
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'['
-            && let Some(end) = match_progress_cookie(s, i)
-        {
-            let prog_u16 = (end - i) as u32;
-            truncated |= push_span(spans, u16_cur, prog_u16, SpanKind::OrgProgress, None);
-            u16_cur = u16_cur.saturating_add(prog_u16);
-            i = end;
-            continue;
-        }
-        if let Some((next_i, next_u16, trunc)) =
-            try_scan_org_emph(s, i, u16_cur, line_has_math_ghost, &mut failed_emph_mask, spans)
-        {
-            truncated |= trunc;
-            i = next_i;
-            u16_cur = next_u16;
-            continue;
+            b'<' => {
+                if let Some(end) = match_org_timestamp(s, i) {
+                    let ts_u16 = utf16_len(&s[i..end]);
+                    truncated |= push_span(spans, u16_cur, ts_u16, SpanKind::OrgTimestamp, None);
+                    u16_cur = u16_cur.saturating_add(ts_u16);
+                    i = end;
+                    continue;
+                }
+            }
+            b'h' | b'a' | b'f' => {
+                if let Some((next_i, next_u16, trunc)) =
+                    try_scan_org_link_or_url(s, i, u16_cur, spans)
+                {
+                    truncated |= trunc;
+                    i = next_i;
+                    u16_cur = next_u16;
+                    continue;
+                }
+            }
+            b'S' | b'D' | b'C' => {
+                let tail = &bytes[i..];
+                let kw_len = if b == b'S' && tail.starts_with(b"SCHEDULED:") {
+                    10usize
+                } else if b == b'D' && tail.starts_with(b"DEADLINE:") {
+                    9usize
+                } else if b == b'C' && tail.starts_with(b"CLOSED:") {
+                    7usize
+                } else {
+                    0usize
+                };
+                if kw_len > 0 && is_org_pre_boundary(s, i) {
+                    let kw_u16 = kw_len as u32;
+                    truncated |= push_span(spans, u16_cur, kw_u16, SpanKind::OrgTimestamp, None);
+                    u16_cur = u16_cur.saturating_add(kw_u16);
+                    i += kw_len;
+                    continue;
+                }
+            }
+            b'*' | b'/' | b'~' | b'=' | b'+' => {
+                if let Some((next_i, next_u16, trunc)) = try_scan_org_emph(
+                    s,
+                    i,
+                    u16_cur,
+                    line_has_math_ghost,
+                    &mut failed_emph_mask,
+                    spans,
+                ) {
+                    truncated |= trunc;
+                    i = next_i;
+                    u16_cur = next_u16;
+                    continue;
+                }
+            }
+            _ => {}
         }
 
-        let ch = s[i..].chars().next().unwrap_or(' ');
-        u16_cur = u16_cur.saturating_add(ch.len_utf16() as u32);
-        i += ch.len_utf8();
+        if b < 0x80 {
+            u16_cur = u16_cur.saturating_add(1);
+            i += 1;
+        } else {
+            let ch = s[i..].chars().next().unwrap_or(' ');
+            u16_cur = u16_cur.saturating_add(ch.len_utf16() as u32);
+            i += ch.len_utf8();
+        }
     }
 
     truncated

@@ -170,6 +170,25 @@ public struct VisibleProjection: Sendable {
         return nil
     }
 
+    /// Maps a 0-based raw line index to its 0-based visible line index in `O(1)` (identity) or `O(log L)` (folded).
+    public func rawLineToVisibleLine(_ rawLine: Int) -> Int? {
+        if isIdentity { return rawLine >= 0 ? rawLine : nil }
+        var lo = 0
+        var hi = segments.count - 1
+        while lo <= hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let midLine = segments[mid].rawLine
+            if midLine == rawLine {
+                return mid
+            } else if midLine < rawLine {
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return nil
+    }
+
     public func visibleToRawRange(_ visRange: NSRange) -> NSRange {
         if isIdentity { return visRange }
         let start = visibleToRawOffset(visRange.location, isEndBound: false)

@@ -191,7 +191,7 @@ struct ScratchbufApp: App {
                     haptics.foldCycle()
                     store.setAllFoldVisibilities(.expanded, preferences: preferences)
                 }
-                .disabled(!store.hasFoldableHeadings || store.foldState.foldedHeadings.isEmpty)
+                .disabled(!store.hasFoldableHeadings || !store.hasFoldedHeadings)
 
                 if preferences.icloudSyncEnabled && store.syncState.bookmarkDataBase64 != nil {
                     Divider()
@@ -291,21 +291,15 @@ private struct ScratchbufSceneContainer: View {
 
         haptics.prepare()
         store.activateIPCListeners(preferences: preferences)
-        // `drainPendingIPCQueues` also schedules serialized `drainPendingAttachmentsAsync`
-        // and consumes any pending Quick Capture request without double-draining.
-        _ = store.drainPendingIPCQueues(preferences: preferences)
-        if ScratchbufIPCStore.consumeQuickCaptureRequested() {
-            store.triggerQuickCapture()
-        }
         store.updateLinkedFilePresenter(preferences: preferences)
         store.syncWithLinkedFile(preferences: preferences)
-        store.publishKeychainSnapshot(preferences: preferences, reloadWidgets: false)
         dispatchPendingQuickActionIfNeeded()
 
         Task { @MainActor in
-            if store.documentIO.isDefaultStorage {
-                await store.documentIO.sweepStaleTemporaryFilesOnLaunchAsync()
-            }
+            // Load initial drained append IDs + drain pending IPC queues off `@MainActor`,
+            // then publish the snapshot/mirror only if dirty compared to disk.
+            _ = await store.drainPendingIPCQueuesAsync(preferences: preferences)
+            store.publishKeychainSnapshot(preferences: preferences, reloadWidgets: false)
         }
 
         if !store.startupQuarantineWarnings.isEmpty {
@@ -315,13 +309,12 @@ private struct ScratchbufSceneContainer: View {
 
     private func handleForegroundResume() {
         haptics.prepare()
-        _ = store.drainPendingIPCQueues(preferences: preferences)
-        if ScratchbufIPCStore.consumeQuickCaptureRequested() {
-            store.triggerQuickCapture()
-        }
         store.updateLinkedFilePresenter(preferences: preferences)
         store.syncWithLinkedFile(preferences: preferences)
         dispatchPendingQuickActionIfNeeded()
+        Task { @MainActor in
+            _ = await store.drainPendingIPCQueuesAsync(preferences: preferences)
+        }
     }
 
     private func handleEnterBackground() {

@@ -421,28 +421,24 @@ const fn is_safe_attachment_byte(b: u8) -> bool {
 /// trimmed so text like `see attachments/photo.heic.` parses cleanly.
 pub fn scan_bare_attachment_end(s: &str, start: usize) -> Option<usize> {
     let bytes = s.as_bytes();
-    let first = *bytes.get(start)?;
-    if first != b'a' && first != b'f' {
-        return None;
-    }
-    if !s.is_char_boundary(start) {
-        return None;
-    }
+    let tail = bytes.get(start..)?;
+    let prefix_len = match *tail.first()? {
+        b'a' if tail.starts_with(b"attachments/") => "attachments/".len(),
+        b'f' if tail.starts_with(b"file:attachments/") => "file:attachments/".len(),
+        _ => return None,
+    };
     if start > 0 {
-        let prev = s[..start].chars().next_back()?;
-        if prev.is_alphanumeric() || matches!(prev, '/' | '\\' | '_' | '-' | '.' | ':') {
+        let prev_b = bytes[start - 1];
+        if prev_b < 0x80 {
+            if prev_b.is_ascii_alphanumeric()
+                || matches!(prev_b, b'/' | b'\\' | b'_' | b'-' | b'.' | b':')
+            {
+                return None;
+            }
+        } else if s[..start].chars().next_back()?.is_alphanumeric() {
             return None;
         }
     }
-
-    let rest = &s[start..];
-    let prefix_len = if rest.starts_with("file:attachments/") {
-        "file:attachments/".len()
-    } else if rest.starts_with("attachments/") {
-        "attachments/".len()
-    } else {
-        return None;
-    };
 
     let name_start = start + prefix_len;
     let scan_limit = bytes

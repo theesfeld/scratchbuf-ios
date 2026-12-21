@@ -19,6 +19,10 @@ fn is_non_alnum_before(s: &str, byte_idx: usize) -> bool {
     if byte_idx == 0 {
         return true;
     }
+    let prev_b = s.as_bytes()[byte_idx - 1];
+    if prev_b < 0x80 {
+        return !prev_b.is_ascii_alphanumeric();
+    }
     s[..byte_idx]
         .chars()
         .next_back()
@@ -28,6 +32,10 @@ fn is_non_alnum_before(s: &str, byte_idx: usize) -> bool {
 fn is_non_alnum_after(s: &str, byte_idx: usize) -> bool {
     if byte_idx >= s.len() {
         return true;
+    }
+    let next_b = s.as_bytes()[byte_idx];
+    if next_b < 0x80 {
+        return !next_b.is_ascii_alphanumeric();
     }
     s[byte_idx..]
         .chars()
@@ -446,6 +454,49 @@ fn try_scan_emphasis(
     None
 }
 
+fn try_scan_md_link(
+    s: &str,
+    i: usize,
+    u16_cur: u32,
+    parens: &mut ParenIndex,
+    spans: &mut Vec<HighlightSpan>,
+) -> Option<(usize, u32, bool)> {
+    let bytes = s.as_bytes();
+    let (prefix_len, bracket_idx) = if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+        (2usize, i + 1)
+    } else if bytes[i] == b'[' {
+        (1usize, i)
+    } else {
+        return None;
+    };
+    let (close_br, url_start, url_end, close_par) = parse_md_link(bytes, bracket_idx, parens)?;
+    let prefix_u16 = prefix_len as u32;
+    let label_u16 = utf16_len(&s[bracket_idx + 1..close_br]);
+    let tail_u16 = utf16_len(&s[close_br..=close_par]);
+    let target = s[url_start..url_end].to_string();
+
+    let mut trunc = push_span(spans, u16_cur, prefix_u16, SpanKind::MdDimSyntax, None);
+    trunc |= push_span(
+        spans,
+        u16_cur.saturating_add(prefix_u16),
+        label_u16,
+        SpanKind::MdLink,
+        Some(target),
+    );
+    trunc |= push_span(
+        spans,
+        u16_cur.saturating_add(prefix_u16).saturating_add(label_u16),
+        tail_u16,
+        SpanKind::MdDimSyntax,
+        None,
+    );
+    let next_u16 = u16_cur
+        .saturating_add(prefix_u16)
+        .saturating_add(label_u16)
+        .saturating_add(tail_u16);
+    Some((close_par + 1, next_u16, trunc))
+}
+
 fn scan_inline_range(
     s: &str,
     base_utf16: u32,
@@ -459,98 +510,79 @@ fn scan_inline_range(
     let mut truncated = false;
 
     while i < bytes.len() {
-        // 1. Inline code (`...` or ``...``)
-        if bytes[i] == b'`' {
-            let (next_i, next_u16, trunc) = try_scan_backticks(s, i, u16_cur, &mut state, spans);
-            truncated |= trunc;
-            i = next_i;
-            u16_cur = next_u16;
-            continue;
+        let b = bytes[i];
+        match b {
+            // 1. Inline code (`...` or ``...``)
+            b'`' => {
+                let (next_i, next_u16, trunc) =
+                    try_scan_backticks(s, i, u16_cur, &mut state, spans);
+                truncated |= trunc;
+                i = next_i;
+                u16_cur = next_u16;
+                continue;
+            }
+            // 2. Markdown link or image: [label](url) or ![alt](url)
+            b'!' | b'[' => {
+                if let Some((next_i, next_u16, trunc)) =
+                    try_scan_md_link(s, i, u16_cur, &mut state.parens, spans)
+                {
+                    truncated |= trunc;
+                    i = next_i;
+                    u16_cur = next_u16;
+                    continue;
+                }
+            }
+            // 3. Bare URLs: http:// or https://
+            b'h' => {
+                if let Some(end) = scan_bare_url_end(s, i) {
+                    let url_slice = &s[i..end];
+                    let url_u16 = utf16_len(url_slice);
+                    truncated |= push_span(
+                        spans,
+                        u16_cur,
+                        url_u16,
+                        SpanKind::MdLink,
+                        Some(url_slice.to_string()),
+                    );
+                    u16_cur = u16_cur.saturating_add(url_u16);
+                    i = end;
+                    continue;
+                }
+            }
+            // 3b. Bare local attachments: attachments/<name> or file:attachments/<name>
+            b'a' | b'f' => {
+                if let Some(end) = scan_bare_attachment_end(s, i) {
+                    let raw = &s[i..end];
+                    let target = raw.strip_prefix("file:").unwrap_or(raw).to_string();
+                    let link_u16 = utf16_len(raw);
+                    truncated |= push_span(spans, u16_cur, link_u16, SpanKind::MdLink, Some(target));
+                    u16_cur = u16_cur.saturating_add(link_u16);
+                    i = end;
+                    continue;
+                }
+            }
+            // 4-8. Emphasis: ***, ~~, **, __, *, _
+            b'*' | b'~' | b'_' => {
+                if let Some((next_i, next_u16, trunc)) =
+                    try_scan_emphasis(s, i, u16_cur, depth, &mut state, spans)
+                {
+                    truncated |= trunc;
+                    i = next_i;
+                    u16_cur = next_u16;
+                    continue;
+                }
+            }
+            _ => {}
         }
 
-        // 2. Markdown link or image: [label](url) or ![alt](url)
-        let (prefix_len, bracket_idx) = if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
-            (2usize, i + 1)
-        } else if bytes[i] == b'[' {
-            (1usize, i)
+        if b < 0x80 {
+            u16_cur = u16_cur.saturating_add(1);
+            i += 1;
         } else {
-            (0usize, i)
-        };
-        if prefix_len > 0
-            && let Some((close_br, url_start, url_end, close_par)) =
-                parse_md_link(bytes, bracket_idx, &mut state.parens)
-        {
-            let prefix_u16 = prefix_len as u32;
-            let label_u16 = utf16_len(&s[bracket_idx + 1..close_br]);
-            let tail_u16 = utf16_len(&s[close_br..=close_par]);
-            let target = s[url_start..url_end].to_string();
-
-            truncated |= push_span(spans, u16_cur, prefix_u16, SpanKind::MdDimSyntax, None);
-            truncated |= push_span(
-                spans,
-                u16_cur.saturating_add(prefix_u16),
-                label_u16,
-                SpanKind::MdLink,
-                Some(target),
-            );
-            truncated |= push_span(
-                spans,
-                u16_cur.saturating_add(prefix_u16).saturating_add(label_u16),
-                tail_u16,
-                SpanKind::MdDimSyntax,
-                None,
-            );
-            u16_cur = u16_cur
-                .saturating_add(prefix_u16)
-                .saturating_add(label_u16)
-                .saturating_add(tail_u16);
-            i = close_par + 1;
-            continue;
+            let ch = s[i..].chars().next().unwrap_or(' ');
+            u16_cur = u16_cur.saturating_add(ch.len_utf16() as u32);
+            i += ch.len_utf8();
         }
-
-        // 3. Bare URLs: http:// or https://
-        if bytes[i] == b'h'
-            && let Some(end) = scan_bare_url_end(s, i)
-        {
-            let url_slice = &s[i..end];
-            let url_u16 = utf16_len(url_slice);
-            truncated |= push_span(
-                spans,
-                u16_cur,
-                url_u16,
-                SpanKind::MdLink,
-                Some(url_slice.to_string()),
-            );
-            u16_cur = u16_cur.saturating_add(url_u16);
-            i = end;
-            continue;
-        }
-
-        // 3b. Bare local attachments: attachments/<name> or file:attachments/<name>
-        if let Some(end) = scan_bare_attachment_end(s, i) {
-            let raw = &s[i..end];
-            let target = raw.strip_prefix("file:").unwrap_or(raw).to_string();
-            let link_u16 = utf16_len(raw);
-            truncated |= push_span(spans, u16_cur, link_u16, SpanKind::MdLink, Some(target));
-            u16_cur = u16_cur.saturating_add(link_u16);
-            i = end;
-            continue;
-        }
-
-        // 4-8. Emphasis: ***, ~~, **, __, *, _
-        if matches!(bytes[i], b'*' | b'~' | b'_')
-            && let Some((next_i, next_u16, trunc)) =
-                try_scan_emphasis(s, i, u16_cur, depth, &mut state, spans)
-        {
-            truncated |= trunc;
-            i = next_i;
-            u16_cur = next_u16;
-            continue;
-        }
-
-        let ch = s[i..].chars().next().unwrap_or(' ');
-        u16_cur = u16_cur.saturating_add(ch.len_utf16() as u32);
-        i += ch.len_utf8();
     }
 
     truncated

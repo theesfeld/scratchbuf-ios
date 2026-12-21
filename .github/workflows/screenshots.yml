@@ -74,7 +74,7 @@ jobs:
           SIM_JSON="$(xcrun simctl list devices available -j)"
           UDID="$(printf '%s' "$SIM_JSON" | jq -r '
             [ .devices | to_entries[]
-              | select(.key | test("iOS-26|iOS"))
+              | select(.key | test("iOS-27|iOS"))
               | { runtime: .key, devs: .value }
               | . as $r
               | $r.devs[]
@@ -83,7 +83,7 @@ jobs:
                   udid: .udid,
                   name: .name,
                   rank: (
-                    (if ($r.runtime | contains("iOS-26")) then 0 else 100 end) +
+                    (if ($r.runtime | contains("iOS-27")) then 0 else 100 end) +
                     (if (.name | contains("Pro Max")) then 0
                      elif (.name | contains("Plus")) then 10
                      elif (.name | contains("Pro")) then 20
@@ -203,7 +203,7 @@ jobs:
           SIM_JSON="$(xcrun simctl list devices available -j)"
           UDID="$(printf '%s' "$SIM_JSON" | jq -r '
             [ .devices | to_entries[]
-              | select(.key | test("iOS-26|iOS"))
+              | select(.key | test("iOS-27|iOS"))
               | { runtime: .key, devs: .value }
               | . as $r
               | $r.devs[]
@@ -212,7 +212,7 @@ jobs:
                   udid: .udid,
                   name: .name,
                   rank: (
-                    (if ($r.runtime | contains("iOS-26")) then 0 else 100 end) +
+                    (if ($r.runtime | contains("iOS-27")) then 0 else 100 end) +
                     (if (.name | test("Pro.*13")) then 0
                      elif (.name | test("Air.*13")) then 10
                      elif (.name | test("12\\.9")) then 20

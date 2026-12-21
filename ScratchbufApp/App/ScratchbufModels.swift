@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
+import CoreTransferable
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -47,24 +48,32 @@ public enum ScratchbufExportFormat: String, CaseIterable, Identifiable, Sendable
     }
 }
 
-public struct ScratchbufExportDocument: FileDocument, Sendable {
-    public static var readableContentTypes: [UTType] { [.plainText, .text, .scratchbufMarkdown, .scratchbufOrg] }
+public struct ScratchbufExportDocument: Transferable, Sendable {
     public let content: String
+    public let format: ScratchbufExportFormat
 
-    public init(content: String) {
+    public var text: String { content }
+
+    public init(content: String, format: ScratchbufExportFormat = .txt) {
         self.content = content
+        self.format = format
     }
 
-    public init(configuration: ReadConfiguration) throws {
-        guard let data = configuration.file.regularFileContents,
-              let text = String(data: data, encoding: .utf8) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
+    public init(text: String, format: ScratchbufExportFormat = .txt) {
         self.content = text
+        self.format = format
     }
 
-    public func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: Data(content.utf8))
+    public static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .scratchbufMarkdown) { document in
+            Data(document.content.utf8)
+        }
+        DataRepresentation(exportedContentType: .scratchbufOrg) { document in
+            Data(document.content.utf8)
+        }
+        DataRepresentation(exportedContentType: .plainText) { document in
+            Data(document.content.utf8)
+        }
     }
 }
 

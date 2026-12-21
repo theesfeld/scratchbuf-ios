@@ -144,15 +144,29 @@ public final class EditorStyler {
         let items: [DetectedLinkItem]
     }
 
+    private struct FontCacheKey: Equatable {
+        let fontChoice: ScratchbufFontChoice
+        let fontSize: Double
+        let contentSizeCategory: UIContentSizeCategory
+    }
+
+    private struct TypingAttrsCacheKey: Equatable {
+        let fontKey: FontCacheKey
+        let palette: ScratchbufPalette
+    }
+
     private static let chunkUTF16Size = 4_096
     private static let fullPassThreshold = 16_384
     private static let maxIncrementalWindow = 24_576
     private static let maxDetectorWindow = 16_384
 
     private var lastConfigKey: StyleConfigKey?
+    private var cachedFontKey: FontCacheKey?
+    private var cachedFonts: ResolvedFonts?
+    private var cachedTypingAttrsKey: TypingAttrsCacheKey?
+    private var cachedTypingAttrs: [NSAttributedString.Key: Any]?
     private var styledChunks = Set<Int>()
     private var currentBufferRevision: Int64 = -1
-    private var sortedProtectedRanges: [NSRange] = []
     private var detectorCache: DetectorCache?
     private var detectorTask: Task<Void, Never>?
 
@@ -165,8 +179,77 @@ public final class EditorStyler {
 
     public func invalidateStyleCache() {
         lastConfigKey = nil
+        cachedFontKey = nil
+        cachedFonts = nil
+        cachedTypingAttrsKey = nil
+        cachedTypingAttrs = nil
         styledChunks.removeAll()
         detectorCache = nil
+    }
+
+    private func resolvedFonts(
+        fontChoice: ScratchbufFontChoice,
+        fontSize: Double,
+        contentSizeCategory: UIContentSizeCategory
+    ) -> ResolvedFonts {
+        let key = FontCacheKey(
+            fontChoice: fontChoice,
+            fontSize: fontSize,
+            contentSizeCategory: contentSizeCategory
+        )
+        if key == cachedFontKey, let fonts = cachedFonts {
+            return fonts
+        }
+        let fonts = ResolvedFonts(fontChoice: fontChoice, baseSize: CGFloat(fontSize))
+        cachedFontKey = key
+        cachedFonts = fonts
+        cachedTypingAttrsKey = nil
+        cachedTypingAttrs = nil
+        return fonts
+    }
+
+    private func resolvedTypingAttributes(
+        fontChoice: ScratchbufFontChoice,
+        fontSize: Double,
+        contentSizeCategory: UIContentSizeCategory,
+        palette: ScratchbufPalette
+    ) -> (fonts: ResolvedFonts, typingAttrs: [NSAttributedString.Key: Any]) {
+        let fontKey = FontCacheKey(
+            fontChoice: fontChoice,
+            fontSize: fontSize,
+            contentSizeCategory: contentSizeCategory
+        )
+        let fonts = resolvedFonts(
+            fontChoice: fontChoice,
+            fontSize: fontSize,
+            contentSizeCategory: contentSizeCategory
+        )
+        let attrsKey = TypingAttrsCacheKey(fontKey: fontKey, palette: palette)
+        if attrsKey == cachedTypingAttrsKey, let attrs = cachedTypingAttrs {
+            return (fonts, attrs)
+        }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = ScratchbufPalette.lineSpacingPoints(forFontSize: CGFloat(fontSize))
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: fonts.base,
+            .foregroundColor: palette.uiFgPrimary,
+            .paragraphStyle: paragraph,
+        ]
+        cachedTypingAttrsKey = attrsKey
+        cachedTypingAttrs = attrs
+        return (fonts, attrs)
+    }
+
+    public func cachedBaseFont(
+        fontChoice: ScratchbufFontChoice,
+        fontSize: Double,
+        contentSizeCategory: UIContentSizeCategory
+    ) -> UIFont {
+        resolvedFonts(
+            fontChoice: fontChoice,
+            fontSize: fontSize,
+            contentSizeCategory: contentSizeCategory
+        ).base
     }
 
     // MARK: - Strict Security URL Validation & Attachment Link Helpers
@@ -331,7 +414,7 @@ public final class EditorStyler {
     // MARK: - Viewport UTF-16 Range Helper
 
     public static func visibleUTF16Range(in tv: ScratchUITextView, padding: Int = 256) -> NSRange {
-        let totalLen = (tv.text as NSString).length
+        let totalLen = tv.textStorage.length
         guard totalLen > 0, tv.bounds.width > 0, tv.bounds.height > 0 else {
             return NSRange(location: 0, length: 0)
         }
@@ -374,21 +457,17 @@ public final class EditorStyler {
         currentBufferRevision = bufferRevision
         let storage = tv.textStorage
         let totalLen = storage.length
-        let baseSize = CGFloat(preferences.fontSize)
-        let fonts = ResolvedFonts(fontChoice: preferences.fontChoice, baseSize: baseSize)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = ScratchbufPalette.lineSpacingPoints(forFontSize: baseSize)
-
-        let typingAttrs: [NSAttributedString.Key: Any] = [
-            .font: fonts.base,
-            .foregroundColor: palette.uiFgPrimary,
-            .paragraphStyle: paragraph,
-        ]
+        let contentSizeCategory = tv.traitCollection.preferredContentSizeCategory
+        let (fonts, typingAttrs) = resolvedTypingAttributes(
+            fontChoice: preferences.fontChoice,
+            fontSize: preferences.fontSize,
+            contentSizeCategory: contentSizeCategory,
+            palette: palette
+        )
         tv.typingAttributes = typingAttrs
 
         guard totalLen > 0 else {
             styledChunks.removeAll()
-            sortedProtectedRanges.removeAll()
             detectorCache = nil
             cancelPendingWork()
             return
@@ -406,7 +485,7 @@ public final class EditorStyler {
             formatMode: preferences.formatMode,
             ghostMathEnabled: preferences.ghostMathEnabled,
             dataDetectionEnabled: preferences.dataDetectionEnabled,
-            contentSizeCategory: tv.traitCollection.preferredContentSizeCategory,
+            contentSizeCategory: contentSizeCategory,
             projectionIsIdentity: projection.isIdentity,
             hiddenLineCount: projection.hiddenLines.count
         )
@@ -427,7 +506,7 @@ public final class EditorStyler {
 
             storage.beginEditing()
             storage.setAttributes(typingAttrs, range: fullRange)
-            let protected = applySpans(
+            applySpans(
                 in: spanTargetRange,
                 to: storage,
                 analysis: analysis,
@@ -440,7 +519,6 @@ public final class EditorStyler {
             }
             storage.endEditing()
 
-            sortedProtectedRanges = Self.sortAndMergeRanges(protected)
             markChunksStyled(for: spanTargetRange)
         } else {
             // Incremental keystroke styling: ONLY reset & restyle dirty line/viewport window!
@@ -465,7 +543,7 @@ public final class EditorStyler {
 
             storage.beginEditing()
             storage.setAttributes(typingAttrs, range: targetRange)
-            let protected = applySpans(
+            applySpans(
                 in: targetRange,
                 to: storage,
                 analysis: analysis,
@@ -478,7 +556,6 @@ public final class EditorStyler {
             }
             storage.endEditing()
 
-            sortedProtectedRanges = Self.sortAndMergeRanges(protected)
             // Invalidate off-screen chunks after the edited range so scrolling refreshes any shifted/fenced content.
             let targetEndChunk = (targetRange.location + targetRange.length) / Self.chunkUTF16Size
             styledChunks = styledChunks.filter { $0 <= targetEndChunk }
@@ -511,15 +588,12 @@ public final class EditorStyler {
         }
         guard needsStyling else { return }
 
-        let baseSize = CGFloat(preferences.fontSize)
-        let fonts = ResolvedFonts(fontChoice: preferences.fontChoice, baseSize: baseSize)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = ScratchbufPalette.lineSpacingPoints(forFontSize: baseSize)
-        let typingAttrs: [NSAttributedString.Key: Any] = [
-            .font: fonts.base,
-            .foregroundColor: palette.uiFgPrimary,
-            .paragraphStyle: paragraph,
-        ]
+        let (fonts, typingAttrs) = resolvedTypingAttributes(
+            fontChoice: preferences.fontChoice,
+            fontSize: preferences.fontSize,
+            contentSizeCategory: tv.traitCollection.preferredContentSizeCategory,
+            palette: palette
+        )
 
         let chunkStartOffset = startChunk * Self.chunkUTF16Size
         let chunkEndOffset = min(totalLen, (endChunk + 1) * Self.chunkUTF16Size)
@@ -528,7 +602,7 @@ public final class EditorStyler {
 
         storage.beginEditing()
         storage.setAttributes(typingAttrs, range: targetRange)
-        let protected = applySpans(
+        applySpans(
             in: targetRange,
             to: storage,
             analysis: analysis,
@@ -541,10 +615,86 @@ public final class EditorStyler {
         }
         storage.endEditing()
 
-        if !protected.isEmpty {
-            sortedProtectedRanges = Self.sortAndMergeRanges(sortedProtectedRanges + protected)
-        }
         markChunksStyled(for: targetRange)
+    }
+
+    // MARK: - Bounded Span Indexing & Protected Range Computation
+
+    private nonisolated static func lowerBoundSpanIndex(
+        in spans: [ScratchbufHighlightSpanDTO],
+        forVisibleTargetStart targetStart: Int,
+        textNS: NSString,
+        projection: VisibleProjection
+    ) -> Int {
+        guard targetStart > 0, !spans.isEmpty else { return 0 }
+        let clampedStart = min(targetStart, textNS.length)
+        let lineFloorVisStart: Int
+        if clampedStart > 0 && textNS.character(at: clampedStart - 1) == 0x000A {
+            lineFloorVisStart = clampedStart
+        } else {
+            lineFloorVisStart = EditorTextTransforms.strictLFLineRange(in: textNS, at: clampedStart).location
+        }
+        let rawFloorStart = projection.visibleToRawOffset(lineFloorVisStart, isEndBound: false)
+        var lo = 0
+        var hi = spans.count
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if spans[mid].utf16Start < rawFloorStart {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    private nonisolated static func isProtectedLinkSpan(_ kind: ScratchbufSpanKind) -> Bool {
+        switch kind {
+        case .mdCodeInline, .orgCode, .mdCodeBlock, .orgBlock,
+             .mdLink, .orgLink, .mdDimSyntax, .orgDimSyntax, .orgTimestamp:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private nonisolated static func protectedRanges(
+        in scanRange: NSRange,
+        spans: [ScratchbufHighlightSpanDTO],
+        projection: VisibleProjection,
+        textNS: NSString
+    ) -> [NSRange] {
+        guard scanRange.length > 0, !spans.isEmpty else { return [] }
+        let targetStart = scanRange.location
+        let targetEnd = scanRange.location + scanRange.length
+        let totalLen = textNS.length
+        let startIdx = lowerBoundSpanIndex(
+            in: spans,
+            forVisibleTargetStart: targetStart,
+            textNS: textNS,
+            projection: projection
+        )
+        let rawTargetEnd = projection.visibleToRawOffset(targetEnd, isEndBound: true)
+
+        var protected: [NSRange] = []
+        for idx in startIdx..<spans.count {
+            let span = spans[idx]
+            if span.utf16Start >= rawTargetEnd { break }
+            guard isProtectedLinkSpan(span.kind) else { continue }
+            guard let visStart = projection.rawToVisible(span.utf16Start, isEndBound: false),
+                  let visEnd = projection.rawToVisible(span.utf16Start + span.utf16Len, isEndBound: true) else {
+                continue
+            }
+            if visStart >= targetEnd { break }
+            if visEnd <= targetStart { continue }
+            let clippedStart = max(visStart, targetStart)
+            let clippedEnd = min(visEnd, targetEnd, totalLen)
+            let clippedLen = clippedEnd - clippedStart
+            if clippedStart >= 0 && clippedLen > 0 {
+                protected.append(NSRange(location: clippedStart, length: clippedLen))
+            }
+        }
+        return sortAndMergeRanges(protected)
     }
 
     // MARK: - Span Application & Heading Font-Trait Merging
@@ -556,23 +706,36 @@ public final class EditorStyler {
         projection: VisibleProjection,
         palette: ScratchbufPalette,
         fonts: ResolvedFonts
-    ) -> [NSRange] {
+    ) {
+        let spans = analysis.spans
+        guard targetRange.length > 0, !spans.isEmpty else { return }
+
         let storageNS = storage.string as NSString
+        let storageLen = storage.length
         let targetStart = targetRange.location
         let targetEnd = targetRange.location + targetRange.length
         let ruleColor = palette.isHighContrast ? palette.uiFgSyntaxDim : palette.uiAccent.withAlphaComponent(0.55)
         let timestampColor = palette.isHighContrast ? palette.uiAccent : palette.uiAccent.withAlphaComponent(0.88)
 
-        var protectedLinkRanges: [NSRange] = []
+        let startIdx = Self.lowerBoundSpanIndex(
+            in: spans,
+            forVisibleTargetStart: targetStart,
+            textNS: storageNS,
+            projection: projection
+        )
+        let rawTargetEnd = projection.visibleToRawOffset(targetEnd, isEndBound: true)
 
-        for span in analysis.spans {
+        for idx in startIdx..<spans.count {
+            let span = spans[idx]
+            if span.utf16Start >= rawTargetEnd { break }
             guard let visStart = projection.rawToVisible(span.utf16Start, isEndBound: false),
                   let visEnd = projection.rawToVisible(span.utf16Start + span.utf16Len, isEndBound: true) else {
                 continue
             }
-            if visEnd <= targetStart || visStart >= targetEnd { continue }
+            if visStart >= targetEnd { break }
+            if visEnd <= targetStart { continue }
             let clippedStart = max(visStart, targetStart)
-            let clippedEnd = min(visEnd, targetEnd, storage.length)
+            let clippedEnd = min(visEnd, targetEnd, storageLen)
             let clippedLen = clippedEnd - clippedStart
             guard clippedStart >= 0, clippedLen > 0 else { continue }
             let r = NSRange(location: clippedStart, length: clippedLen)
@@ -608,14 +771,12 @@ public final class EditorStyler {
                     .foregroundColor: palette.uiCodeInk,
                     .backgroundColor: palette.uiBgCodePill,
                 ], range: r)
-                protectedLinkRanges.append(r)
             case .mdCodeBlock, .orgBlock:
                 storage.addAttributes([
                     .font: fonts.code,
                     .foregroundColor: palette.uiCodeInk,
                     .backgroundColor: palette.uiBgCodePill,
                 ], range: r)
-                protectedLinkRanges.append(r)
             case .mdQuote:
                 storage.addAttribute(.foregroundColor, value: palette.uiFgSecondary, range: r)
             case .mdLink, .orgLink:
@@ -628,7 +789,6 @@ public final class EditorStyler {
                     linkAttrs[.link] = url
                 }
                 storage.addAttributes(linkAttrs, range: r)
-                protectedLinkRanges.append(r)
             case .mdRule:
                 storage.addAttribute(.foregroundColor, value: ruleColor, range: r)
             case .mdBullet:
@@ -645,7 +805,6 @@ public final class EditorStyler {
                 ], range: r)
             case .mdDimSyntax, .orgDimSyntax:
                 storage.addAttribute(.foregroundColor, value: palette.uiFgSyntaxDim, range: r)
-                protectedLinkRanges.append(r)
             case .orgTodo:
                 storage.addAttributes([
                     .font: fonts.todo,
@@ -673,7 +832,6 @@ public final class EditorStyler {
                     .font: fonts.timestamp,
                     .foregroundColor: timestampColor,
                 ], range: r)
-                protectedLinkRanges.append(r)
             case .orgProgress:
                 storage.addAttributes([
                     .font: fonts.progress,
@@ -685,8 +843,6 @@ public final class EditorStyler {
                 break
             }
         }
-
-        return protectedLinkRanges
     }
 
     /// Merges bold/italic/inlineCode traits onto existing heading or body fonts without shrinking heading point sizes.
@@ -762,18 +918,16 @@ public final class EditorStyler {
 
         let isPlainMode = !preferences.markdownEnabled && !preferences.orgModeEnabled
         let linkColor = palette.uiLink
-
-        // Precompute visible line indices that have active math ghosts
-        var ghostVisibleLines = Set<Int>()
-        if !analysis.ghosts.isEmpty {
-            let visibleNS = (tv.text ?? "") as NSString
-            for ghost in analysis.ghosts {
-                if let visOff = projection.rawToVisible(ghost.utf16Offset, isEndBound: true) {
-                    ghostVisibleLines.insert(EditorTextTransforms.strictLFLineIndex(in: visibleNS, at: visOff))
-                }
-            }
-        }
-        let capturedGhostLines = ghostVisibleLines
+        let capturedGhosts = analysis.ghosts
+        let capturedSpans = analysis.spans
+        let lookupProjection = VisibleProjection(
+            visibleText: "",
+            segments: projection.isIdentity ? [] : projection.segments,
+            hiddenLines: [],
+            isIdentity: projection.isIdentity,
+            hasTrailingHiddenLines: projection.hasTrailingHiddenLines,
+            lastVisibleNewlineLength: projection.lastVisibleNewlineLength
+        )
 
         detectorTask = Task { @MainActor [weak self, weak tv, weak preferences] in
             if delayMs > 0 {
@@ -788,8 +942,7 @@ public final class EditorStyler {
             }
             guard currentSelf.currentBufferRevision == bufferRevision else { return }
 
-            let snapshotText = currentTV.text ?? ""
-            let totalLen = (snapshotText as NSString).length
+            let totalLen = currentTV.textStorage.length
             guard totalLen > 0 else { return }
 
             let scanRange = currentSelf.detectorWindowRange(in: currentTV, storageLength: totalLen)
@@ -802,15 +955,16 @@ public final class EditorStyler {
                 return
             }
 
-            let protectedSnapshot = currentSelf.sortedProtectedRanges
+            let snapshotText = currentTV.textStorage.string
 
             let detectedItems: [DetectedLinkItem] = await Task.detached(priority: .utility) {
                 Self.detectLinksOffMainThread(
                     text: snapshotText,
                     scanRange: scanRange,
                     isPlainMode: isPlainMode,
-                    sortedProtectedRanges: protectedSnapshot,
-                    ghostVisibleLines: capturedGhostLines
+                    spans: capturedSpans,
+                    ghosts: capturedGhosts,
+                    projection: lookupProjection
                 )
             }.value
 
@@ -851,14 +1005,22 @@ public final class EditorStyler {
         text: String,
         scanRange: NSRange,
         isPlainMode: Bool,
-        sortedProtectedRanges: [NSRange],
-        ghostVisibleLines: Set<Int>
+        spans: [ScratchbufHighlightSpanDTO],
+        ghosts: [ScratchbufMathGhostDTO],
+        projection: VisibleProjection
     ) -> [DetectedLinkItem] {
         let matches = LockedDataDetectors.shared.matches(in: text, range: scanRange, isPlainMode: isPlainMode)
         guard !matches.isEmpty else { return [] }
 
         let ns = text as NSString
         let totalLen = ns.length
+        let sortedProtectedRanges = protectedRanges(
+            in: scanRange,
+            spans: spans,
+            projection: projection,
+            textNS: ns
+        )
+        var ghostVisibleLines: Set<Int>?
         var results: [DetectedLinkItem] = []
         results.reserveCapacity(matches.count)
 
@@ -880,11 +1042,27 @@ public final class EditorStyler {
                 let contentRange = EditorTextTransforms.strictLFLineContentRange(in: ns, lineRange: lineRange)
                 let lineStr = ns.substring(with: contentRange)
                 let relRange = NSRange(location: r.location - contentRange.location, length: r.length)
-                let lineIdx = ghostVisibleLines.isEmpty ? -1 : EditorTextTransforms.strictLFLineIndex(in: ns, at: r.location)
+                let resolvedGhostLines: Set<Int>
+                if let existing = ghostVisibleLines {
+                    resolvedGhostLines = existing
+                } else {
+                    var built = Set<Int>()
+                    if !ghosts.isEmpty {
+                        built.reserveCapacity(ghosts.count)
+                        for ghost in ghosts {
+                            if let visLine = projection.rawLineToVisibleLine(ghost.line) {
+                                built.insert(visLine)
+                            }
+                        }
+                    }
+                    ghostVisibleLines = built
+                    resolvedGhostLines = built
+                }
+                let lineIdx = resolvedGhostLines.isEmpty ? -1 : EditorTextTransforms.strictLFLineIndex(in: ns, at: r.location)
                 if Self.shouldSuppressPhoneMatch(
                     lineText: lineStr,
                     matchRangeInLine: relRange,
-                    hasActiveMathGhostOnLine: ghostVisibleLines.contains(lineIdx)
+                    hasActiveMathGhostOnLine: resolvedGhostLines.contains(lineIdx)
                 ) {
                     continue
                 }

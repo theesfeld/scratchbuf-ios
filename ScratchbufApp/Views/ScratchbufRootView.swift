@@ -27,6 +27,7 @@ public struct ScratchbufRootView: View {
     @Environment(\.colorSchemeContrast) private var systemContrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var activeSheet: ActiveRootSheet?
     @State private var queuedSheet: ActiveRootSheet?
@@ -38,7 +39,7 @@ public struct ScratchbufRootView: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showFileExporter = false
     @State private var exportFormat: ScratchbufExportFormat = .md
-    @State private var exportDocument = ScratchbufExportDocument(content: "")
+    @State private var exportDocument: ScratchbufExportDocument?
     @State private var presentedQuickLookURL: URL?
     @State private var pendingQuickLookURL: URL?
     @State private var stagingStatusMessage: String?
@@ -118,7 +119,7 @@ public struct ScratchbufRootView: View {
             // Forces clean SwiftUI layout propagation when Dynamic Type changes live.
         }
         .onChange(of: preferences.formatMode) { _, _ in
-            store.foldState.foldedHeadings.removeAll()
+            store.clearFoldedHeadings()
             store.reanalyze(preferences: preferences)
             store.publishKeychainSnapshot(preferences: preferences)
         }
@@ -224,10 +225,11 @@ public struct ScratchbufRootView: View {
         }
         .fileExporter(
             isPresented: $showFileExporter,
-            document: exportDocument,
-            contentType: exportFormat.contentType,
+            item: exportDocument,
+            contentTypes: [exportFormat.contentType],
             defaultFilename: exportFormat.defaultFilename
         ) { result in
+            exportDocument = nil
             switch result {
             case .success:
                 store.showToast("Exported \(exportFormat.defaultFilename)")
@@ -237,6 +239,8 @@ public struct ScratchbufRootView: View {
                     store.showToast(error.localizedDescription, isError: true)
                 }
             }
+        } onCancellation: {
+            exportDocument = nil
         }
         .alert(
             "Delete Attachment?",
@@ -335,13 +339,13 @@ public struct ScratchbufRootView: View {
             )
             .presentationDetents([.large])
             .presentationBackground(palette.bgCanvas)
-            .scratchbufTrailingSheet()
+            .scratchbufTrailingSheet(horizontalSizeClass: horizontalSizeClass)
 
         case .archives:
             ArchivesSheet(store: store, preferences: preferences, haptics: haptics, palette: palette)
                 .presentationDetents([.large])
                 .presentationBackground(palette.bgCanvas)
-                .scratchbufTrailingSheet()
+                .scratchbufTrailingSheet(horizontalSizeClass: horizontalSizeClass)
 
         case .headingJumper:
             HeadingJumperSheet(
@@ -353,7 +357,7 @@ public struct ScratchbufRootView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .presentationBackground(palette.bgCanvas)
-            .scratchbufTrailingSheet()
+            .scratchbufTrailingSheet(horizontalSizeClass: horizontalSizeClass)
 
         case .documentScanner:
             #if canImport(UIKit)
@@ -478,7 +482,7 @@ public struct ScratchbufRootView: View {
         let text = store.bufferText
         guard !text.isEmpty else { return }
         exportFormat = store.exportDefaultFormat(for: preferences)
-        exportDocument = ScratchbufExportDocument(content: text)
+        exportDocument = ScratchbufExportDocument(content: text, format: exportFormat)
         showFileExporter = true
     }
 

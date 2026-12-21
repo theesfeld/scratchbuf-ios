@@ -3,6 +3,18 @@
 All notable changes to `scratchbuf-ios` are documented here.  
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [1.2.1] - 2026-12-21
+
+### Changed
+- **Rust Core Performance (`opt-level = 3`, `O(1)` Math Accumulator & ASCII Fast-Path):** Switched release optimization from `"z"` to `3` (~2.2× faster analysis, ~6.3× faster `SBW1` wire encode), replaced `EvalState.records` with an `O(1)` running vertical accumulator for `sum=`/`total=`/`avg=`, added ASCII fast-paths and prefix-before-boundary checks in inline scanners, and eliminated transient heap churn in prose and unit conversion paths.
+- **120Hz Editor & Off-`@MainActor` Store/IPC Overhaul:** Eliminated pre-debounce full-buffer scans in `NSDataDetector`, gated VoiceOver line-index lookups, enabled incremental dirty-range styling for folded headings, removed redundant full-buffer `tv.text` copies and `applyAll` rebuilds, cached resolved editor/overlay fonts, upgraded fold reconciliation/lookups to `O(H+F)` with `@ObservationIgnored` `foldState` + structural `foldRevision`, and moved `SHA-256`, IPC mirror/snapshot publishing, and `NSFileCoordinator` IPC queue reads/deletes off `@MainActor`.
+- **Xcode 27 / iOS 27 SDK Compliance (`IPHONEOS_DEPLOYMENT_TARGET = 26.0`):** Updated `project.yml` to `xcodeVersion: "27.0"` and `screenshots.yml` to prefer `iOS-27` simulators while preserving full iOS 26.0 / iPadOS 26.0 backward compatibility.
+
+### Fixed
+- **iPadOS 27 Trailing Sheet Placement:** Passed parent `@Environment(\.horizontalSizeClass)` into `ScratchbufTrailingSheetModifier` so side-docked trailing sheets reliably activate on iPadOS 27 despite inner `.sheet` `.compact` overrides.
+- **iOS 27 Deprecated API Migrations:** Migrated `UITextViewDelegate` hooks to iOS 26.0+ multi-range `shouldChangeTextInRanges` / `editMenuForTextInRanges` and replaced deprecated `FileDocument` + singular `.fileExporter` with `Transferable` `ScratchbufExportDocument` and plural `contentTypes:`.
+- **Pathological Org `=` Scan & Launch/Autosave Churn:** Fixed the `O(L^2)` Org `=` verbatim/math collision scan, eliminated spurious 250ms autosave SwiftUI invalidations, deduplicated launch `resolveBookmarkAsync` calls, Quick Capture checks, and stale temp-file sweeps, and fast-pathed `syncedOrgProgressCookiesText` with a static regex.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added

@@ -74,11 +74,20 @@ final class EditorOverlayManager: NSObject {
     private var activeSummaryButtons: [Int: ExpandedHitButton] = [:]
     private var summaryPool: [ExpandedHitButton] = []
 
+    private struct GhostFontCacheKey: Equatable {
+        let fontSize: Double
+        let contentSizeCategory: UIContentSizeCategory
+    }
+
     private var previousGhostLines: Set<Int> = []
     private(set) var lastOverlayOffsetY: CGFloat = -.greatestFiniteMagnitude
     private var lastOverlayState: OverlayState?
     private(set) var lastOverlayGhostCaretLine: Int?
     private(set) var lastAccessibilityCaretLine: Int = -1
+    private var cachedGhostFontKey: GhostFontCacheKey?
+    private var cachedGhostFont: UIFont?
+    private var cachedSummaryFontCategory: UIContentSizeCategory?
+    private var cachedSummaryFont: UIFont?
 
     // Dismissed ghosts tracked by (line, anchorUtf16) -> raw line text at dismissal time
     private var dismissedGhosts: [GhostKey: String] = [:]
@@ -126,13 +135,53 @@ final class EditorOverlayManager: NSObject {
         callbacks.onAccessibilityStatusChanged()
     }
 
+    func invalidateFontCache() {
+        cachedGhostFontKey = nil
+        cachedGhostFont = nil
+        cachedSummaryFontCategory = nil
+        cachedSummaryFont = nil
+    }
+
+    private func resolvedGhostFont(fontSize: Double, contentSizeCategory: UIContentSizeCategory) -> UIFont {
+        let key = GhostFontCacheKey(fontSize: fontSize, contentSizeCategory: contentSizeCategory)
+        if key == cachedGhostFontKey, let font = cachedGhostFont {
+            return font
+        }
+        let rawGhostFont = UIFont.monospacedDigitSystemFont(ofSize: CGFloat(fontSize) * 0.92, weight: .semibold)
+        let font = UIFontMetrics(forTextStyle: .body).scaledFont(for: rawGhostFont)
+        cachedGhostFontKey = key
+        cachedGhostFont = font
+        return font
+    }
+
+    private func resolvedSummaryFont(contentSizeCategory: UIContentSizeCategory) -> UIFont {
+        if contentSizeCategory == cachedSummaryFontCategory, let font = cachedSummaryFont {
+            return font
+        }
+        let font = UIFontMetrics(forTextStyle: .caption2).scaledFont(
+            for: .monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+            maximumPointSize: 16
+        )
+        cachedSummaryFontCategory = contentSizeCategory
+        cachedSummaryFont = font
+        return font
+    }
+
     // MARK: - Dismissed Ghost Tracking
+
+    private static func lineTextAtAnchor(in ns: NSString, anchorUtf16: Int) -> String? {
+        guard anchorUtf16 >= 0, anchorUtf16 <= ns.length else { return nil }
+        let lineRange = EditorTextTransforms.strictLFLineRange(in: ns, at: anchorUtf16)
+        let contentRange = EditorTextTransforms.strictLFLineContentRange(in: ns, lineRange: lineRange)
+        return ns.substring(with: contentRange)
+    }
 
     func pruneChangedDismissedGhosts(rawText: String) {
         guard !dismissedGhosts.isEmpty else { return }
+        let ns = rawText as NSString
         var toRemove: [GhostKey] = []
         for (key, savedLineText) in dismissedGhosts {
-            if EditorTextTransforms.strictLFLineText(in: rawText, lineIndex: key.line) != savedLineText {
+            if Self.lineTextAtAnchor(in: ns, anchorUtf16: key.anchorUtf16) != savedLineText {
                 toRemove.append(key)
             }
         }
@@ -142,14 +191,15 @@ final class EditorOverlayManager: NSObject {
     }
 
     func isGhostDismissed(_ ghost: ScratchbufMathGhostDTO, rawText: String) -> Bool {
+        guard !dismissedGhosts.isEmpty else { return false }
         let key = GhostKey(line: ghost.line, anchorUtf16: ghost.utf16Offset)
         guard let savedLine = dismissedGhosts[key] else { return false }
-        return EditorTextTransforms.strictLFLineText(in: rawText, lineIndex: ghost.line) == savedLine
+        return Self.lineTextAtAnchor(in: rawText as NSString, anchorUtf16: key.anchorUtf16) == savedLine
     }
 
     func dismissGhost(_ ghost: ScratchbufMathGhostDTO, rawText: String) {
         let key = GhostKey(line: ghost.line, anchorUtf16: ghost.utf16Offset)
-        dismissedGhosts[key] = EditorTextTransforms.strictLFLineText(in: rawText, lineIndex: ghost.line) ?? ""
+        dismissedGhosts[key] = Self.lineTextAtAnchor(in: rawText as NSString, anchorUtf16: key.anchorUtf16) ?? ""
     }
 
     func clearDismissedGhost(_ ghost: ScratchbufMathGhostDTO) {
@@ -226,16 +276,15 @@ final class EditorOverlayManager: NSObject {
             ? (unobscuredRight - 12)
             : min(unobscuredRight - 8, tv.bounds.width - tv.textContainerInset.right - 4)
         let allowMotion = !UIAccessibility.isReduceMotionEnabled
-        let visNS = (tv.text ?? "") as NSString
+        let contentSizeCategory = tv.traitCollection.preferredContentSizeCategory
 
         // 1. Render Amber Inline '=' Ghost Math Pills (Viewport UTF-16 Culled)
         var nextActiveGhosts: [GhostKey: GhostPillButton] = [:]
         var currentGhostLines = Set<Int>()
 
         if preferences.ghostMathEnabled && !store.analysis.ghosts.isEmpty {
-            let rawGhostFont = UIFont.monospacedDigitSystemFont(ofSize: CGFloat(preferences.fontSize) * 0.92, weight: .semibold)
-            let ghostFont = UIFontMetrics(forTextStyle: .body).scaledFont(for: rawGhostFont)
-            let paletteKey = "\(preferences.themeID.rawValue)|\(palette.isDark)|\(palette.isHighContrast)|\(preferences.oledBlack)|\(preferences.fontSize)"
+            let ghostFont = resolvedGhostFont(fontSize: preferences.fontSize, contentSizeCategory: contentSizeCategory)
+            let paletteKey = "\(preferences.themeID.rawValue)|\(palette.isDark)|\(palette.isHighContrast)|\(preferences.oledBlack)|\(preferences.fontSize)|\(contentSizeCategory.rawValue)"
 
             for ghost in store.analysis.ghosts {
                 if isGhostDismissed(ghost, rawText: rawText) { continue }
@@ -284,7 +333,6 @@ final class EditorOverlayManager: NSObject {
                     pillW: pillW,
                     pillH: pillH,
                     visOffset: visOffset,
-                    visNS: visNS,
                     in: tv,
                     minLeft: minLeft,
                     maxRight: maxRight
@@ -323,11 +371,8 @@ final class EditorOverlayManager: NSObject {
         let foldingEnabled = preferences.headingFoldingEnabled && preferences.formatMode != .none
         if foldingEnabled && !store.analysis.headings.isEmpty {
             let gutterCenterX = max(unobscuredLeft + 22, tv.textContainerInset.left - 22)
-            let summaryFont = UIFontMetrics(forTextStyle: .caption2).scaledFont(
-                for: .monospacedDigitSystemFont(ofSize: 11, weight: .regular),
-                maximumPointSize: 16
-            )
-            let themeKey = "\(preferences.themeID.rawValue)|\(palette.isDark)|\(palette.isHighContrast)|\(preferences.oledBlack)"
+            let summaryFont = resolvedSummaryFont(contentSizeCategory: contentSizeCategory)
+            let themeKey = "\(preferences.themeID.rawValue)|\(palette.isDark)|\(palette.isHighContrast)|\(preferences.oledBlack)|\(contentSizeCategory.rawValue)"
 
             for heading in store.analysis.headings where heading.subtreeUtf16Len > 0 {
                 guard let visLineStart = projection.rawToVisible(heading.lineUtf16Start, isEndBound: false) else { continue }
@@ -420,7 +465,6 @@ final class EditorOverlayManager: NSObject {
         pillW: CGFloat,
         pillH: CGFloat,
         visOffset: Int,
-        visNS: NSString,
         in tv: ScratchUITextView,
         minLeft: CGFloat,
         maxRight: CGFloat
@@ -431,6 +475,7 @@ final class EditorOverlayManager: NSObject {
             return (frame, false)
         }
 
+        let visNS = tv.textStorage.string as NSString
         let alignedX = max(minLeft, maxRight - pillW)
         let currentLineRange = EditorTextTransforms.strictLFLineRange(in: visNS, at: visOffset)
         let nextLineStart = currentLineRange.location + currentLineRange.length
@@ -769,14 +814,14 @@ extension ScratchEditorView.Coordinator {
     }
 
     func clampedVisibleSelection(in tv: ScratchUITextView) -> NSRange {
-        let maxLen = (tv.text as NSString).length
+        let maxLen = tv.textStorage.length
         guard tv.selectedRange.location != NSNotFound else { return NSRange(location: maxLen, length: 0) }
         let loc = min(max(0, tv.selectedRange.location), maxLen)
         return NSRange(location: loc, length: min(max(0, tv.selectedRange.length), maxLen - loc))
     }
 
     func resolvedInsertionVisibleRange(dropVisibleOffset: Int?, in tv: ScratchUITextView) -> NSRange {
-        let maxLen = (tv.text as NSString).length
+        let maxLen = tv.textStorage.length
         if let dropVisibleOffset { return NSRange(location: min(max(0, dropVisibleOffset), maxLen), length: 0) }
         if (tv.isFirstResponder || tv.selectedTextRange != nil), tv.selectedRange.location != NSNotFound, tv.selectedRange.location <= maxLen {
             return clampedVisibleSelection(in: tv)
@@ -787,7 +832,7 @@ extension ScratchEditorView.Coordinator {
     func handleFirstValidLayout(in tv: ScratchUITextView) {
         guard !hasCompletedInitialLayoutRestore else { return }
         hasCompletedInitialLayoutRestore = true
-        let maxLen = (tv.text as NSString).length
+        let maxLen = tv.textStorage.length
 
         if let launchScroll = pendingLaunchScrollRequest {
             pendingLaunchScrollRequest = nil
@@ -830,7 +875,8 @@ extension ScratchEditorView.Coordinator {
     }
 
     func handleCursorNavigationOnly(in tv: ScratchUITextView, didJumpBottom: Bool, focusKeyboard: Bool, requestedRawCaret: Int?, shouldScroll: Bool) {
-        let maxLen = (tv.text as NSString).length
+        guard didJumpBottom || requestedRawCaret != nil else { return }
+        let maxLen = tv.textStorage.length
         if didJumpBottom {
             let endRange = NSRange(location: maxLen, length: 0)
             setProgrammaticSelection(endRange, in: tv)
@@ -868,7 +914,7 @@ extension ScratchEditorView.Coordinator {
             let rawRange = self.projection.visibleToRawRange(self.resolvedInsertionVisibleRange(dropVisibleOffset: nil, in: tv))
             let targetRawCaret = rawRange.location + (snippet.text as NSString).length
             self.replaceRawRangeUndoably(rawRange, with: snippet.text, targetRawCaret: targetRawCaret, in: tv)
-            let updatedMax = (tv.text as NSString).length
+            let updatedMax = tv.textStorage.length
             let visLoc = self.mapRawToVisibleCaret(targetRawCaret, fallbackLength: updatedMax)
             EditorOverlayManager.scrollToRangeCleanly(NSRange(location: visLoc, length: 0), in: tv, toBottom: visLoc >= updatedMax)
             self.store.consumePendingInsertSnippet(id: snippet.id)

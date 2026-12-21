@@ -45,16 +45,21 @@ pub fn contains_url_scheme(s: &str) -> bool {
     if bytes.len() < 7 {
         return false;
     }
-    for i in 0..bytes.len() {
-        let b = bytes[i];
-        if (matches!(b, b'h' | b'H')
-            && (starts_with_ignore_ascii_case(&s[i..], "http://")
-                || starts_with_ignore_ascii_case(&s[i..], "https://")))
-            || (matches!(b, b'm' | b'M') && starts_with_ignore_ascii_case(&s[i..], "mailto:"))
-            || (matches!(b, b'f' | b'F') && starts_with_ignore_ascii_case(&s[i..], "file://"))
+    let mut pos = 0usize;
+    while let Some(rel) = bytes[pos..].iter().position(|&b| b == b':') {
+        let colon = pos + rel;
+        if bytes.get(colon + 1..colon + 3) == Some(b"//")
+            && ((colon >= 4
+                && (bytes[colon - 4..colon].eq_ignore_ascii_case(b"http")
+                    || bytes[colon - 4..colon].eq_ignore_ascii_case(b"file")))
+                || (colon >= 5 && bytes[colon - 5..colon].eq_ignore_ascii_case(b"https")))
         {
             return true;
         }
+        if colon >= 6 && bytes[colon - 6..colon].eq_ignore_ascii_case(b"mailto") {
+            return true;
+        }
+        pos = colon + 1;
     }
     false
 }
@@ -64,6 +69,11 @@ pub fn contains_url_scheme(s: &str) -> bool {
 pub fn is_url_pre_boundary(s: &str, byte_idx: usize) -> bool {
     if byte_idx == 0 {
         return true;
+    }
+    if let Some(&prev_b) = s.as_bytes().get(byte_idx - 1)
+        && prev_b < 0x80
+    {
+        return !prev_b.is_ascii_alphanumeric();
     }
     s[..byte_idx]
         .chars()
@@ -75,36 +85,47 @@ pub fn is_url_pre_boundary(s: &str, byte_idx: usize) -> bool {
 /// Stops at ANY Unicode whitespace (including NBSP `\u{00A0}`), balances parens,
 /// trims trailing sentence punctuation, and rejects empty hosts (`https://`).
 pub fn scan_bare_url_end(s: &str, start: usize) -> Option<usize> {
-    if !is_url_pre_boundary(s, start) {
-        return None;
-    }
-    let rest = &s[start..];
-    let scheme_len = if rest.starts_with("https://") {
+    let bytes = s.as_bytes();
+    let tail = bytes.get(start..)?;
+    let scheme_len = if tail.starts_with(b"https://") {
         8usize
-    } else if rest.starts_with("http://") {
+    } else if tail.starts_with(b"http://") {
         7usize
     } else {
         return None;
     };
+    if !is_url_pre_boundary(s, start) {
+        return None;
+    }
 
-    let bytes = s.as_bytes();
     let mut end = start + scheme_len;
     let mut paren_depth: usize = 0;
 
     while end < bytes.len() {
-        let ch = s[end..].chars().next()?;
-        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '[' | ']') {
-            break;
-        }
-        if ch == '(' {
-            paren_depth += 1;
-        } else if ch == ')' {
-            if paren_depth == 0 {
+        let b = bytes[end];
+        if b < 0x80 {
+            if b.is_ascii_whitespace()
+                || b == 0x0B
+                || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'[' | b']')
+            {
                 break;
             }
-            paren_depth -= 1;
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            end += 1;
+        } else {
+            let ch = s[end..].chars().next()?;
+            if ch.is_whitespace() {
+                break;
+            }
+            end += ch.len_utf8();
         }
-        end += ch.len_utf8();
     }
 
     let host_start = start + scheme_len;

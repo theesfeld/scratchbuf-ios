@@ -111,10 +111,28 @@ public enum ScratchbufCodec: Sendable {
         rfc3339Formatters.date(from: value)
     }
 
-    /// Lowercase 64-char hex SHA-256 over canonical UTF-8 bytes.
+    /// Lowercase 64-char hex SHA-256 over canonical UTF-8 bytes without allocating a full-buffer `Data` copy.
     public static func sha256Hex(_ text: String) -> String {
-        let digest = SHA256.hash(data: Data(text.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        var hasher = SHA256()
+        let hashedContiguously = text.utf8.withContiguousStorageIfAvailable { buffer -> Bool in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+            return true
+        } ?? false
+        if !hashedContiguously {
+            var utf8Text = text
+            utf8Text.withUTF8 { buffer in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+            }
+        }
+        let digest = hasher.finalize()
+        let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(64)
+        for byte in digest {
+            out.append(hexDigits[Int(byte >> 4)])
+            out.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     /// Deterministic lowercase 16-char hex FNV-1a 64-bit hash over UTF-8 bytes.
@@ -252,8 +270,9 @@ public enum ScratchbufCodec: Sendable {
 
     /// Truncate string cleanly on a UTF-8 scalar boundary.
     public static func truncateUTF8(_ text: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        guard text.utf8.count > maxBytes else { return text }
         let data = Data(text.utf8)
-        guard data.count > maxBytes else { return text }
         var end = maxBytes
         while end > 0 && (data[end] & 0xC0) == 0x80 {
             end -= 1

@@ -64,6 +64,61 @@ private final class BackgroundTaskToken: @unchecked Sendable {
 }
 #endif
 
+/// Thread-safe state tracking the last IPC snapshot fingerprint and full-buffer mirror revision
+/// published off `@MainActor` on `documentIO.localActor`.
+private final class IPCPublishState: Sendable {
+    private struct State: Sendable {
+        var lastPublishedSnapshotFingerprint: String?
+        var lastPublishedMirrorRevision: Int64 = -1
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    func snapshotFingerprint() -> String? {
+        lock.withLock { $0.lastPublishedSnapshotFingerprint }
+    }
+
+    func setSnapshotFingerprint(_ fingerprint: String) {
+        lock.withLock { $0.lastPublishedSnapshotFingerprint = fingerprint }
+    }
+
+    func mirrorRevision() -> Int64 {
+        lock.withLock { $0.lastPublishedMirrorRevision }
+    }
+
+    func setMirrorRevision(_ revision: Int64) {
+        lock.withLock { $0.lastPublishedMirrorRevision = revision }
+    }
+}
+
+private struct LocalPersistResult: Sendable {
+    let writeError: (any Error)?
+    let didWriteSnapshot: Bool
+}
+
+private struct ResolvedStagedAttachment: Sendable {
+    let item: PendingAttachmentItem
+    let stagedURL: URL?
+}
+
+/// Snapshot of pending App Group IPC queues collected off `@MainActor`.
+private struct PendingIPCBatch: Sendable {
+    let initialDrainedAppendIDs: [String]?
+    let toggles: [PendingCheckboxToggle]
+    let archiveAndClear: PendingArchiveAndClearCommand?
+    let appends: [PendingAppendItem]
+    let attachments: [PendingAttachmentItem]
+    let quickCaptureRequested: Bool
+
+    var hasAnyWork: Bool {
+        !toggles.isEmpty
+            || archiveAndClear != nil
+            || !appends.isEmpty
+            || !attachments.isEmpty
+            || quickCaptureRequested
+    }
+}
+
 /// Single-source-of-truth `@Observable` store for the immortal `*scratch*` buffer.
 @Observable
 @MainActor
@@ -71,7 +126,15 @@ public final class ScratchbufStore {
     public var bufferText: String
     public var analysis: ScratchbufAnalysisDTO = .empty
     public var archiveStore: ScratchbufArchiveStoreDocument
-    public var foldState: ScratchbufFoldStateDocument
+    @ObservationIgnored public var foldState: ScratchbufFoldStateDocument {
+        didSet {
+            guard !suppressFoldDidSet else { return }
+            syncFoldCacheAndRevisionIfNeeded(previous: oldValue.foldedHeadings)
+        }
+    }
+    /// Monotonically incremented ONLY when `foldState.foldedHeadings` structurally changes.
+    /// Cursor/scroll/timestamp autosaves never bump `foldRevision` or invalidate SwiftUI views.
+    public private(set) var foldRevision: Int64 = 0
     public var syncState: ScratchbufSyncStateDocument
     public var lastSyncedAt: Date?
     public var toast: ScratchbufToastMessage?
@@ -80,6 +143,7 @@ public final class ScratchbufStore {
     /// Cheap `@Observable` edge properties so `ScratchbufRootView.body` never observes raw `bufferText` per keystroke.
     public private(set) var hasBufferText: Bool
     public private(set) var hasFoldableHeadings: Bool = false
+    public private(set) var hasFoldedHeadings: Bool = false
     public private(set) var isAnyHeadingExpanded: Bool = false
     public private(set) var bufferStatsSummary: String = "0 lines · 0 words"
     public private(set) var headingsForJump: [ScratchbufOrgHeadingDTO] = []
@@ -133,12 +197,19 @@ public final class ScratchbufStore {
     public private(set) var bufferRevision: Int64 = 1
 
     @ObservationIgnored private var lastReconciledRevision: Int64 = -1
+    @ObservationIgnored private var lastAnalyzedRevision: Int64 = -1
+    @ObservationIgnored private var lastAnalyzedOrgMode: Bool = false
+    @ObservationIgnored private var foldedHeadingByLine: [Int: FoldedHeadingEntry] = [:]
+    @ObservationIgnored private var suppressFoldDidSet: Bool = false
     @ObservationIgnored private var cachedContentSHARevision: Int64 = -1
     @ObservationIgnored private var cachedContentSHA256: String = ""
     @ObservationIgnored private var lastBufferModifiedAt: String?
     @ObservationIgnored private var lastDrainedAppendIDs: [String] = []
-    @ObservationIgnored private var lastPublishedSnapshotFingerprint: String?
-    @ObservationIgnored private var lastPublishedMirrorSHA256: String?
+    @ObservationIgnored private var hasLoadedInitialDrainedAppendIDs: Bool = false
+    @ObservationIgnored private let ipcPublishState = IPCPublishState()
+    @ObservationIgnored private var ipcDrainTask: Task<Int, Never>?
+    @ObservationIgnored private var ipcDrainNeedsRerun: Bool = false
+    @ObservationIgnored private var ipcDrainRerunPreferences: ScratchbufPreferences?
 
     @ObservationIgnored private var undoClearBufferBackup: String?
     @ObservationIgnored private var undoClearCursorBackup: Int = 0
@@ -177,6 +248,10 @@ public final class ScratchbufStore {
     @ObservationIgnored private var ipcObserverPreferences: ScratchbufPreferences?
 
     private static let maxDeepLinkAppendBytes = 8_192
+    private static let orgProgressCookieRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "(?<!\\[)\\[(?:\\d*/\\d*|\\d*%)\\](?!\\])",
+        options: []
+    )
 
     public init(
         bridge: ScratchbufBridge = ScratchbufBridge(),
@@ -196,6 +271,7 @@ public final class ScratchbufStore {
 
         let loadedFold = documentIO.loadFoldState()
         self.foldState = loadedFold
+        self.hasFoldedHeadings = !loadedFold.foldedHeadings.isEmpty
         self.liveCursorUTF16 = loadedFold.cursorUtf16Location
         self.liveCursorUtf16Length = loadedFold.cursorUtf16Length
         self.liveScrollOffsetY = loadedFold.scrollContentOffsetY
@@ -204,14 +280,12 @@ public final class ScratchbufStore {
         self.syncState = loadedSync
         self.lastSyncedAt = loadedSync.lastSyncedAt.flatMap { ScratchbufCodec.parseRFC3339($0) }
 
-        if let snap = ScratchbufIPCStore.loadSnapshot() {
-            self.lastDrainedAppendIDs = snap.lastDrainedAppendIDs
-        }
-
         var warnings: [ScratchbufQuarantinedFileWarning] = []
         if let w = bufferLoad.warning { warnings.append(w) }
         if let w = archivesLoad.warning { warnings.append(w) }
         self.startupQuarantineWarnings = warnings
+
+        self.rebuildFoldedHeadingLookup()
 
         if let firstWarning = warnings.first {
             showToast(
@@ -322,6 +396,8 @@ public final class ScratchbufStore {
             ghostMathEnabled: preferences.ghostMathEnabled
         )
         analysis = bridge.analyze(text: bufferText, options: opts)
+        lastAnalyzedRevision = bufferRevision
+        lastAnalyzedOrgMode = preferences.orgModeEnabled
         reconcileFoldStateIfNeeded()
         refreshDerivedEdgeProperties(preferences: preferences)
     }
@@ -379,33 +455,16 @@ public final class ScratchbufStore {
         pushRemote: Bool,
         immediateSpotlight: Bool
     ) {
-        commitLiveScrollAndCursorToFoldState()
-        foldState.updatedAt = ScratchbufCodec.rfc3339UTC()
-
         let textSnapshot = bufferText
-        let foldSnapshot = foldState
-        let contentSHA = currentContentSHA256()
+        let revision = bufferRevision
+        let foldSnapshot = makeFoldStateSnapshotForPersistence()
         let lineCount = analysis.stats.lines
         let themeID = preferences.themeID
         let oledBlack = preferences.oledBlack
         let drainedIDs = lastDrainedAppendIDs
         let spotlightEnabled = preferences.spotlightIndexingEnabled
         let io = documentIO
-
-        let (snapshotToWrite, snapshotFingerprint) = buildIPCSnapshotIfDirty(
-            text: textSnapshot,
-            totalLineCount: lineCount,
-            themeID: themeID,
-            oledBlack: oledBlack,
-            lastDrainedAppendIDs: drainedIDs
-        )
-        let shouldWriteMirror = (lastPublishedMirrorSHA256 != contentSHA)
-        if let fp = snapshotFingerprint {
-            lastPublishedSnapshotFingerprint = fp
-        }
-        if shouldWriteMirror {
-            lastPublishedMirrorSHA256 = contentSHA
-        }
+        let publishState = ipcPublishState
 
         #if canImport(UIKit)
         let bgToken: BackgroundTaskToken? = reloadWidgets
@@ -413,30 +472,35 @@ public final class ScratchbufStore {
             : nil
         #endif
 
+        let previousPersist = latestLocalPersistTask
         latestLocalPersistTask = Task { @MainActor [weak self] in
             #if canImport(UIKit)
             defer { bgToken?.end() }
             #endif
-            let writeError: Error? = await io.localActor.perform {
-                var capturedError: Error?
+            _ = await previousPersist?.value
+            let persistResult: LocalPersistResult = await io.localActor.perform {
+                var capturedError: (any Error)?
                 do {
                     try io.saveBuffer(textSnapshot)
                 } catch {
                     capturedError = error
                 }
                 io.saveFoldState(foldSnapshot)
-                if shouldWriteMirror {
-                    _ = ScratchbufIPCStore.saveFullBufferMirror(textSnapshot)
-                }
-                if let snap = snapshotToWrite {
-                    _ = ScratchbufIPCStore.saveSnapshot(snap)
-                }
-                return capturedError
+                let wroteSnapshot = Self.publishIPCMirrorAndSnapshot(
+                    text: textSnapshot,
+                    bufferRevision: revision,
+                    totalLineCount: lineCount,
+                    themeID: themeID,
+                    oledBlack: oledBlack,
+                    lastDrainedAppendIDs: drainedIDs,
+                    publishState: publishState
+                )
+                return LocalPersistResult(writeError: capturedError, didWriteSnapshot: wroteSnapshot)
             }
-            if let writeError, let self {
+            if let writeError = persistResult.writeError, let self {
                 self.showToast(writeError.localizedDescription, isError: true)
             }
-            if reloadWidgets && snapshotToWrite != nil {
+            if reloadWidgets && persistResult.didWriteSnapshot {
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
                 #endif
@@ -456,6 +520,55 @@ public final class ScratchbufStore {
 
     // MARK: - Unified Heading Folding (Org `*` & Markdown `#`) & Progress Cookies (F7.3)
 
+    private struct HeadingReconcileKey: Hashable {
+        let fingerprint: String
+        let level: Int
+    }
+
+    private static func foldedHeadingsStructurallyEqual(
+        _ lhs: [FoldedHeadingEntry],
+        _ rhs: [FoldedHeadingEntry]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for index in lhs.indices {
+            let a = lhs[index]
+            let b = rhs[index]
+            if a.lineIndex != b.lineIndex
+                || a.headingLevel != b.headingLevel
+                || a.headingFingerprint != b.headingFingerprint
+                || a.foldVisibility != b.foldVisibility {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func rebuildFoldedHeadingLookup() {
+        foldedHeadingByLine.removeAll(keepingCapacity: true)
+        if foldedHeadingByLine.capacity < foldState.foldedHeadings.count {
+            foldedHeadingByLine.reserveCapacity(foldState.foldedHeadings.count)
+        }
+        for entry in foldState.foldedHeadings where foldedHeadingByLine[entry.lineIndex] == nil {
+            foldedHeadingByLine[entry.lineIndex] = entry
+        }
+    }
+
+    private func syncFoldCacheAndRevisionIfNeeded(previous: [FoldedHeadingEntry]) {
+        let current = foldState.foldedHeadings
+        guard !Self.foldedHeadingsStructurallyEqual(previous, current) else { return }
+        rebuildFoldedHeadingLookup()
+        let hasFolded = !current.isEmpty
+        if hasFoldedHeadings != hasFolded {
+            hasFoldedHeadings = hasFolded
+        }
+        foldRevision &+= 1
+    }
+
+    public func clearFoldedHeadings() {
+        guard !foldState.foldedHeadings.isEmpty else { return }
+        foldState.foldedHeadings.removeAll()
+    }
+
     public func isFoldingEnabled(preferences: ScratchbufPreferences) -> Bool {
         preferences.formatMode != .none && preferences.headingFoldingEnabled
     }
@@ -465,19 +578,21 @@ public final class ScratchbufStore {
             preferences.headingFoldingEnabled = enabled
         }
         if !enabled {
-            foldState.foldedHeadings.removeAll()
-            persistFoldStateOffMainActor()
+            let hadFolds = !foldState.foldedHeadings.isEmpty
+            clearFoldedHeadings()
+            if hadFolds {
+                persistFoldStateOffMainActor()
+            }
         }
         refreshDerivedEdgeProperties(preferences: preferences)
     }
 
     public func foldVisibility(for heading: ScratchbufOrgHeadingDTO) -> OrgFoldVisibility {
-        if let entry = foldState.foldedHeadings.first(where: {
-            $0.lineIndex == heading.line && $0.headingFingerprint == heading.headingFingerprint
-        }) {
-            return entry.foldVisibility
+        guard let entry = foldedHeadingByLine[heading.line],
+              entry.headingFingerprint == heading.headingFingerprint else {
+            return .expanded
         }
-        return .expanded
+        return entry.foldVisibility
     }
 
     public func cycleFold(for heading: ScratchbufOrgHeadingDTO, preferences: ScratchbufPreferences) {
@@ -510,11 +625,12 @@ public final class ScratchbufStore {
         for heading: ScratchbufOrgHeadingDTO,
         preferences: ScratchbufPreferences
     ) {
-        foldState.foldedHeadings.removeAll {
+        var updated = foldState.foldedHeadings
+        updated.removeAll {
             $0.lineIndex == heading.line && $0.headingFingerprint == heading.headingFingerprint
         }
         if visibility != .expanded {
-            foldState.foldedHeadings.append(
+            updated.append(
                 FoldedHeadingEntry(
                     lineIndex: heading.line,
                     headingLevel: heading.level,
@@ -524,6 +640,7 @@ public final class ScratchbufStore {
                 )
             )
         }
+        foldState.foldedHeadings = updated
         refreshDerivedEdgeProperties(preferences: preferences)
         persistFoldStateOffMainActor()
     }
@@ -533,21 +650,25 @@ public final class ScratchbufStore {
         guard isFoldingEnabled(preferences: preferences) else { return }
         if visibility == .expanded {
             guard !foldState.foldedHeadings.isEmpty else { return }
-            foldState.foldedHeadings.removeAll()
+            clearFoldedHeadings()
             refreshDerivedEdgeProperties(preferences: preferences)
             persistFoldStateOffMainActor()
             return
         }
-        let foldable = analysis.headings.filter { $0.subtreeUtf16Len > 0 }
-        guard !foldable.isEmpty else { return }
-        let minLevel = foldable.map(\.level).min() ?? 1
+        var minLevel = Int.max
+        for heading in analysis.headings where heading.subtreeUtf16Len > 0 {
+            if heading.level < minLevel {
+                minLevel = heading.level
+            }
+        }
+        guard minLevel != Int.max else { return }
         let now = ScratchbufCodec.rfc3339UTC()
-        foldState.foldedHeadings.removeAll()
-        for heading in foldable where heading.level == minLevel {
+        var updated: [FoldedHeadingEntry] = []
+        for heading in analysis.headings where heading.subtreeUtf16Len > 0 && heading.level == minLevel {
             let effectiveVis: OrgFoldVisibility = (visibility == .children && heading.childCount == 0)
                 ? .folded
                 : visibility
-            foldState.foldedHeadings.append(
+            updated.append(
                 FoldedHeadingEntry(
                     lineIndex: heading.line,
                     headingLevel: heading.level,
@@ -557,6 +678,7 @@ public final class ScratchbufStore {
                 )
             )
         }
+        foldState.foldedHeadings = updated
         refreshDerivedEdgeProperties(preferences: preferences)
         persistFoldStateOffMainActor()
     }
@@ -581,7 +703,10 @@ public final class ScratchbufStore {
 
     /// Compute the set of hidden 0-based line indices for both Org `*` and Markdown `#` headings.
     public func hiddenHeadingLines(preferences: ScratchbufPreferences) -> Set<Int> {
-        guard isFoldingEnabled(preferences: preferences) else { return [] }
+        guard isFoldingEnabled(preferences: preferences),
+              !foldState.foldedHeadings.isEmpty else {
+            return []
+        }
         var hidden = Set<Int>()
         for heading in analysis.headings {
             let vis = foldVisibility(for: heading)
@@ -612,6 +737,34 @@ public final class ScratchbufStore {
         preferences: ScratchbufPreferences
     ) -> String {
         guard !rawText.isEmpty, preferences.orgModeEnabled else { return rawText }
+        guard let cookieRegex = Self.orgProgressCookieRegex else { return rawText }
+
+        // Fast-path when cached analysis already reflects `bufferText` right before an equal-length
+        // checkbox toggle: skip the full-buffer Rust `bridge.analyze()` pass when no Org heading
+        // has checkboxes (`totalBoxes > 0`) or a progress cookie on its heading line.
+        if lastAnalyzedRevision == bufferRevision,
+           lastAnalyzedOrgMode,
+           !bufferText.isEmpty,
+           rawText.utf8.count == bufferText.utf8.count {
+            let nsCandidate = rawText as NSString
+            var hasEligibleHeadingCookie = false
+            for heading in analysis.headings where heading.kind == .org && heading.totalBoxes > 0 {
+                guard heading.lineUtf16Start >= 0,
+                      heading.lineUtf16Len > 0,
+                      heading.lineUtf16Start + heading.lineUtf16Len <= nsCandidate.length else {
+                    continue
+                }
+                let lineRange = NSRange(location: heading.lineUtf16Start, length: heading.lineUtf16Len)
+                if cookieRegex.firstMatch(in: rawText, options: [], range: lineRange) != nil {
+                    hasEligibleHeadingCookie = true
+                    break
+                }
+            }
+            if !hasEligibleHeadingCookie {
+                return rawText
+            }
+        }
+
         let opts = ScratchbufAnalyzeOptionsDTO(
             markdownEnabled: preferences.markdownEnabled,
             orgModeEnabled: preferences.orgModeEnabled,
@@ -619,13 +772,6 @@ public final class ScratchbufStore {
         )
         let fresh = bridge.analyze(text: rawText, options: opts)
         guard fresh.error == nil else { return rawText }
-
-        guard let cookieRegex = try? NSRegularExpression(
-            pattern: "(?<!\\[)\\[(?:\\d*/\\d*|\\d*%)\\](?!\\])",
-            options: []
-        ) else {
-            return rawText
-        }
 
         let ns = rawText as NSString
         var replacements: [(range: NSRange, value: String)] = []
@@ -664,16 +810,44 @@ public final class ScratchbufStore {
     private func reconcileFoldStateIfNeeded() {
         guard !foldState.foldedHeadings.isEmpty, lastReconciledRevision != bufferRevision else { return }
         lastReconciledRevision = bufferRevision
-        let now = ScratchbufCodec.rfc3339UTC()
+
+        // Group headings by (fingerprint, level) in document order -> O(H + F).
+        var headingsByKey: [HeadingReconcileKey: [ScratchbufOrgHeadingDTO]] = [:]
+        headingsByKey.reserveCapacity(analysis.headings.count)
+        for heading in analysis.headings {
+            let key = HeadingReconcileKey(fingerprint: heading.headingFingerprint, level: heading.level)
+            headingsByKey[key, default: []].append(heading)
+        }
+
+        var nextIndexByKey: [HeadingReconcileKey: Int] = [:]
+        nextIndexByKey.reserveCapacity(headingsByKey.count)
+
+        let existing = foldState.foldedHeadings
         var rebound: [FoldedHeadingEntry] = []
-        var claimedLines = Set<Int>()
-        for entry in foldState.foldedHeadings {
-            if let match = analysis.headings.first(where: {
-                !claimedLines.contains($0.line)
-                    && $0.headingFingerprint == entry.headingFingerprint
-                    && $0.level == entry.headingLevel
-            }) {
-                claimedLines.insert(match.line)
+        rebound.reserveCapacity(existing.count)
+        var structurallyChanged = false
+        var timestamp: String?
+
+        for (idx, entry) in existing.enumerated() {
+            let key = HeadingReconcileKey(fingerprint: entry.headingFingerprint, level: entry.headingLevel)
+            guard let candidates = headingsByKey[key] else {
+                structurallyChanged = true
+                continue
+            }
+            let cursor = nextIndexByKey[key] ?? 0
+            guard cursor < candidates.count else {
+                structurallyChanged = true
+                continue
+            }
+            let match = candidates[cursor]
+            nextIndexByKey[key] = cursor + 1
+
+            if match.line == entry.lineIndex && !structurallyChanged && idx == rebound.count {
+                rebound.append(entry)
+            } else {
+                structurallyChanged = true
+                let now = timestamp ?? ScratchbufCodec.rfc3339UTC()
+                timestamp = now
                 rebound.append(
                     FoldedHeadingEntry(
                         lineIndex: match.line,
@@ -685,7 +859,10 @@ public final class ScratchbufStore {
                 )
             }
         }
-        foldState.foldedHeadings = rebound
+
+        if structurallyChanged || rebound.count != existing.count {
+            foldState.foldedHeadings = rebound
+        }
     }
 
     public func updateLiveCursorAndScroll(location: Int, length: Int, scrollY: Double) {
@@ -697,17 +874,37 @@ public final class ScratchbufStore {
 
     public func commitLiveScrollAndCursorToFoldState() {
         let maxLen = (bufferText as NSString).length
-        foldState.cursorUtf16Location = min(max(0, liveCursorUTF16), maxLen)
-        foldState.cursorUtf16Length = min(max(0, liveCursorUtf16Length), maxLen - foldState.cursorUtf16Location)
-        foldState.scrollContentOffsetY = liveScrollOffsetY.isFinite ? max(0, liveScrollOffsetY) : 0
+        let loc = min(max(0, liveCursorUTF16), maxLen)
+        let len = min(max(0, liveCursorUtf16Length), maxLen - loc)
+        let scrollY = liveScrollOffsetY.isFinite ? max(0, liveScrollOffsetY) : 0
+        suppressFoldDidSet = true
+        defer { suppressFoldDidSet = false }
+        foldState.cursorUtf16Location = loc
+        foldState.cursorUtf16Length = len
+        foldState.scrollContentOffsetY = scrollY
+    }
+
+    private func makeFoldStateSnapshotForPersistence() -> ScratchbufFoldStateDocument {
+        let maxLen = (bufferText as NSString).length
+        let loc = min(max(0, liveCursorUTF16), maxLen)
+        let len = min(max(0, liveCursorUtf16Length), maxLen - loc)
+        let scrollY = liveScrollOffsetY.isFinite ? max(0, liveScrollOffsetY) : 0
+        return ScratchbufFoldStateDocument(
+            schemaVersion: foldState.schemaVersion,
+            updatedAt: ScratchbufCodec.rfc3339UTC(),
+            cursorUtf16Location: loc,
+            cursorUtf16Length: len,
+            scrollContentOffsetY: scrollY,
+            foldedHeadings: foldState.foldedHeadings
+        )
     }
 
     private func persistFoldStateOffMainActor() {
-        commitLiveScrollAndCursorToFoldState()
-        foldState.updatedAt = ScratchbufCodec.rfc3339UTC()
-        let snapshot = foldState
+        let snapshot = makeFoldStateSnapshotForPersistence()
         let io = documentIO
+        let previousPersist = latestLocalPersistTask
         latestLocalPersistTask = Task {
+            _ = await previousPersist?.value
             await io.saveFoldStateAsync(snapshot)
         }
     }
@@ -719,13 +916,20 @@ public final class ScratchbufStore {
         }
 
         let foldingActive = isFoldingEnabled(preferences: preferences)
-        let foldable = foldingActive ? analysis.headings.filter { $0.subtreeUtf16Len > 0 } : []
-        let newHasFoldable = !foldable.isEmpty
+        var newHasFoldable = false
+        var newAnyExpanded = false
+        if foldingActive {
+            for heading in analysis.headings where heading.subtreeUtf16Len > 0 {
+                newHasFoldable = true
+                if foldVisibility(for: heading) == .expanded {
+                    newAnyExpanded = true
+                    break
+                }
+            }
+        }
         if hasFoldableHeadings != newHasFoldable {
             hasFoldableHeadings = newHasFoldable
         }
-
-        let newAnyExpanded = foldable.contains { foldVisibility(for: $0) == .expanded }
         if isAnyHeadingExpanded != newAnyExpanded {
             isAnyHeadingExpanded = newAnyExpanded
         }
@@ -984,7 +1188,7 @@ public final class ScratchbufStore {
             if !bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 _ = saveArchiveSnapshot(content: bufferText, reason: .importReplace, preferences: preferences)
             }
-            foldState.foldedHeadings.removeAll()
+            clearFoldedHeadings()
             guard updateBufferText(text, preferences: preferences) else { return }
             jumpCaret(to: 0, scroll: true)
             flushPersistence(preferences: preferences, reloadWidgets: false)
@@ -1045,15 +1249,36 @@ public final class ScratchbufStore {
 
     private func handleDarwinIPCChanged() {
         guard let prefs = ipcObserverPreferences else { return }
-        _ = drainPendingIPCQueues(preferences: prefs)
+        scheduleIPCDrain(preferences: prefs)
     }
 
     private func handleDarwinQuickCapture() {
         guard let prefs = ipcObserverPreferences else { return }
-        _ = drainPendingIPCQueues(preferences: prefs)
-        if ScratchbufIPCStore.consumeQuickCaptureRequested() {
-            triggerQuickCapture()
+        scheduleIPCDrain(preferences: prefs)
+    }
+
+    private func scheduleIPCDrain(preferences: ScratchbufPreferences) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.drainPendingIPCQueuesAsync(preferences: preferences)
         }
+    }
+
+    private func mergeInitialDrainedAppendIDs(_ loadedIDs: [String]) {
+        guard !loadedIDs.isEmpty else { return }
+        var seen = Set<String>()
+        var merged: [String] = []
+        merged.reserveCapacity(loadedIDs.count + lastDrainedAppendIDs.count)
+        for id in loadedIDs where seen.insert(id).inserted {
+            merged.append(id)
+        }
+        for id in lastDrainedAppendIDs where seen.insert(id).inserted {
+            merged.append(id)
+        }
+        if merged.count > ScratchbufBranding.maxPendingAppends {
+            merged.removeFirst(merged.count - ScratchbufBranding.maxPendingAppends)
+        }
+        lastDrainedAppendIDs = merged
     }
 
     /// Pure FIFO checkbox toggle applier matching `ScratchbufIPCStore.composePreviewItems`.
@@ -1087,12 +1312,15 @@ public final class ScratchbufStore {
     }
 
     @discardableResult
-    public func drainPendingCheckboxToggles(preferences: ScratchbufPreferences) -> Int {
-        let toggles = ScratchbufIPCStore.readPendingCheckboxToggles()
+    private func applyDrainedCheckboxToggles(
+        _ toggles: [PendingCheckboxToggle],
+        preferences: ScratchbufPreferences
+    ) -> Int {
         guard !toggles.isEmpty else { return 0 }
 
         let drainedIDs = Set(toggles.map(\.id))
         let result = Self.applyPendingCheckboxToggles(toggles, to: bufferText)
+        let io = documentIO
 
         if result.appliedCount > 0 && result.updatedText != bufferText {
             let finalText = syncedOrgProgressCookiesText(
@@ -1103,7 +1331,7 @@ public final class ScratchbufStore {
             bufferRevision += 1
             lastBufferModifiedAt = ScratchbufCodec.rfc3339UTC()
             reanalyze(preferences: preferences)
-            // Persist locally BEFORE removing drained IPC toggles (zero crash-loss window).
+            // Persist locally BEFORE removing drained IPC toggles off `@MainActor` (zero crash-loss window).
             enqueueBackgroundLocalPersist(
                 preferences: preferences,
                 reloadWidgets: false,
@@ -1111,15 +1339,23 @@ public final class ScratchbufStore {
                 immediateSpotlight: false
             )
             let persistTask = latestLocalPersistTask
-            Task { @MainActor in
-                await persistTask?.value
-                ScratchbufIPCStore.removeDrainedCheckboxToggles(ids: drainedIDs)
+            latestLocalPersistTask = Task { @MainActor in
+                _ = await persistTask?.value
+                await io.localActor.perform {
+                    _ = ScratchbufIPCStore.removeDrainedCheckboxToggles(ids: drainedIDs)
+                }
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
                 #endif
             }
         } else {
-            ScratchbufIPCStore.removeDrainedCheckboxToggles(ids: drainedIDs)
+            let persistTask = latestLocalPersistTask
+            latestLocalPersistTask = Task { @MainActor in
+                _ = await persistTask?.value
+                await io.localActor.perform {
+                    _ = ScratchbufIPCStore.removeDrainedCheckboxToggles(ids: drainedIDs)
+                }
+            }
             if result.appliedCount > 0 {
                 publishKeychainSnapshot(preferences: preferences, reloadWidgets: true)
             }
@@ -1127,10 +1363,175 @@ public final class ScratchbufStore {
         return result.appliedCount
     }
 
-    /// Unified IPC queue drain: checkbox toggles -> archive & clear command -> text appends -> staged attachments -> quick capture flag.
+    @discardableResult
+    private func applyDrainedAppends(
+        _ items: [PendingAppendItem],
+        preferences: ScratchbufPreferences
+    ) -> Int {
+        guard !items.isEmpty else { return 0 }
+
+        var drainedIDsOrdered: [String] = []
+        var appendedChunks: [String] = []
+        let alreadyDrained = Set(lastDrainedAppendIDs)
+
+        for item in items {
+            drainedIDsOrdered.append(item.id)
+            if alreadyDrained.contains(item.id) { continue }
+            let normalized = item.text
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !normalized.isEmpty {
+                appendedChunks.append(normalized)
+            }
+        }
+
+        if !appendedChunks.isEmpty {
+            let joined = appendedChunks.joined(separator: "\n\n")
+            let sep = bufferText.isEmpty ? "" : (bufferText.hasSuffix("\n") ? "\n" : "\n\n")
+            guard updateBufferText(bufferText + sep + joined, preferences: preferences) else {
+                return 0
+            }
+            jumpCaret(to: (bufferText as NSString).length, scroll: true)
+        }
+
+        lastDrainedAppendIDs.append(contentsOf: drainedIDsOrdered)
+        if lastDrainedAppendIDs.count > ScratchbufBranding.maxPendingAppends {
+            lastDrainedAppendIDs.removeFirst(lastDrainedAppendIDs.count - ScratchbufBranding.maxPendingAppends)
+        }
+
+        let drainedIDSet = Set(drainedIDsOrdered)
+        let io = documentIO
+        enqueueBackgroundLocalPersist(
+            preferences: preferences,
+            reloadWidgets: !appendedChunks.isEmpty,
+            pushRemote: true,
+            immediateSpotlight: false
+        )
+        let persistTask = latestLocalPersistTask
+        latestLocalPersistTask = Task { @MainActor in
+            _ = await persistTask?.value
+            await io.localActor.perform {
+                _ = ScratchbufIPCStore.removeDrainedAppends(ids: drainedIDSet)
+            }
+        }
+
+        if !appendedChunks.isEmpty {
+            showToast("Appended \(appendedChunks.count) item\(appendedChunks.count == 1 ? "" : "s") to *scratch*")
+            return appendedChunks.count
+        }
+        return 0
+    }
+
+    @discardableResult
+    public func drainPendingCheckboxToggles(preferences: ScratchbufPreferences) -> Int {
+        let toggles = ScratchbufIPCStore.readPendingCheckboxToggles()
+        return applyDrainedCheckboxToggles(toggles, preferences: preferences)
+    }
+
+    /// Off-`@MainActor` unified IPC queue drain used on launch, foreground resume, and Darwin wakeups.
+    /// Reads all App Group `NSFileCoordinator` queues on `documentIO.localActor`, hopping to `@MainActor`
+    /// only when pending items exist, and deletes drained items off `@MainActor`.
+    @discardableResult
+    public func drainPendingIPCQueuesAsync(preferences: ScratchbufPreferences) async -> Int {
+        activateIPCListeners(preferences: preferences)
+        if let existing = ipcDrainTask {
+            ipcDrainNeedsRerun = true
+            ipcDrainRerunPreferences = preferences
+            return await existing.value
+        }
+
+        let task = Task { @MainActor [weak self] () -> Int in
+            guard let self else { return 0 }
+            defer {
+                self.ipcDrainTask = nil
+                self.ipcDrainRerunPreferences = nil
+            }
+            var totalDrained = 0
+            var currentPrefs = preferences
+            repeat {
+                self.ipcDrainNeedsRerun = false
+                totalDrained += await self.performSingleAsyncIPCDrain(preferences: currentPrefs)
+                if self.ipcDrainNeedsRerun, let nextPrefs = self.ipcDrainRerunPreferences {
+                    currentPrefs = nextPrefs
+                }
+            } while self.ipcDrainNeedsRerun && !Task.isCancelled
+            return totalDrained
+        }
+        ipcDrainTask = task
+        return await task.value
+    }
+
+    private func performSingleAsyncIPCDrain(preferences: ScratchbufPreferences) async -> Int {
+        let io = documentIO
+        let needsInitialDrainedIDs = !hasLoadedInitialDrainedAppendIDs
+
+        let batch: PendingIPCBatch = await io.localActor.perform {
+            let initialDrained = needsInitialDrainedIDs
+                ? ScratchbufIPCStore.loadSnapshot()?.lastDrainedAppendIDs
+                : nil
+            let toggles = ScratchbufIPCStore.readPendingCheckboxToggles()
+            let archiveAndClear = ScratchbufIPCStore.consumePendingArchiveAndClear()
+            let appends = ScratchbufIPCStore.loadPendingAppends().items
+            let attachments = ScratchbufIPCStore.loadPendingAttachments()
+            let quickCapture = ScratchbufIPCStore.consumeQuickCaptureRequested()
+            return PendingIPCBatch(
+                initialDrainedAppendIDs: initialDrained,
+                toggles: toggles,
+                archiveAndClear: archiveAndClear,
+                appends: appends,
+                attachments: attachments,
+                quickCaptureRequested: quickCapture
+            )
+        }
+
+        if needsInitialDrainedIDs {
+            hasLoadedInitialDrainedAppendIDs = true
+            if let ids = batch.initialDrainedAppendIDs {
+                mergeInitialDrainedAppendIDs(ids)
+            }
+        }
+
+        guard batch.hasAnyWork else { return 0 }
+
+        // 1. Drain widget checkbox toggles FIRST while line indices match snapshot time.
+        if !batch.toggles.isEmpty {
+            _ = applyDrainedCheckboxToggles(batch.toggles, preferences: preferences)
+        }
+
+        // 2. Execute any queued Archive & Clear command from Shortcuts/Siri.
+        if batch.archiveAndClear != nil, !bufferText.isEmpty {
+            clearBufferWithAutoArchive(preferences: preferences)
+        }
+
+        // 3. Drain pending text appends.
+        let drainedCount = applyDrainedAppends(batch.appends, preferences: preferences)
+
+        // 4. Drain any staged Share Extension attachments without re-reading the IPC directory.
+        if !batch.attachments.isEmpty {
+            schedulePendingAttachmentDrain(preferences: preferences, preloaded: batch.attachments)
+        }
+
+        // 5. Consume any pending Quick-Capture launch flag (Action Button / Control Widget / OpenScratchIntent).
+        if batch.quickCaptureRequested {
+            triggerQuickCapture()
+        }
+
+        return drainedCount
+    }
+
+    /// Synchronous IPC queue drain retained for unit tests:
+    /// checkbox toggles -> archive & clear command -> text appends -> staged attachments -> quick capture flag.
     @discardableResult
     public func drainPendingIPCQueues(preferences: ScratchbufPreferences) -> Int {
         activateIPCListeners(preferences: preferences)
+
+        if !hasLoadedInitialDrainedAppendIDs {
+            hasLoadedInitialDrainedAppendIDs = true
+            if let snap = ScratchbufIPCStore.loadSnapshot() {
+                mergeInitialDrainedAppendIDs(snap.lastDrainedAppendIDs)
+            }
+        }
 
         // 1. Drain widget checkbox toggles FIRST while line indices match snapshot time.
         _ = drainPendingCheckboxToggles(preferences: preferences)
@@ -1141,61 +1542,13 @@ public final class ScratchbufStore {
         }
 
         // 3. Drain pending text appends.
-        var drainedCount = 0
         let envelope = ScratchbufIPCStore.loadPendingAppends()
-        if !envelope.items.isEmpty {
-            var drainedIDsOrdered: [String] = []
-            var appendedChunks: [String] = []
-            let alreadyDrained = Set(lastDrainedAppendIDs)
+        let drainedCount = applyDrainedAppends(envelope.items, preferences: preferences)
 
-            for item in envelope.items {
-                drainedIDsOrdered.append(item.id)
-                if alreadyDrained.contains(item.id) { continue }
-                let normalized = item.text
-                    .replacingOccurrences(of: "\r\n", with: "\n")
-                    .replacingOccurrences(of: "\r", with: "\n")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !normalized.isEmpty {
-                    appendedChunks.append(normalized)
-                }
-            }
-
-            if !appendedChunks.isEmpty {
-                let joined = appendedChunks.joined(separator: "\n\n")
-                let sep = bufferText.isEmpty ? "" : (bufferText.hasSuffix("\n") ? "\n" : "\n\n")
-                guard updateBufferText(bufferText + sep + joined, preferences: preferences) else {
-                    return 0
-                }
-                jumpCaret(to: (bufferText as NSString).length, scroll: true)
-            }
-
-            lastDrainedAppendIDs.append(contentsOf: drainedIDsOrdered)
-            if lastDrainedAppendIDs.count > ScratchbufBranding.maxPendingAppends {
-                lastDrainedAppendIDs.removeFirst(lastDrainedAppendIDs.count - ScratchbufBranding.maxPendingAppends)
-            }
-
-            let drainedIDSet = Set(drainedIDsOrdered)
-            enqueueBackgroundLocalPersist(
-                preferences: preferences,
-                reloadWidgets: !appendedChunks.isEmpty,
-                pushRemote: true,
-                immediateSpotlight: false
-            )
-            let persistTask = latestLocalPersistTask
-            Task { @MainActor in
-                await persistTask?.value
-                ScratchbufIPCStore.removeDrainedAppends(ids: drainedIDSet)
-            }
-
-            if !appendedChunks.isEmpty {
-                drainedCount = appendedChunks.count
-                showToast("Appended \(appendedChunks.count) item\(appendedChunks.count == 1 ? "" : "s") to *scratch*")
-            }
-        }
-
-        // 4. Drain any staged Share Extension attachments asynchronously.
-        if !ScratchbufIPCStore.loadPendingAttachments().isEmpty {
-            schedulePendingAttachmentDrain(preferences: preferences)
+        // 4. Drain any staged Share Extension attachments asynchronously without re-reading the queue.
+        let pendingAttachments = ScratchbufIPCStore.loadPendingAttachments()
+        if !pendingAttachments.isEmpty {
+            schedulePendingAttachmentDrain(preferences: preferences, preloaded: pendingAttachments)
         }
 
         // 5. Consume any pending Quick-Capture launch flag (Action Button / Control Widget / OpenScratchIntent).
@@ -1212,21 +1565,49 @@ public final class ScratchbufStore {
         drainPendingIPCQueues(preferences: preferences)
     }
 
-    private func schedulePendingAttachmentDrain(preferences: ScratchbufPreferences) {
+    private func schedulePendingAttachmentDrain(
+        preferences: ScratchbufPreferences,
+        preloaded: [PendingAttachmentItem]? = nil
+    ) {
         guard attachmentDrainTask == nil else { return }
         attachmentDrainTask = Task { @MainActor [weak self] in
             defer { self?.attachmentDrainTask = nil }
             guard let self else { return }
-            _ = await self.drainPendingAttachmentsAsync(preferences: preferences)
+            _ = await self.drainPendingAttachmentsAsync(preferences: preferences, preloaded: preloaded)
         }
     }
 
     @discardableResult
     public func drainPendingAttachmentsAsync(preferences: ScratchbufPreferences) async -> Int {
-        let pending = ScratchbufIPCStore.loadPendingAttachments()
+        await drainPendingAttachmentsAsync(preferences: preferences, preloaded: nil)
+    }
+
+    @discardableResult
+    private func drainPendingAttachmentsAsync(
+        preferences: ScratchbufPreferences,
+        preloaded: [PendingAttachmentItem]?
+    ) async -> Int {
+        let io = documentIO
+        let pending: [PendingAttachmentItem]
+        if let preloaded {
+            pending = preloaded
+        } else {
+            pending = await io.localActor.perform {
+                ScratchbufIPCStore.loadPendingAttachments()
+            }
+        }
         guard !pending.isEmpty else { return 0 }
 
-        let io = documentIO
+        let resolvedItems: [ResolvedStagedAttachment] = await io.localActor.perform {
+            pending.map { item in
+                if let url = ScratchbufIPCStore.stagedAttachmentFileURL(for: item),
+                   FileManager.default.fileExists(atPath: url.path) {
+                    return ResolvedStagedAttachment(item: item, stagedURL: url)
+                }
+                return ResolvedStagedAttachment(item: item, stagedURL: nil)
+            }
+        }
+
         let folderBookmark = activeSyncFolderBookmark(preferences: preferences)
         let isFolder = folderBookmark != nil
         let refreshHandler = makeBookmarkRefreshHandler()
@@ -1235,12 +1616,12 @@ public final class ScratchbufStore {
         var succeededIDs = Set<String>()
         var staleIDs = Set<String>()
 
-        for item in pending {
-            guard let stagedURL = ScratchbufIPCStore.stagedAttachmentFileURL(for: item),
-                  FileManager.default.fileExists(atPath: stagedURL.path) else {
-                staleIDs.insert(item.id)
+        for entry in resolvedItems {
+            guard let stagedURL = entry.stagedURL else {
+                staleIDs.insert(entry.item.id)
                 continue
             }
+            let item = entry.item
             do {
                 let saved = try await io.saveAttachmentAsync(
                     sourceFileURL: stagedURL,
@@ -1266,7 +1647,10 @@ public final class ScratchbufStore {
         }
 
         if !staleIDs.isEmpty {
-            ScratchbufIPCStore.removeDrainedAttachments(ids: staleIDs, deleteStagedFiles: true)
+            let idsToRemove = staleIDs
+            await io.localActor.perform {
+                _ = ScratchbufIPCStore.removeDrainedAttachments(ids: idsToRemove, deleteStagedFiles: true)
+            }
         }
 
         guard !insertedLinks.isEmpty else { return 0 }
@@ -1277,7 +1661,10 @@ public final class ScratchbufStore {
         }
         jumpCaret(to: (bufferText as NSString).length, scroll: true)
         await flushPersistenceAsync(preferences: preferences, reloadWidgets: true)
-        ScratchbufIPCStore.removeDrainedAttachments(ids: succeededIDs, deleteStagedFiles: true)
+        let idsToDelete = succeededIDs
+        await io.localActor.perform {
+            _ = ScratchbufIPCStore.removeDrainedAttachments(ids: idsToDelete, deleteStagedFiles: true)
+        }
         showToast("Attached \(insertedLinks.count) item\(insertedLinks.count == 1 ? "" : "s") to *scratch*")
         return insertedLinks.count
     }
@@ -1287,36 +1674,29 @@ public final class ScratchbufStore {
         reloadWidgets: Bool = false
     ) {
         let textSnapshot = bufferText
-        let contentSHA = currentContentSHA256()
-        let (snapshotToWrite, snapshotFingerprint) = buildIPCSnapshotIfDirty(
-            text: textSnapshot,
-            totalLineCount: analysis.stats.lines,
-            themeID: preferences.themeID,
-            oledBlack: preferences.oledBlack,
-            lastDrainedAppendIDs: lastDrainedAppendIDs
-        )
-        let shouldWriteMirror = (lastPublishedMirrorSHA256 != contentSHA)
-
-        if let fp = snapshotFingerprint {
-            lastPublishedSnapshotFingerprint = fp
-        }
-        if shouldWriteMirror {
-            lastPublishedMirrorSHA256 = contentSHA
-        }
-
-        guard snapshotToWrite != nil || shouldWriteMirror else { return }
-
+        let revision = bufferRevision
+        let lineCount = analysis.stats.lines
+        let themeID = preferences.themeID
+        let oledBlack = preferences.oledBlack
+        let drainedIDs = lastDrainedAppendIDs
         let io = documentIO
+        let publishState = ipcPublishState
+
+        let previousPersist = latestLocalPersistTask
         latestLocalPersistTask = Task { @MainActor in
-            await io.localActor.perform {
-                if shouldWriteMirror {
-                    _ = ScratchbufIPCStore.saveFullBufferMirror(textSnapshot)
-                }
-                if let snap = snapshotToWrite {
-                    _ = ScratchbufIPCStore.saveSnapshot(snap)
-                }
+            _ = await previousPersist?.value
+            let didWriteSnapshot: Bool = await io.localActor.perform {
+                Self.publishIPCMirrorAndSnapshot(
+                    text: textSnapshot,
+                    bufferRevision: revision,
+                    totalLineCount: lineCount,
+                    themeID: themeID,
+                    oledBlack: oledBlack,
+                    lastDrainedAppendIDs: drainedIDs,
+                    publishState: publishState
+                )
             }
-            if reloadWidgets && snapshotToWrite != nil {
+            if reloadWidgets && didWriteSnapshot {
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
                 #endif
@@ -1326,7 +1706,7 @@ public final class ScratchbufStore {
 
     /// Reverse `O(tail)` scan from `endIndex` backwards for up to `maxLines` non-empty lines,
     /// avoiding `bufferText.components(separatedBy: "\n")` full-buffer String allocation on 1 MB buffers.
-    public static func extractTailPreviewItems(
+    nonisolated public static func extractTailPreviewItems(
         from text: String,
         maxLines: Int = 24
     ) -> (tailLines: [String], tailItems: [SharedPreviewLine]) {
@@ -1390,16 +1770,14 @@ public final class ScratchbufStore {
         return (tailLines, tailItems)
     }
 
-    private func buildIPCSnapshotIfDirty(
-        text: String,
+    nonisolated private static func computeSnapshotFingerprint(
         totalLineCount: Int,
         themeID: ScratchbufThemeID,
         oledBlack: Bool,
+        isEmpty: Bool,
+        tailItems: [SharedPreviewLine],
         lastDrainedAppendIDs: [String]
-    ) -> (snapshot: SharedBufferSnapshot?, fingerprint: String?) {
-        let (tailLines, tailItems) = Self.extractTailPreviewItems(from: text, maxLines: 24)
-        let isEmpty = tailItems.isEmpty
-
+    ) -> String {
         var fpInput = "\(totalLineCount)|\(themeID.rawValue)|\(oledBlack)|\(isEmpty)|"
         for item in tailItems {
             fpInput.append("\(item.lineIndex):\(item.lineHash),")
@@ -1409,10 +1787,59 @@ public final class ScratchbufStore {
             fpInput.append(id)
             fpInput.append(",")
         }
-        let fingerprint = ScratchbufCodec.fnv1a64Hex(fpInput)
+        return ScratchbufCodec.fnv1a64Hex(fpInput)
+    }
 
-        if fingerprint == lastPublishedSnapshotFingerprint {
-            return (nil, nil)
+    nonisolated private static func publishIPCMirrorAndSnapshot(
+        text: String,
+        bufferRevision: Int64,
+        totalLineCount: Int,
+        themeID: ScratchbufThemeID,
+        oledBlack: Bool,
+        lastDrainedAppendIDs: [String],
+        publishState: IPCPublishState
+    ) -> Bool {
+        // 1. Gate `full_buffer.txt` mirror writes by `bufferRevision`, skipping redundant cold-launch rewrites.
+        let lastMirrorRev = publishState.mirrorRevision()
+        if lastMirrorRev != bufferRevision {
+            let matchesOnDisk = (lastMirrorRev == -1) && (ScratchbufIPCStore.loadFullBufferMirror() == text)
+            if matchesOnDisk || ScratchbufIPCStore.saveFullBufferMirror(text) {
+                publishState.setMirrorRevision(bufferRevision)
+            }
+        }
+
+        // 2. Build tail preview & snapshot off `@MainActor`, skipping redundant cold-launch rewrites.
+        let (tailLines, tailItems) = extractTailPreviewItems(from: text, maxLines: 24)
+        let isEmpty = tailItems.isEmpty
+        let fingerprint = computeSnapshotFingerprint(
+            totalLineCount: totalLineCount,
+            themeID: themeID,
+            oledBlack: oledBlack,
+            isEmpty: isEmpty,
+            tailItems: tailItems,
+            lastDrainedAppendIDs: lastDrainedAppendIDs
+        )
+
+        let previousFingerprint = publishState.snapshotFingerprint()
+        if previousFingerprint == fingerprint {
+            return false
+        }
+
+        if previousFingerprint == nil,
+           let existing = ScratchbufIPCStore.loadSnapshot(),
+           let existingItems = existing.tailLineItems {
+            let existingFP = computeSnapshotFingerprint(
+                totalLineCount: existing.totalLineCount,
+                themeID: existing.themeID,
+                oledBlack: existing.oledBlack,
+                isEmpty: existing.isEmpty,
+                tailItems: existingItems,
+                lastDrainedAppendIDs: existing.lastDrainedAppendIDs
+            )
+            if existingFP == fingerprint {
+                publishState.setSnapshotFingerprint(fingerprint)
+                return false
+            }
         }
 
         let snapshot = SharedBufferSnapshot(
@@ -1424,7 +1851,11 @@ public final class ScratchbufStore {
             isEmpty: isEmpty,
             lastDrainedAppendIDs: lastDrainedAppendIDs
         )
-        return (snapshot, fingerprint)
+        let saved = ScratchbufIPCStore.saveSnapshot(snapshot)
+        if saved {
+            publishState.setSnapshotFingerprint(fingerprint)
+        }
+        return saved
     }
 
     // MARK: - Plain-Text Attachments (Local-First + Optional Folder Sync)
@@ -2474,7 +2905,7 @@ public final class ScratchbufStore {
         let targetKind = syncState.effectiveTargetKind
         let folderFilename = syncState.folderBufferFilename ?? ""
         let key = "\(targetKind.rawValue)|\(folderFilename)|\(bookmark)"
-        if presenterKey == key, linkedFilePresenter != nil {
+        if presenterKey == key, (linkedFilePresenter != nil || presenterSetupTask != nil) {
             return
         }
 
@@ -2483,6 +2914,11 @@ public final class ScratchbufStore {
         let io = documentIO
 
         presenterSetupTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.presenterKey == key {
+                    self?.presenterSetupTask = nil
+                }
+            }
             guard let resolved = try? await io.resolveBookmarkAsync(base64: bookmark) else { return }
             guard !Task.isCancelled, let self, self.presenterKey == key else { return }
 
@@ -2666,7 +3102,7 @@ public final class ScratchbufStore {
                 if !bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     _ = saveArchiveSnapshot(content: bufferText, reason: .importReplace, preferences: preferences)
                 }
-                foldState.foldedHeadings.removeAll()
+                clearFoldedHeadings()
                 guard updateBufferText(decoded, preferences: preferences) else { return }
                 if let foldLineStr = items.first(where: { $0.name == "fold" })?.value,
                    let foldLine = Int(foldLineStr),
@@ -2724,7 +3160,7 @@ public final class ScratchbufStore {
         pushRemote: Bool
     ) {
         if clearFolds {
-            foldState.foldedHeadings.removeAll()
+            clearFoldedHeadings()
         }
         bufferText = newText
         bufferRevision += 1
