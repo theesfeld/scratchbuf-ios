@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::MathVal;
 use super::format::{format_days_diff, format_iso_date};
-use super::parser::{eval_arithmetic, parse_strict_decimal};
+use super::parser::{Tok, eval_arithmetic, lookup_var_ci, parse_strict_decimal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dim {
@@ -255,18 +255,6 @@ pub fn parse_duration_atom(s: &str) -> Option<(f64, bool)> {
     }
 }
 
-fn lookup_var_ci(vars: &HashMap<String, MathVal>, raw_name: &str) -> Option<MathVal> {
-    if vars.is_empty() || raw_name.is_empty() || raw_name.len() > 32 || !raw_name.is_ascii() {
-        return None;
-    }
-    let mut buf = [0u8; 32];
-    for (dst, &b) in buf.iter_mut().zip(raw_name.as_bytes()) {
-        *dst = b.to_ascii_lowercase();
-    }
-    let key = std::str::from_utf8(&buf[..raw_name.len()]).ok()?;
-    vars.get(key).copied()
-}
-
 fn resolve_duration_operand(
     seg: &str,
     vars: &HashMap<String, MathVal>,
@@ -287,39 +275,74 @@ fn resolve_duration_operand(
     None
 }
 
+/// Fast byte-level screen for duration expressions: returns `(has_mul_div, has_add_sub)`
+/// only when `clause` contains at least one ASCII letter/`_` and at least one operator.
+fn screen_duration_clause(clause: &str) -> Option<(bool, bool)> {
+    let mut has_ident = false;
+    let mut has_mul_div = false;
+    let mut has_add_sub = false;
+    for &b in clause.as_bytes() {
+        if b.is_ascii_alphabetic() || b == b'_' {
+            has_ident = true;
+        } else if matches!(b, b'*' | b'/') {
+            has_mul_div = true;
+        } else if matches!(b, b'+' | b'-') {
+            has_add_sub = true;
+        } else if b >= 0x80 {
+            has_mul_div = true;
+            has_add_sub = true;
+        }
+    }
+    if has_ident && (has_mul_div || has_add_sub) {
+        Some((has_mul_div, has_add_sub))
+    } else {
+        None
+    }
+}
+
 /// Evaluate compound duration math: `1h 30m + 45m`, `ans - 15m`, `2 * 1h 30m`, `1h 30m * 2`, `3h / 2`.
-pub fn eval_duration_expr(
-    clause: &str,
+pub fn eval_duration_expr<'a>(
+    clause: &'a str,
     vars: &HashMap<String, MathVal>,
     last_result: Option<MathVal>,
+    tok_buf: &mut Vec<Tok<'a>>,
 ) -> Option<(f64, bool)> {
-    for (op, is_div) in [('*', false), ('×', false), ('/', true), ('÷', true)] {
-        if let Some((lhs, rhs)) = clause.rsplit_once(op) {
-            let lhs_t = lhs.trim();
-            let rhs_t = rhs.trim();
-            if let Some((secs, has_days)) = resolve_duration_operand(lhs_t, vars, last_result)
-                && let Some(eval) = eval_arithmetic(rhs_t, vars, last_result)
-                && let Some(factor) = eval.val.as_scalar()
-            {
-                if is_div && factor == 0.0 {
-                    return None;
+    let (has_mul_div, has_add_sub) = screen_duration_clause(clause)?;
+
+    if has_mul_div {
+        for (op, is_div) in [('*', false), ('×', false), ('/', true), ('÷', true)] {
+            if let Some((lhs, rhs)) = clause.rsplit_once(op) {
+                let lhs_t = lhs.trim();
+                let rhs_t = rhs.trim();
+                if let Some((secs, has_days)) = resolve_duration_operand(lhs_t, vars, last_result)
+                    && let Some(eval) = eval_arithmetic(rhs_t, vars, last_result, tok_buf)
+                    && let Some(factor) = eval.val.as_scalar()
+                {
+                    if is_div && factor == 0.0 {
+                        return None;
+                    }
+                    let out = if is_div { secs / factor } else { secs * factor };
+                    if out.is_finite() {
+                        return Some((out, has_days));
+                    }
                 }
-                let out = if is_div { secs / factor } else { secs * factor };
-                if out.is_finite() {
-                    return Some((out, has_days));
-                }
-            }
-            if !is_div
-                && let Some((secs, has_days)) = resolve_duration_operand(rhs_t, vars, last_result)
-                && let Some(eval) = eval_arithmetic(lhs_t, vars, last_result)
-                && let Some(factor) = eval.val.as_scalar()
-            {
-                let out = factor * secs;
-                if out.is_finite() {
-                    return Some((out, has_days));
+                if !is_div
+                    && let Some((secs, has_days)) =
+                        resolve_duration_operand(rhs_t, vars, last_result)
+                    && let Some(eval) = eval_arithmetic(lhs_t, vars, last_result, tok_buf)
+                    && let Some(factor) = eval.val.as_scalar()
+                {
+                    let out = factor * secs;
+                    if out.is_finite() {
+                        return Some((out, has_days));
+                    }
                 }
             }
         }
+    }
+
+    if !has_add_sub {
+        return None;
     }
 
     let mut total_secs = 0.0f64;
@@ -359,35 +382,45 @@ pub fn eval_duration_expr(
     total_secs.is_finite().then_some((total_secs, has_days))
 }
 
-fn rfind_ascii_ci_4(s: &str, needle: [u8; 4]) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if bytes.len() < 4 {
+/// Split `<lhs> (to|in) <rhs>` in a single reverse pass, giving `" to "` priority over `" in "`.
+pub fn split_to_or_in(clause: &str) -> Option<(&str, &str)> {
+    let bytes = clause.as_bytes();
+    if bytes.len() < 6 {
         return None;
     }
-    (0..=bytes.len() - 4).rev().find(|&i| {
-        bytes[i] == needle[0]
-            && bytes[i + 3] == needle[3]
-            && bytes[i + 1].eq_ignore_ascii_case(&needle[1])
-            && bytes[i + 2].eq_ignore_ascii_case(&needle[2])
-    })
-}
-
-fn split_to_or_in(clause: &str) -> Option<(&str, &str)> {
-    if let Some(idx) = rfind_ascii_ci_4(clause, *b" to ") {
-        Some((&clause[..idx], &clause[idx + 4..]))
-    } else {
-        let idx = rfind_ascii_ci_4(clause, *b" in ")?;
-        Some((&clause[..idx], &clause[idx + 4..]))
+    let mut last_in: Option<usize> = None;
+    let mut i = bytes.len() - 5;
+    loop {
+        if bytes[i] == b' ' && bytes[i + 3] == b' ' {
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            if b1.eq_ignore_ascii_case(&b't') && b2.eq_ignore_ascii_case(&b'o') {
+                return Some((&clause[..i], &clause[i + 4..]));
+            }
+            if last_in.is_none()
+                && b1.eq_ignore_ascii_case(&b'i')
+                && b2.eq_ignore_ascii_case(&b'n')
+            {
+                last_in = Some(i);
+            }
+        }
+        if i <= 1 {
+            break;
+        }
+        i -= 1;
     }
+    let idx = last_in?;
+    Some((&clause[..idx], &clause[idx + 4..]))
 }
 
-/// Evaluate `<expr> (to|in) (hex|bin|oct)` (F7.1).
-pub fn eval_base_conversion(
-    clause: &str,
+/// Evaluate `<expr> (to|in) (hex|bin|oct)` (F7.1) from pre-split `(lhs_raw, rhs_raw)`.
+pub fn eval_base_conversion<'a>(
+    lhs_raw: &'a str,
+    rhs_raw: &'a str,
     vars: &HashMap<String, MathVal>,
     last_result: Option<MathVal>,
+    tok_buf: &mut Vec<Tok<'a>>,
 ) -> Option<(String, f64)> {
-    let (lhs_raw, rhs_raw) = split_to_or_in(clause)?;
     let target = rhs_raw.trim();
     let radix = if target.eq_ignore_ascii_case("hex") || target.eq_ignore_ascii_case("hexadecimal") {
         16u32
@@ -399,7 +432,7 @@ pub fn eval_base_conversion(
         return None;
     };
 
-    let eval = eval_arithmetic(lhs_raw.trim(), vars, last_result)?;
+    let eval = eval_arithmetic(lhs_raw.trim(), vars, last_result, tok_buf)?;
     let MathVal::Scalar(v, None) = eval.val else {
         return None;
     };
@@ -476,13 +509,13 @@ fn split_last_word(s: &str) -> Option<(&str, &str)> {
 
 /// Evaluate `<value> <from_unit> (to|in) <to_unit>`, including attached area units (`100m^2 to sq ft`),
 /// feet+inches, compound durations (`1h 30m to min`), and duration `ans` chaining (`ans to min`).
-pub fn eval_conversion(
-    clause: &str,
+pub fn eval_conversion<'a>(
+    lhs_raw: &'a str,
+    rhs_raw: &'a str,
     vars: &HashMap<String, MathVal>,
     last_result: Option<MathVal>,
+    tok_buf: &mut Vec<Tok<'a>>,
 ) -> Option<(f64, &'static str, Dim)> {
-    let (lhs_raw, rhs_raw) = split_to_or_in(clause)?;
-
     let dst = lookup_unit(rhs_raw.trim())?;
     let lhs = lhs_raw.trim();
     if lhs.is_empty() {
@@ -528,7 +561,7 @@ pub fn eval_conversion(
         return None;
     }
 
-    let evaluated = eval_arithmetic(value_str, vars, last_result)?;
+    let evaluated = eval_arithmetic(value_str, vars, last_result, tok_buf)?;
     let num = evaluated.val.as_scalar()?;
     let base = num * src.to_base + src.offset;
     let out = (base - dst.offset) / dst.to_base;
@@ -670,15 +703,26 @@ pub fn eval_date_expr(
     clause: &str,
     vars: &HashMap<String, MathVal>,
     last_result: Option<MathVal>,
+    has_date_var: bool,
 ) -> Option<(String, MathVal)> {
     let trimmed = clause.trim();
-    let search_from = if trimmed.len() >= 10
-        && trimmed.is_char_boundary(10)
-        && parse_iso_date(&trimmed[..10]).is_some()
-    {
+    let bytes = trimmed.as_bytes();
+    let first = *bytes.first()?;
+    let search_from = if first.is_ascii_digit() {
+        if bytes.len() < 12 || bytes[4] != b'-' || bytes[7] != b'-' {
+            return None;
+        }
+        if !trimmed.is_char_boundary(10) || parse_iso_date(&trimmed[..10]).is_none() {
+            return None;
+        }
         10usize
-    } else {
+    } else if first.is_ascii_alphabetic() || first == b'_' {
+        if !has_date_var && !matches!(last_result, Some(MathVal::Date(_))) {
+            return None;
+        }
         0usize
+    } else {
+        return None;
     };
 
     let (op_pos, op_ch) = trimmed[search_from..]

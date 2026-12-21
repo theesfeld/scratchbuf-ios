@@ -11,7 +11,8 @@ use super::common::{
 };
 use super::types::{
     CheckboxSource, CheckboxToken, HeadingKind, HighlightSpan, LineSlice, MAX_CHECKBOXES,
-    MAX_ORG_HEADINGS, OrgHeading, SpanKind, fingerprint_16hex, scan_bare_attachment_end, utf16_len,
+    MAX_ORG_HEADINGS, MAX_SPANS, OrgHeading, SpanKind, fingerprint_16hex, scan_bare_attachment_end,
+    utf16_len,
 };
 
 const ORG_OPEN_KW: &str = concat!("TO", "DO");
@@ -331,41 +332,59 @@ fn try_scan_org_link_or_url(
     None
 }
 
+fn match_org_planning_kw(tail: &[u8]) -> usize {
+    if tail.starts_with(b"SCHEDULED:") {
+        10
+    } else if tail.starts_with(b"DEADLINE:") {
+        9
+    } else if tail.starts_with(b"CLOSED:") {
+        7
+    } else {
+        0
+    }
+}
+
 /// Scan Org inline spans in strict `O(L)` with a running UTF-16 cursor.
 fn scan_org_inline(
     s: &str,
     base_utf16: u32,
     line_has_math_ghost: bool,
     spans: &mut Vec<HighlightSpan>,
-) -> bool {
+    truncated: &mut bool,
+) {
+    if *truncated && spans.len() >= MAX_SPANS {
+        return;
+    }
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut u16_cur = base_utf16;
-    let mut truncated = false;
     let mut failed_emph_mask: u8 = 0;
 
     while i < bytes.len() {
+        if *truncated && spans.len() >= MAX_SPANS {
+            return;
+        }
         let b = bytes[i];
         match b {
             b'[' => {
                 if let Some((next_i, next_u16, trunc)) =
                     try_scan_org_link_or_url(s, i, u16_cur, spans)
                 {
-                    truncated |= trunc;
+                    *truncated |= trunc;
                     i = next_i;
                     u16_cur = next_u16;
                     continue;
                 }
                 if let Some(end) = match_org_timestamp(s, i) {
                     let ts_u16 = utf16_len(&s[i..end]);
-                    truncated |= push_span(spans, u16_cur, ts_u16, SpanKind::OrgTimestamp, None);
+                    *truncated |= push_span(spans, u16_cur, ts_u16, SpanKind::OrgTimestamp, None);
                     u16_cur = u16_cur.saturating_add(ts_u16);
                     i = end;
                     continue;
                 }
                 if let Some(end) = match_progress_cookie(s, i) {
                     let prog_u16 = (end - i) as u32;
-                    truncated |= push_span(spans, u16_cur, prog_u16, SpanKind::OrgProgress, None);
+                    *truncated |= push_span(spans, u16_cur, prog_u16, SpanKind::OrgProgress, None);
                     u16_cur = u16_cur.saturating_add(prog_u16);
                     i = end;
                     continue;
@@ -374,7 +393,7 @@ fn scan_org_inline(
             b'<' => {
                 if let Some(end) = match_org_timestamp(s, i) {
                     let ts_u16 = utf16_len(&s[i..end]);
-                    truncated |= push_span(spans, u16_cur, ts_u16, SpanKind::OrgTimestamp, None);
+                    *truncated |= push_span(spans, u16_cur, ts_u16, SpanKind::OrgTimestamp, None);
                     u16_cur = u16_cur.saturating_add(ts_u16);
                     i = end;
                     continue;
@@ -384,26 +403,17 @@ fn scan_org_inline(
                 if let Some((next_i, next_u16, trunc)) =
                     try_scan_org_link_or_url(s, i, u16_cur, spans)
                 {
-                    truncated |= trunc;
+                    *truncated |= trunc;
                     i = next_i;
                     u16_cur = next_u16;
                     continue;
                 }
             }
             b'S' | b'D' | b'C' => {
-                let tail = &bytes[i..];
-                let kw_len = if b == b'S' && tail.starts_with(b"SCHEDULED:") {
-                    10usize
-                } else if b == b'D' && tail.starts_with(b"DEADLINE:") {
-                    9usize
-                } else if b == b'C' && tail.starts_with(b"CLOSED:") {
-                    7usize
-                } else {
-                    0usize
-                };
+                let kw_len = match_org_planning_kw(&bytes[i..]);
                 if kw_len > 0 && is_org_pre_boundary(s, i) {
                     let kw_u16 = kw_len as u32;
-                    truncated |= push_span(spans, u16_cur, kw_u16, SpanKind::OrgTimestamp, None);
+                    *truncated |= push_span(spans, u16_cur, kw_u16, SpanKind::OrgTimestamp, None);
                     u16_cur = u16_cur.saturating_add(kw_u16);
                     i += kw_len;
                     continue;
@@ -418,7 +428,7 @@ fn scan_org_inline(
                     &mut failed_emph_mask,
                     spans,
                 ) {
-                    truncated |= trunc;
+                    *truncated |= trunc;
                     i = next_i;
                     u16_cur = next_u16;
                     continue;
@@ -436,8 +446,6 @@ fn scan_org_inline(
             i += ch.len_utf8();
         }
     }
-
-    truncated
 }
 
 fn is_org_heading_line(s: &str) -> Option<usize> {
@@ -520,26 +528,31 @@ fn scan_org_heading_line(
         body_rel_byte = if title_slice.as_bytes().get(4) == Some(&b' ') { 5 } else { 4 };
     }
 
-    let body_end_rel = if let Some(tag_rel) = find_trailing_org_tags(title_slice)
-        && tag_rel >= body_rel_byte
-    {
-        let tag_u16_start = title_u16_start.saturating_add(utf16_len(&title_slice[..tag_rel]));
-        let tag_trimmed = title_slice[tag_rel..].trim_end_matches([' ', '\t']);
-        truncated |= push_span(spans, tag_u16_start, utf16_len(tag_trimmed), SpanKind::OrgTag, None);
-        tag_rel
-    } else {
-        title_slice.len()
-    };
+    let tag_rel = find_trailing_org_tags(title_slice).filter(|&r| r >= body_rel_byte);
+    let body_end_rel = tag_rel.unwrap_or(title_slice.len());
 
     let heading_body = &title_slice[body_rel_byte..body_end_rel];
     let heading_body_u16_start = title_u16_start.saturating_add(body_rel_byte as u32);
+    let heading_body_u16_len = utf16_len(heading_body);
     let heading_kind = match level {
         1 => SpanKind::OrgHeading1,
         2 => SpanKind::OrgHeading2,
         _ => SpanKind::OrgHeading3,
     };
-    truncated |= push_span(spans, heading_body_u16_start, utf16_len(heading_body), heading_kind, None);
-    truncated |= scan_org_inline(heading_body, heading_body_u16_start, line_has_math_ghost, spans);
+    truncated |= push_span(spans, heading_body_u16_start, heading_body_u16_len, heading_kind, None);
+    scan_org_inline(
+        heading_body,
+        heading_body_u16_start,
+        line_has_math_ghost,
+        spans,
+        &mut truncated,
+    );
+
+    if let Some(tag_rel) = tag_rel {
+        let tag_u16_start = heading_body_u16_start.saturating_add(heading_body_u16_len);
+        let tag_trimmed = title_slice[tag_rel..].trim_end_matches([' ', '\t']);
+        truncated |= push_span(spans, tag_u16_start, utf16_len(tag_trimmed), SpanKind::OrgTag, None);
+    }
 
     if headings.len() >= MAX_ORG_HEADINGS {
         truncated_boundary.get_or_insert((line.index, level));
@@ -571,7 +584,8 @@ fn scan_org_body_line(
     line_has_ghost: bool,
     spans: &mut Vec<HighlightSpan>,
     checkboxes: &mut Vec<CheckboxToken>,
-) -> bool {
+    truncated: &mut bool,
+) {
     let s = line.content;
     let trimmed_start = s.trim_start();
     let indent_bytes = s.len().saturating_sub(trimmed_start.len());
@@ -586,7 +600,6 @@ fn scan_org_body_line(
         let checked = matches!(box_bytes, b"[x]" | b"[X]");
         let is_partial = box_bytes == b"[-]";
         let box_u16_start = trimmed_u16_start.saturating_add(2);
-        let mut trunc = false;
         if checkboxes.len() < MAX_CHECKBOXES {
             checkboxes.push(CheckboxToken {
                 line: line.index,
@@ -596,7 +609,7 @@ fn scan_org_body_line(
                 source: CheckboxSource::OrgCheckbox,
             });
         } else {
-            trunc = true;
+            *truncated = true;
         }
         let kind = if checked {
             SpanKind::MdCheckboxDone
@@ -605,16 +618,17 @@ fn scan_org_body_line(
         } else {
             SpanKind::MdCheckboxOpen
         };
-        trunc |= push_span(spans, box_u16_start, 3, kind, None);
-        trunc |= scan_org_inline(
+        *truncated |= push_span(spans, box_u16_start, 3, kind, None);
+        scan_org_inline(
             &trimmed_start[5..],
             trimmed_u16_start.saturating_add(5),
             line_has_ghost,
             spans,
+            truncated,
         );
-        return trunc;
+        return;
     }
-    scan_org_inline(s, line.utf16_start, line_has_ghost, spans)
+    scan_org_inline(s, line.utf16_start, line_has_ghost, spans, truncated);
 }
 
 /// Scan lines for Org-mode headings (`*`..`************`), blocks, drawers, task keywords,
@@ -682,7 +696,13 @@ pub fn scan_org(
                 &mut truncated_boundary,
             );
         } else {
-            truncated |= scan_org_body_line(line, line_has_ghost, &mut spans, &mut checkboxes);
+            scan_org_body_line(
+                line,
+                line_has_ghost,
+                &mut spans,
+                &mut checkboxes,
+                &mut truncated,
+            );
         }
     }
 

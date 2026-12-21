@@ -631,14 +631,15 @@ private struct AboutLicenseView: View {
                                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                                     .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
                             )
-                        HStack(spacing: 3) {
-                            Text("*")
-                                .font(.system(size: 36, weight: .bold, design: .monospaced))
-                                .foregroundStyle(palette.accent)
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(palette.ghostFG)
-                                .frame(width: 4, height: 30)
-                        }
+                        Text(";;")
+                            .font(.system(size: 34, weight: .bold, design: .monospaced))
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [palette.accent, palette.ghostFG],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
                     }
                     .accessibilityHidden(true)
 

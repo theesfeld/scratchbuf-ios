@@ -146,17 +146,18 @@ private struct ScratchbufPreviewWidgetView: View {
             case .accessoryCircular:
                 ZStack {
                     AccessoryWidgetBackground()
-                    Text("*")
-                        .font(.system(size: circularGlyphSize, weight: .bold, design: .monospaced))
+                    Text(";;")
+                        .font(.system(size: circularGlyphSize * 0.85, weight: .bold, design: .monospaced))
+                        .minimumScaleFactor(0.7)
                         .widgetAccentable()
                 }
 
             case .accessoryInline:
                 if let lastLine = entry.lines.last {
-                    Label(lastLine, systemImage: "asterisk")
+                    Label(lastLine, systemImage: "doc.plaintext")
                         .privacySensitive()
                 } else {
-                    Label("*scratch*", systemImage: "asterisk")
+                    Label("*scratch*", systemImage: "doc.plaintext")
                 }
 
             case .accessoryRectangular:

@@ -12,7 +12,8 @@ use super::common::{
 };
 use super::types::{
     CheckboxSource, CheckboxToken, HeadingKind, HighlightSpan, LineSlice, MAX_CHECKBOXES,
-    MAX_ORG_HEADINGS, OrgHeading, SpanKind, fingerprint_16hex, scan_bare_attachment_end, utf16_len,
+    MAX_ORG_HEADINGS, MAX_SPANS, OrgHeading, SpanKind, fingerprint_16hex, scan_bare_attachment_end,
+    utf16_len,
 };
 
 fn is_non_alnum_before(s: &str, byte_idx: usize) -> bool {
@@ -315,33 +316,33 @@ fn emit_delimited_span(
     s: &str,
     open: usize,
     close: usize,
-    delim_len: usize,
     u16_cur: u32,
-    kinds: &[SpanKind],
-    recurse: bool,
+    spec: &EmphSpec,
     depth: usize,
     spans: &mut Vec<HighlightSpan>,
-) -> (usize, u32, bool) {
+    truncated: &mut bool,
+) -> (usize, u32) {
+    let delim_len = spec.len;
     let inner = &s[open + delim_len..close];
     let inner_u16 = utf16_len(inner);
     let d_u16 = delim_len as u32;
     let inner_start = u16_cur.saturating_add(d_u16);
-    let mut trunc = push_span(spans, u16_cur, d_u16, SpanKind::MdDimSyntax, None);
-    for &kind in kinds {
-        trunc |= push_span(spans, inner_start, inner_u16, kind, None);
+    *truncated |= push_span(spans, u16_cur, d_u16, SpanKind::MdDimSyntax, None);
+    for &kind in spec.kinds {
+        *truncated |= push_span(spans, inner_start, inner_u16, kind, None);
     }
-    trunc |= push_span(
+    if spec.recurse && depth < 3 {
+        scan_inline_range(inner, inner_start, spans, depth + 1, truncated);
+    }
+    *truncated |= push_span(
         spans,
         inner_start.saturating_add(inner_u16),
         d_u16,
         SpanKind::MdDimSyntax,
         None,
     );
-    if recurse && depth < 3 {
-        trunc |= scan_inline_range(inner, inner_start, spans, depth + 1);
-    }
     let next_u16 = inner_start.saturating_add(inner_u16).saturating_add(d_u16);
-    (close + delim_len, next_u16, trunc)
+    (close + delim_len, next_u16)
 }
 
 struct EmphSpec {
@@ -411,7 +412,8 @@ fn try_scan_emphasis(
     depth: usize,
     state: &mut InlineState,
     spans: &mut Vec<HighlightSpan>,
-) -> Option<(usize, u32, bool)> {
+    truncated: &mut bool,
+) -> Option<(usize, u32)> {
     let bytes = s.as_bytes();
     let ch_byte = bytes[i];
 
@@ -437,15 +439,7 @@ fn try_scan_emphasis(
             &mut state.backticks,
         ) {
             return Some(emit_delimited_span(
-                s,
-                i,
-                close,
-                spec.len,
-                u16_cur,
-                spec.kinds,
-                spec.recurse,
-                depth,
-                spans,
+                s, i, close, u16_cur, spec, depth, spans, truncated,
             ));
         }
         state.failed_mask |= spec.fail_bit;
@@ -502,21 +496,27 @@ fn scan_inline_range(
     base_utf16: u32,
     spans: &mut Vec<HighlightSpan>,
     depth: usize,
-) -> bool {
+    truncated: &mut bool,
+) {
+    if *truncated && spans.len() >= MAX_SPANS {
+        return;
+    }
     let bytes = s.as_bytes();
     let mut state = InlineState::new();
     let mut i = 0usize;
     let mut u16_cur = base_utf16;
-    let mut truncated = false;
 
     while i < bytes.len() {
+        if *truncated && spans.len() >= MAX_SPANS {
+            return;
+        }
         let b = bytes[i];
         match b {
             // 1. Inline code (`...` or ``...``)
             b'`' => {
                 let (next_i, next_u16, trunc) =
                     try_scan_backticks(s, i, u16_cur, &mut state, spans);
-                truncated |= trunc;
+                *truncated |= trunc;
                 i = next_i;
                 u16_cur = next_u16;
                 continue;
@@ -526,7 +526,7 @@ fn scan_inline_range(
                 if let Some((next_i, next_u16, trunc)) =
                     try_scan_md_link(s, i, u16_cur, &mut state.parens, spans)
                 {
-                    truncated |= trunc;
+                    *truncated |= trunc;
                     i = next_i;
                     u16_cur = next_u16;
                     continue;
@@ -537,7 +537,7 @@ fn scan_inline_range(
                 if let Some(end) = scan_bare_url_end(s, i) {
                     let url_slice = &s[i..end];
                     let url_u16 = utf16_len(url_slice);
-                    truncated |= push_span(
+                    *truncated |= push_span(
                         spans,
                         u16_cur,
                         url_u16,
@@ -555,7 +555,7 @@ fn scan_inline_range(
                     let raw = &s[i..end];
                     let target = raw.strip_prefix("file:").unwrap_or(raw).to_string();
                     let link_u16 = utf16_len(raw);
-                    truncated |= push_span(spans, u16_cur, link_u16, SpanKind::MdLink, Some(target));
+                    *truncated |= push_span(spans, u16_cur, link_u16, SpanKind::MdLink, Some(target));
                     u16_cur = u16_cur.saturating_add(link_u16);
                     i = end;
                     continue;
@@ -563,10 +563,9 @@ fn scan_inline_range(
             }
             // 4-8. Emphasis: ***, ~~, **, __, *, _
             b'*' | b'~' | b'_' => {
-                if let Some((next_i, next_u16, trunc)) =
-                    try_scan_emphasis(s, i, u16_cur, depth, &mut state, spans)
+                if let Some((next_i, next_u16)) =
+                    try_scan_emphasis(s, i, u16_cur, depth, &mut state, spans, truncated)
                 {
-                    truncated |= trunc;
                     i = next_i;
                     u16_cur = next_u16;
                     continue;
@@ -584,8 +583,6 @@ fn scan_inline_range(
             i += ch.len_utf8();
         }
     }
-
-    truncated
 }
 
 fn scan_markdown_heading_line(
@@ -620,7 +617,7 @@ fn scan_markdown_heading_line(
         kind,
         None,
     );
-    truncated |= scan_inline_range(body, body_start_u16, spans, 0);
+    scan_inline_range(body, body_start_u16, spans, 0, &mut truncated);
 
     if headings.len() >= MAX_ORG_HEADINGS {
         truncated_boundary.get_or_insert((line.index, level));
@@ -684,7 +681,13 @@ fn scan_markdown_list_line(
     }
 
     let inline_start_u16 = trimmed_u16_start.saturating_add(inline_byte_offset as u32);
-    truncated |= scan_inline_range(&trimmed[inline_byte_offset..], inline_start_u16, spans, 0);
+    scan_inline_range(
+        &trimmed[inline_byte_offset..],
+        inline_start_u16,
+        spans,
+        0,
+        &mut truncated,
+    );
     truncated
 }
 
@@ -693,22 +696,30 @@ fn scan_markdown_block_line(
     trimmed: &str,
     spans: &mut Vec<HighlightSpan>,
     checkboxes: &mut Vec<CheckboxToken>,
-) -> bool {
+    truncated: &mut bool,
+) {
     let s = line.content;
     let indent_bytes = s.len().saturating_sub(trimmed.len());
     let trimmed_u16_start = line.utf16_start.saturating_add(utf16_len(&s[..indent_bytes]));
 
     if trimmed.starts_with("> ") || trimmed == ">" {
-        let mut trunc = push_span(spans, line.utf16_start, line.content_utf16_len, SpanKind::MdQuote, None);
-        trunc |= push_span(spans, trimmed_u16_start, 1, SpanKind::MdDimSyntax, None);
+        *truncated |= push_span(spans, line.utf16_start, line.content_utf16_len, SpanKind::MdQuote, None);
+        *truncated |= push_span(spans, trimmed_u16_start, 1, SpanKind::MdDimSyntax, None);
         if trimmed.len() > 2 {
-            trunc |= scan_inline_range(&trimmed[2..], trimmed_u16_start.saturating_add(2), spans, 0);
+            scan_inline_range(
+                &trimmed[2..],
+                trimmed_u16_start.saturating_add(2),
+                spans,
+                0,
+                truncated,
+            );
         }
-        return trunc;
+        return;
     }
 
     if trimmed.starts_with("- ") || trimmed.starts_with("+ ") || trimmed.starts_with("* ") {
-        return scan_markdown_list_line(line, trimmed, trimmed_u16_start, spans, checkboxes);
+        *truncated |= scan_markdown_list_line(line, trimmed, trimmed_u16_start, spans, checkboxes);
+        return;
     }
 
     let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
@@ -718,18 +729,19 @@ fn scan_markdown_block_line(
         && trimmed.as_bytes().get(digits + 1) == Some(&b' ')
     {
         let marker_len = (digits + 1) as u32;
-        let mut trunc = push_span(spans, trimmed_u16_start, marker_len, SpanKind::MdBullet, None);
+        *truncated |= push_span(spans, trimmed_u16_start, marker_len, SpanKind::MdBullet, None);
         let offset = digits + 2;
-        trunc |= scan_inline_range(
+        scan_inline_range(
             &trimmed[offset..],
             trimmed_u16_start.saturating_add(offset as u32),
             spans,
             0,
+            truncated,
         );
-        return trunc;
+        return;
     }
 
-    scan_inline_range(s, line.utf16_start, spans, 0)
+    scan_inline_range(s, line.utf16_start, spans, 0, truncated);
 }
 
 /// Scan lines for Markdown headings (F4 fold tree), rules, blockquotes, fenced code,
@@ -791,7 +803,7 @@ pub fn scan_markdown(
             continue;
         }
 
-        truncated |= scan_markdown_block_line(line, trimmed, &mut spans, &mut checkboxes);
+        scan_markdown_block_line(line, trimmed, &mut spans, &mut checkboxes, &mut truncated);
     }
 
     build_heading_tree(&mut headings, lines, &checkboxes, truncated_boundary);

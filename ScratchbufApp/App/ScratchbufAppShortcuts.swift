@@ -13,7 +13,7 @@ public struct ScratchbufAppShortcuts: AppShortcutsProvider {
                 "Open my scratch buffer in \(.applicationName)",
             ],
             shortTitle: "Open *scratch*",
-            systemImageName: "asterisk"
+            systemImageName: "doc.plaintext"
         )
         AppShortcut(
             intent: AppendToScratchIntent(),

@@ -64,15 +64,22 @@ private final class BackgroundTaskToken: @unchecked Sendable {
 }
 #endif
 
-/// Thread-safe state tracking the last IPC snapshot fingerprint and full-buffer mirror revision
+/// Thread-safe state tracking the last IPC snapshot fingerprint, full-buffer mirror revision,
+/// pending `.never`-policy widget reload flag, and last persisted `scratch.txt` revision
 /// published off `@MainActor` on `documentIO.localActor`.
 private final class IPCPublishState: Sendable {
     private struct State: Sendable {
         var lastPublishedSnapshotFingerprint: String?
         var lastPublishedMirrorRevision: Int64 = -1
+        var widgetReloadPending: Bool = false
+        var lastSavedBufferRevision: Int64
     }
 
-    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+    private let lock: OSAllocatedUnfairLock<State>
+
+    init(initialSavedBufferRevision: Int64 = 0) {
+        self.lock = OSAllocatedUnfairLock(initialState: State(lastSavedBufferRevision: initialSavedBufferRevision))
+    }
 
     func snapshotFingerprint() -> String? {
         lock.withLock { $0.lastPublishedSnapshotFingerprint }
@@ -82,6 +89,28 @@ private final class IPCPublishState: Sendable {
         lock.withLock { $0.lastPublishedSnapshotFingerprint = fingerprint }
     }
 
+    func recordSnapshotWritten(fingerprint: String) {
+        lock.withLock {
+            $0.lastPublishedSnapshotFingerprint = fingerprint
+            $0.widgetReloadPending = true
+        }
+    }
+
+    func consumeWidgetReloadIfNeeded(didWriteSnapshot: Bool, reloadWidgets: Bool) -> Bool {
+        guard reloadWidgets else { return false }
+        return lock.withLock { state in
+            let shouldReload = didWriteSnapshot || state.widgetReloadPending
+            if shouldReload {
+                state.widgetReloadPending = false
+            }
+            return shouldReload
+        }
+    }
+
+    func clearWidgetReloadPending() {
+        lock.withLock { $0.widgetReloadPending = false }
+    }
+
     func mirrorRevision() -> Int64 {
         lock.withLock { $0.lastPublishedMirrorRevision }
     }
@@ -89,11 +118,19 @@ private final class IPCPublishState: Sendable {
     func setMirrorRevision(_ revision: Int64) {
         lock.withLock { $0.lastPublishedMirrorRevision = revision }
     }
+
+    func savedBufferRevision() -> Int64 {
+        lock.withLock { $0.lastSavedBufferRevision }
+    }
+
+    func setSavedBufferRevision(_ revision: Int64) {
+        lock.withLock { $0.lastSavedBufferRevision = revision }
+    }
 }
 
 private struct LocalPersistResult: Sendable {
     let writeError: (any Error)?
-    let didWriteSnapshot: Bool
+    let shouldReloadWidgets: Bool
 }
 
 private struct ResolvedStagedAttachment: Sendable {
@@ -206,7 +243,8 @@ public final class ScratchbufStore {
     @ObservationIgnored private var lastBufferModifiedAt: String?
     @ObservationIgnored private var lastDrainedAppendIDs: [String] = []
     @ObservationIgnored private var hasLoadedInitialDrainedAppendIDs: Bool = false
-    @ObservationIgnored private let ipcPublishState = IPCPublishState()
+    @ObservationIgnored private let ipcPublishState: IPCPublishState
+    @ObservationIgnored internal private(set) var widgetTimelineReloadCount: Int = 0
     @ObservationIgnored private var ipcDrainTask: Task<Int, Never>?
     @ObservationIgnored private var ipcDrainNeedsRerun: Bool = false
     @ObservationIgnored private var ipcDrainRerunPreferences: ScratchbufPreferences?
@@ -264,7 +302,10 @@ public final class ScratchbufStore {
         let loadedText = bufferLoad.text
         self.bufferText = loadedText
         self.hasBufferText = !loadedText.isEmpty
-        self.lastBufferModifiedAt = documentIO.loadBufferModificationDate().map { ScratchbufCodec.rfc3339UTC($0) }
+        let bufferModDate = documentIO.loadBufferModificationDate()
+        self.lastBufferModifiedAt = bufferModDate.map { ScratchbufCodec.rfc3339UTC($0) }
+        let initialSavedRevision: Int64 = (bufferLoad.warning == nil && bufferModDate != nil) ? 1 : 0
+        self.ipcPublishState = IPCPublishState(initialSavedBufferRevision: initialSavedRevision)
 
         let archivesLoad = documentIO.loadArchivesIndex()
         self.archiveStore = archivesLoad.document
@@ -455,6 +496,9 @@ public final class ScratchbufStore {
         pushRemote: Bool,
         immediateSpotlight: Bool
     ) {
+        saveTask?.cancel()
+        saveTask = nil
+
         let textSnapshot = bufferText
         let revision = bufferRevision
         let foldSnapshot = makeFoldStateSnapshotForPersistence()
@@ -480,27 +524,32 @@ public final class ScratchbufStore {
             _ = await previousPersist?.value
             let persistResult: LocalPersistResult = await io.localActor.perform {
                 var capturedError: (any Error)?
-                do {
-                    try io.saveBuffer(textSnapshot)
-                } catch {
-                    capturedError = error
+                if publishState.savedBufferRevision() != revision {
+                    do {
+                        try io.saveBuffer(textSnapshot)
+                        publishState.setSavedBufferRevision(revision)
+                    } catch {
+                        capturedError = error
+                    }
                 }
                 io.saveFoldState(foldSnapshot)
-                let wroteSnapshot = Self.publishIPCMirrorAndSnapshot(
+                let shouldReloadWidgets = Self.publishIPCMirrorAndSnapshot(
                     text: textSnapshot,
                     bufferRevision: revision,
                     totalLineCount: lineCount,
                     themeID: themeID,
                     oledBlack: oledBlack,
                     lastDrainedAppendIDs: drainedIDs,
+                    reloadWidgets: reloadWidgets,
                     publishState: publishState
                 )
-                return LocalPersistResult(writeError: capturedError, didWriteSnapshot: wroteSnapshot)
+                return LocalPersistResult(writeError: capturedError, shouldReloadWidgets: shouldReloadWidgets)
             }
             if let writeError = persistResult.writeError, let self {
                 self.showToast(writeError.localizedDescription, isError: true)
             }
-            if reloadWidgets && persistResult.didWriteSnapshot {
+            if persistResult.shouldReloadWidgets {
+                self?.widgetTimelineReloadCount += 1
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
                 #endif
@@ -1339,11 +1388,14 @@ public final class ScratchbufStore {
                 immediateSpotlight: false
             )
             let persistTask = latestLocalPersistTask
-            latestLocalPersistTask = Task { @MainActor in
+            let publishState = ipcPublishState
+            latestLocalPersistTask = Task { @MainActor [weak self] in
                 _ = await persistTask?.value
                 await io.localActor.perform {
                     _ = ScratchbufIPCStore.removeDrainedCheckboxToggles(ids: drainedIDs)
+                    publishState.clearWidgetReloadPending()
                 }
+                self?.widgetTimelineReloadCount += 1
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
                 #endif
@@ -1683,9 +1735,9 @@ public final class ScratchbufStore {
         let publishState = ipcPublishState
 
         let previousPersist = latestLocalPersistTask
-        latestLocalPersistTask = Task { @MainActor in
+        latestLocalPersistTask = Task { @MainActor [weak self] in
             _ = await previousPersist?.value
-            let didWriteSnapshot: Bool = await io.localActor.perform {
+            let shouldReloadWidgets: Bool = await io.localActor.perform {
                 Self.publishIPCMirrorAndSnapshot(
                     text: textSnapshot,
                     bufferRevision: revision,
@@ -1693,10 +1745,12 @@ public final class ScratchbufStore {
                     themeID: themeID,
                     oledBlack: oledBlack,
                     lastDrainedAppendIDs: drainedIDs,
+                    reloadWidgets: reloadWidgets,
                     publishState: publishState
                 )
             }
-            if reloadWidgets && didWriteSnapshot {
+            if shouldReloadWidgets {
+                self?.widgetTimelineReloadCount += 1
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
                 #endif
@@ -1797,6 +1851,7 @@ public final class ScratchbufStore {
         themeID: ScratchbufThemeID,
         oledBlack: Bool,
         lastDrainedAppendIDs: [String],
+        reloadWidgets: Bool,
         publishState: IPCPublishState
     ) -> Bool {
         // 1. Gate `full_buffer.txt` mirror writes by `bufferRevision`, skipping redundant cold-launch rewrites.
@@ -1820,42 +1875,48 @@ public final class ScratchbufStore {
             lastDrainedAppendIDs: lastDrainedAppendIDs
         )
 
+        var didWriteSnapshot = false
         let previousFingerprint = publishState.snapshotFingerprint()
-        if previousFingerprint == fingerprint {
-            return false
-        }
+        if previousFingerprint != fingerprint {
+            var matchesOnDisk = false
+            if previousFingerprint == nil,
+               let existing = ScratchbufIPCStore.loadSnapshot(),
+               let existingItems = existing.tailLineItems {
+                let existingFP = computeSnapshotFingerprint(
+                    totalLineCount: existing.totalLineCount,
+                    themeID: existing.themeID,
+                    oledBlack: existing.oledBlack,
+                    isEmpty: existing.isEmpty,
+                    tailItems: existingItems,
+                    lastDrainedAppendIDs: existing.lastDrainedAppendIDs
+                )
+                if existingFP == fingerprint {
+                    publishState.setSnapshotFingerprint(fingerprint)
+                    matchesOnDisk = true
+                }
+            }
 
-        if previousFingerprint == nil,
-           let existing = ScratchbufIPCStore.loadSnapshot(),
-           let existingItems = existing.tailLineItems {
-            let existingFP = computeSnapshotFingerprint(
-                totalLineCount: existing.totalLineCount,
-                themeID: existing.themeID,
-                oledBlack: existing.oledBlack,
-                isEmpty: existing.isEmpty,
-                tailItems: existingItems,
-                lastDrainedAppendIDs: existing.lastDrainedAppendIDs
-            )
-            if existingFP == fingerprint {
-                publishState.setSnapshotFingerprint(fingerprint)
-                return false
+            if !matchesOnDisk {
+                let snapshot = SharedBufferSnapshot(
+                    tailLines: tailLines,
+                    tailLineItems: tailItems,
+                    totalLineCount: totalLineCount,
+                    themeID: themeID,
+                    oledBlack: oledBlack,
+                    isEmpty: isEmpty,
+                    lastDrainedAppendIDs: lastDrainedAppendIDs
+                )
+                if ScratchbufIPCStore.saveSnapshot(snapshot) {
+                    publishState.recordSnapshotWritten(fingerprint: fingerprint)
+                    didWriteSnapshot = true
+                }
             }
         }
 
-        let snapshot = SharedBufferSnapshot(
-            tailLines: tailLines,
-            tailLineItems: tailItems,
-            totalLineCount: totalLineCount,
-            themeID: themeID,
-            oledBlack: oledBlack,
-            isEmpty: isEmpty,
-            lastDrainedAppendIDs: lastDrainedAppendIDs
+        return publishState.consumeWidgetReloadIfNeeded(
+            didWriteSnapshot: didWriteSnapshot,
+            reloadWidgets: reloadWidgets
         )
-        let saved = ScratchbufIPCStore.saveSnapshot(snapshot)
-        if saved {
-            publishState.setSnapshotFingerprint(fingerprint)
-        }
-        return saved
     }
 
     // MARK: - Plain-Text Attachments (Local-First + Optional Folder Sync)

@@ -3,6 +3,18 @@
 All notable changes to `scratchbuf-ios` are documented here.  
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [1.2.2] - 2026-12-21
+
+### Changed
+- **Zero-Asterisk Emacs `;;` App Icons & System Symbols:** Replaced asterisk-styled app icons with crisp Emacs `;;` Light, Dark, and Tinted icons and updated Control Center, Lock Screen widget, and App Shortcuts symbols to `"doc.plaintext"`.
+- **Skip Redundant 1 MB `scratch.txt` Rewrites & Duplicate Post-IPC Saves:** Tracked `lastSavedBufferRevision` on `IPCPublishState` (initialized to `1` when `loadBuffer()` reads an existing non-quarantined file, `0` otherwise) so idle or already-flushed background persists skip rewriting `scratch.txt`, and canceled pending debounced `saveTask` timers inside `enqueueBackgroundLocalPersist` so `applyDrainedAppends` never triggers a duplicate flush 250ms later.
+- **Off-`@MainActor` Share Extension Staging:** Routed `UTType.fileURL` items past step 4 (`UTType.url`) into background `stageFileProvider` (step 8) and dispatched `stageFileFromDisk` / `stageRawData` via `Task.detached(priority: .userInitiated)` so staging up to 50 MB files never blocks the Share Sheet main thread.
+
+### Fixed
+- **16 KB–32 KB Incremental-Styling Dead Zone & Boundary Chunk Coverage (`EditorStyler`):** Lowered `ensureStyledForViewport` threshold to `totalLen > fullPassThreshold` (`16 KB`), invalidated `styledChunks` from `dirtyLines.location / chunkUTF16Size` onward on incremental edits, and restricted `markChunksStyled(for:totalLen:)` to chunks completely covered by the styled range so scrolling always styles every revealed boundary chunk.
+- **Ghost Pill Long-Press Stale Revision (`EditorOverlayManager`):** Captured `[weak self, weak pill]` in `makeGhostContextMenu` and forwarded live `pill.ghostRevision` instead of a stale by-value revision so long-press `Commit Result` succeeds even after edits elsewhere in the buffer.
+- **Home/Lock Screen Widget Reloads After Debounced Edits & Theme Changes (`ScratchbufStore`):** Added `widgetReloadPending` to `IPCPublishState` (set on every `saveSnapshot` write and consumed on `reloadWidgets: true`) so `.never`-policy widgets always refresh on backgrounding after edits or theme/OLED changes while preserving zero reloads on idle open→background.
+
 ## [1.2.1] - 2026-12-21
 
 ### Changed

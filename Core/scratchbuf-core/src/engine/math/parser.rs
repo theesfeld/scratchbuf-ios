@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use super::{Currency, MathVal};
 use crate::engine::types::MAX_AST_DEPTH;
 
-#[derive(Debug, Clone, PartialEq)]
-enum Tok {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tok<'a> {
     Num(f64, Option<Currency>, bool),
-    Ident(String),
+    Ident(&'a str),
     Plus,
     Minus,
     Star,
@@ -40,7 +40,22 @@ impl EvalOutput {
 }
 
 pub fn is_builtin_func(name: &str) -> bool {
-    matches!(name, "sqrt" | "round" | "abs")
+    name.eq_ignore_ascii_case("sqrt")
+        || name.eq_ignore_ascii_case("round")
+        || name.eq_ignore_ascii_case("abs")
+}
+
+/// Zero-allocation case-insensitive lookup into `vars` using a stack `[u8; 32]` buffer.
+pub fn lookup_var_ci(vars: &HashMap<String, MathVal>, raw_name: &str) -> Option<MathVal> {
+    if vars.is_empty() || raw_name.is_empty() || raw_name.len() > 32 || !raw_name.is_ascii() {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    for (dst, &b) in buf.iter_mut().zip(raw_name.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let key = std::str::from_utf8(&buf[..raw_name.len()]).ok()?;
+    vars.get(key).copied()
 }
 
 /// Parse a `0x`/`0b`/`0o` integer literal starting at `start`.
@@ -200,80 +215,109 @@ pub fn scan_number(src: &str, start: usize, allow_radix: bool) -> Option<(f64, u
     Some((num, i, false))
 }
 
-fn tokenize(src: &str) -> Option<Vec<Tok>> {
+fn tokenize_non_ascii(src: &str, i: usize, tokens: &mut Vec<Tok<'_>>) -> Option<usize> {
+    let ch = src[i..].chars().next()?;
+    let next = i + ch.len_utf8();
+    if ch.is_whitespace() {
+        return Some(next);
+    }
+    if let Some(cur) = Currency::from_char(ch) {
+        let (num, next_i, _) = scan_number(src, next, false)?;
+        tokens.push(Tok::Num(num, Some(cur), false));
+        return Some(next_i);
+    }
+    match ch {
+        '−' => tokens.push(Tok::Minus),
+        '×' => tokens.push(Tok::Star),
+        '÷' => tokens.push(Tok::Slash),
+        _ => return None,
+    }
+    Some(next)
+}
+
+fn tokenize_into<'a>(src: &'a str, tokens: &mut Vec<Tok<'a>>) -> bool {
+    tokens.clear();
     let bytes = src.as_bytes();
     let mut i = 0usize;
-    let mut tokens = Vec::new();
     let mut iter_guard = 0usize;
 
     while i < bytes.len() {
         iter_guard += 1;
         if iter_guard > 2_048 {
-            return None;
+            return false;
         }
-        let ch = src[i..].chars().next()?;
-        if ch.is_whitespace() {
-            i += ch.len_utf8();
-            continue;
-        }
-        if let Some(cur) = Currency::from_char(ch) {
-            let num_start = i + ch.len_utf8();
-            let (num, next_i, _) = scan_number(src, num_start, false)?;
-            tokens.push(Tok::Num(num, Some(cur), false));
+        let b = bytes[i];
+        if b >= 0x80 {
+            let Some(next_i) = tokenize_non_ascii(src, i, tokens) else {
+                return false;
+            };
             i = next_i;
             continue;
         }
-        match ch {
-            '+' => {
+        if b.is_ascii_whitespace() || b == 0x0B {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'$' => {
+                let Some((num, next_i, _)) = scan_number(src, i + 1, false) else {
+                    return false;
+                };
+                tokens.push(Tok::Num(num, Some(Currency::Usd), false));
+                i = next_i;
+            }
+            b'+' => {
                 tokens.push(Tok::Plus);
                 i += 1;
             }
-            '-' | '−' => {
+            b'-' => {
                 tokens.push(Tok::Minus);
-                i += ch.len_utf8();
+                i += 1;
             }
-            '*' | '×' => {
+            b'*' => {
                 tokens.push(Tok::Star);
-                i += ch.len_utf8();
+                i += 1;
             }
-            '/' | '÷' => {
+            b'/' => {
                 tokens.push(Tok::Slash);
-                i += ch.len_utf8();
+                i += 1;
             }
-            '^' => {
+            b'^' => {
                 tokens.push(Tok::Caret);
                 i += 1;
             }
-            '%' => {
+            b'%' => {
                 tokens.push(Tok::Percent);
                 i += 1;
             }
-            '(' => {
+            b'(' => {
                 tokens.push(Tok::LParen);
                 i += 1;
             }
-            ')' => {
+            b')' => {
                 tokens.push(Tok::RParen);
                 i += 1;
             }
-            '0'..='9' | '.' => {
-                let (num, next_i, is_radix) = scan_number(src, i, true)?;
+            b'0'..=b'9' | b'.' => {
+                let Some((num, next_i, is_radix)) = scan_number(src, i, true) else {
+                    return false;
+                };
                 tokens.push(Tok::Num(num, None, is_radix));
                 i = next_i;
             }
-            'a'..='z' | 'A'..='Z' | '_' => {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
                 i += 1;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                tokens.push(Tok::Ident(src[start..i].to_ascii_lowercase()));
+                tokens.push(Tok::Ident(&src[start..i]));
             }
-            _ => return None,
+            _ => return false,
         }
     }
 
-    Some(tokens)
+    true
 }
 
 fn combine_add_currency(a: Option<Currency>, b: Option<Currency>) -> Result<Option<Currency>, ()> {
@@ -369,18 +413,18 @@ fn apply_div(lhs: MathVal, rhs: MathVal) -> Option<MathVal> {
     }
 }
 
-struct Parser<'a> {
-    tokens: &'a [Tok],
+struct Parser<'a, 'b> {
+    tokens: &'b [Tok<'a>],
     pos: usize,
-    vars: &'a HashMap<String, MathVal>,
+    vars: &'b HashMap<String, MathVal>,
     last_result: Option<MathVal>,
     flags: u8,
 }
 
-impl<'a> Parser<'a> {
+impl<'a, 'b> Parser<'a, 'b> {
     fn new(
-        tokens: &'a [Tok],
-        vars: &'a HashMap<String, MathVal>,
+        tokens: &'b [Tok<'a>],
+        vars: &'b HashMap<String, MathVal>,
         last_result: Option<MathVal>,
     ) -> Self {
         Self {
@@ -392,21 +436,22 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn peek(&self) -> Option<&Tok> {
-        self.tokens.get(self.pos)
+    fn peek(&self) -> Option<Tok<'a>> {
+        self.tokens.get(self.pos).copied()
     }
 
-    fn bump(&mut self) -> Option<&Tok> {
-        let tok = self.tokens.get(self.pos)?;
+    fn bump(&mut self) -> Option<Tok<'a>> {
+        let tok = self.tokens.get(self.pos).copied()?;
         self.pos += 1;
         Some(tok)
     }
 
     fn is_resolvable_ident(&self, name: &str) -> bool {
-        name == "pi"
+        name.eq_ignore_ascii_case("pi")
             || is_builtin_func(name)
-            || self.vars.contains_key(name)
-            || (matches!(name, "ans" | "prev") && self.last_result.is_some())
+            || lookup_var_ci(self.vars, name).is_some()
+            || ((name.eq_ignore_ascii_case("ans") || name.eq_ignore_ascii_case("prev"))
+                && self.last_result.is_some())
     }
 
     fn parse_expr(&mut self, depth: usize) -> Option<MathVal> {
@@ -460,7 +505,7 @@ impl<'a> Parser<'a> {
                     self.flags |= EVAL_USED_OP;
                     lhs = apply_div(lhs, rhs)?;
                 }
-                Tok::Ident(word) if word == "of" => {
+                Tok::Ident(word) if word.eq_ignore_ascii_case("of") => {
                     if !matches!(lhs, MathVal::Percent(_)) {
                         break;
                     }
@@ -544,14 +589,14 @@ impl<'a> Parser<'a> {
         if depth > MAX_AST_DEPTH {
             return None;
         }
-        match self.bump()?.clone() {
+        match self.bump()? {
             Tok::Num(n, cur, is_radix) => {
                 if is_radix {
                     self.flags |= EVAL_USED_RADIX;
                 }
                 Some(MathVal::Scalar(n, cur))
             }
-            Tok::Ident(name) => self.parse_ident(&name, depth),
+            Tok::Ident(name) => self.parse_ident(name, depth),
             Tok::LParen => {
                 let inner = self.parse_expr(depth + 1)?;
                 if !matches!(self.bump(), Some(Tok::RParen)) {
@@ -573,21 +618,24 @@ impl<'a> Parser<'a> {
             self.flags |= EVAL_USED_OP;
             let v = arg.as_scalar()?;
             let cur = arg.currency();
-            return match name {
-                "sqrt" => (v >= 0.0).then(|| MathVal::Scalar(v.sqrt(), None)),
-                "round" => Some(MathVal::Scalar(v.round(), cur)),
-                "abs" => Some(MathVal::Scalar(v.abs(), cur)),
-                _ => None,
+            return if name.eq_ignore_ascii_case("sqrt") {
+                (v >= 0.0).then(|| MathVal::Scalar(v.sqrt(), None))
+            } else if name.eq_ignore_ascii_case("round") {
+                Some(MathVal::Scalar(v.round(), cur))
+            } else if name.eq_ignore_ascii_case("abs") {
+                Some(MathVal::Scalar(v.abs(), cur))
+            } else {
+                None
             };
         }
-        if name == "pi" {
+        if name.eq_ignore_ascii_case("pi") {
             return Some(MathVal::Scalar(std::f64::consts::PI, None));
         }
-        if let Some(&bound) = self.vars.get(name) {
+        if let Some(bound) = lookup_var_ci(self.vars, name) {
             self.flags |= EVAL_USED_VAR;
             return Some(bound);
         }
-        if matches!(name, "ans" | "prev")
+        if (name.eq_ignore_ascii_case("ans") || name.eq_ignore_ascii_case("prev"))
             && let Some(prev) = self.last_result
         {
             self.flags |= EVAL_USED_VAR;
@@ -598,22 +646,22 @@ impl<'a> Parser<'a> {
 }
 
 /// Evaluate an arithmetic / percentage / variable / duration / radix expression.
-pub fn eval_arithmetic(
-    expr: &str,
+pub fn eval_arithmetic<'a>(
+    expr: &'a str,
     vars: &HashMap<String, MathVal>,
     last_result: Option<MathVal>,
+    tok_buf: &mut Vec<Tok<'a>>,
 ) -> Option<EvalOutput> {
     // Do not misinterpret a bare ISO civil date (`2026-12-21`) as `2026 - 12 - 21`.
     if super::units::parse_iso_date(expr.trim()).is_some() {
         return None;
     }
-    let tokens = tokenize(expr)?;
-    if tokens.is_empty() {
+    if !tokenize_into(expr, tok_buf) || tok_buf.is_empty() {
         return None;
     }
-    let mut parser = Parser::new(&tokens, vars, last_result);
+    let mut parser = Parser::new(tok_buf, vars, last_result);
     let val = parser.parse_expr(0)?;
-    if parser.pos != tokens.len() || !val.is_finite() {
+    if parser.pos != tok_buf.len() || !val.is_finite() {
         return None;
     }
     Some(EvalOutput {

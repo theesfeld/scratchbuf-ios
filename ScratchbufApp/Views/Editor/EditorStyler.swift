@@ -519,7 +519,7 @@ public final class EditorStyler {
             }
             storage.endEditing()
 
-            markChunksStyled(for: spanTargetRange)
+            markChunksStyled(for: spanTargetRange, totalLen: totalLen)
         } else {
             // Incremental keystroke styling: ONLY reset & restyle dirty line/viewport window!
             let storageNS = storage.string as NSString
@@ -556,14 +556,14 @@ public final class EditorStyler {
             }
             storage.endEditing()
 
-            // Invalidate off-screen chunks after the edited range so scrolling refreshes any shifted/fenced content.
-            let targetEndChunk = (targetRange.location + targetRange.length) / Self.chunkUTF16Size
-            styledChunks = styledChunks.filter { $0 <= targetEndChunk }
-            markChunksStyled(for: targetRange)
+            // Invalidate off-screen chunks from the edited line onward so scrolling refreshes any shifted/fenced content.
+            let dirtyStartChunk = dirtyLines.location / Self.chunkUTF16Size
+            styledChunks = styledChunks.filter { $0 < dirtyStartChunk }
+            markChunksStyled(for: targetRange, totalLen: totalLen)
         }
     }
 
-    /// Lazily styles unstyled chunks revealed during scrolling of large (>32 KB) documents.
+    /// Lazily styles unstyled chunks revealed during scrolling of large (>16 KB) documents.
     public func ensureStyledForViewport(
         in tv: ScratchUITextView,
         analysis: ScratchbufAnalysisDTO,
@@ -574,7 +574,7 @@ public final class EditorStyler {
     ) {
         let storage = tv.textStorage
         let totalLen = storage.length
-        guard totalLen > Self.fullPassThreshold * 2, tv.markedTextRange == nil else { return }
+        guard totalLen > Self.fullPassThreshold, tv.markedTextRange == nil else { return }
 
         let vp = Self.visibleUTF16Range(in: tv, padding: 1_024)
         guard vp.length > 0 else { return }
@@ -615,7 +615,7 @@ public final class EditorStyler {
         }
         storage.endEditing()
 
-        markChunksStyled(for: targetRange)
+        markChunksStyled(for: targetRange, totalLen: totalLen)
     }
 
     // MARK: - Bounded Span Indexing & Protected Range Computation
@@ -1128,12 +1128,19 @@ public final class EditorStyler {
         return NSRange(location: loc, length: len)
     }
 
-    private func markChunksStyled(for range: NSRange) {
-        guard range.length > 0 else { return }
-        let startChunk = range.location / Self.chunkUTF16Size
-        let endChunk = max(startChunk, (range.location + range.length - 1) / Self.chunkUTF16Size)
+    private func markChunksStyled(for range: NSRange, totalLen: Int) {
+        guard range.length > 0, totalLen > 0 else { return }
+        let rangeStart = range.location
+        let rangeEnd = min(range.location + range.length, totalLen)
+        guard rangeEnd > rangeStart else { return }
+        let startChunk = rangeStart / Self.chunkUTF16Size
+        let endChunk = max(startChunk, (rangeEnd - 1) / Self.chunkUTF16Size)
         for chunk in startChunk...endChunk {
-            styledChunks.insert(chunk)
+            let chunkStart = chunk * Self.chunkUTF16Size
+            let chunkEnd = min((chunk + 1) * Self.chunkUTF16Size, totalLen)
+            if rangeStart <= chunkStart && rangeEnd >= chunkEnd {
+                styledChunks.insert(chunk)
+            }
         }
     }
 

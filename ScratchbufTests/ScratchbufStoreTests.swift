@@ -1122,4 +1122,63 @@ struct ScratchbufStoreTests {
         #expect(secondDrain == 0)
         #expect(store.quickCaptureTriggerID == 1)
     }
+
+    // MARK: - v1.2.2 Pending Widget Reload & Redundant Disk Write Skipping
+
+    @Test("widgetReloadPending triggers reload on background after debounced save/theme change and skips idle reloads")
+    func widgetReloadPendingTriggersOnBackgroundAndSkipsIdleReloads() async throws {
+        let (store, prefs, dir, _, defaults) = makeIsolatedStore()
+        defer {
+            ScratchbufIPCStore.testOverrideContainerURL = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // Seed initial persisted buffer & IPC snapshot, then simulate a fresh cold launch.
+        store.updateBufferText("Initial persisted note", preferences: prefs)
+        await store.flushPersistenceAsync(preferences: prefs, reloadWidgets: true)
+        #expect(store.widgetTimelineReloadCount == 1)
+
+        let bufferURL = dir.appendingPathComponent("scratch.txt")
+        let seededDate = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: seededDate], ofItemAtPath: bufferURL.path)
+
+        let coldStore = ScratchbufStore(documentIO: ScratchbufDocumentIO(baseDirectory: dir))
+        coldStore.reanalyze(preferences: prefs)
+
+        // 1. Idle open -> background must NOT reload widgets and must NOT rewrite unchanged scratch.txt.
+        await coldStore.flushPersistenceAsync(preferences: prefs, reloadWidgets: true)
+        #expect(coldStore.widgetTimelineReloadCount == 0)
+        let modAfterIdle = try FileManager.default.attributesOfItem(atPath: bufferURL.path)[.modificationDate] as? Date
+        #expect(modAfterIdle == seededDate)
+
+        // 2. Edit + 250ms debounced save (reloadWidgets: false) writes snapshot & marks reload pending without reloading yet.
+        coldStore.updateBufferText("Edited note before background", preferences: prefs)
+        await coldStore.flushPersistenceAsync(preferences: prefs, reloadWidgets: false)
+        #expect(coldStore.widgetTimelineReloadCount == 0)
+
+        let modAfterEdit = try FileManager.default.attributesOfItem(atPath: bufferURL.path)[.modificationDate] as? Date
+        #expect(modAfterEdit != seededDate)
+        let postEditDate = Date(timeIntervalSince1970: 1_700_000_500)
+        try FileManager.default.setAttributes([.modificationDate: postEditDate], ofItemAtPath: bufferURL.path)
+
+        // 3. Backgrounding (reloadWidgets: true) MUST consume widgetReloadPending & reload once without rewriting scratch.txt.
+        await coldStore.flushPersistenceAsync(preferences: prefs, reloadWidgets: true)
+        #expect(coldStore.widgetTimelineReloadCount == 1)
+        let modAfterBg = try FileManager.default.attributesOfItem(atPath: bufferURL.path)[.modificationDate] as? Date
+        #expect(modAfterBg == postEditDate)
+
+        // 4. Subsequent idle backgrounding must NOT reload again.
+        await coldStore.flushPersistenceAsync(preferences: prefs, reloadWidgets: true)
+        #expect(coldStore.widgetTimelineReloadCount == 1)
+
+        // 5. Theme change (reloadWidgets: false) re-arms widgetReloadPending so next backgrounding reloads once.
+        let themedPrefs = ScratchbufPreferences(defaults: defaults)
+        themedPrefs.themeID = .nord
+        coldStore.publishKeychainSnapshot(preferences: themedPrefs, reloadWidgets: false)
+        await coldStore.waitForPendingLocalWrites()
+        #expect(coldStore.widgetTimelineReloadCount == 1)
+
+        await coldStore.flushPersistenceAsync(preferences: themedPrefs, reloadWidgets: true)
+        #expect(coldStore.widgetTimelineReloadCount == 2)
+    }
 }

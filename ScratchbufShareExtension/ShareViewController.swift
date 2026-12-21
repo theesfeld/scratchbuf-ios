@@ -191,8 +191,9 @@ final class ShareViewController: UIViewController {
                     }
                 }
 
-                // 4. Web URL (ignore non-http(s) file:// URLs as plain text links)
-                if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+                // 4. Web URL (let UTType.fileURL fall through to background stageFileProvider in step 8)
+                if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
+                   !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                     if let url = await loadURL(from: provider) {
                         if Self.isWebURL(url) {
                             if foundURL == nil {
@@ -205,12 +206,15 @@ final class ShareViewController: UIViewController {
                             if stagedAttachments.count < Self.maxStagedAttachmentsPerShare {
                                 let ext = url.pathExtension.isEmpty ? nil : url.pathExtension
                                 let isImg = Self.isImageURL(url)
-                                switch Self.stageFileFromDisk(
-                                    url,
-                                    suggestedName: suggestedName,
-                                    preferredExtension: ext,
-                                    isImage: isImg
-                                ) {
+                                let result = await Task.detached(priority: .userInitiated) {
+                                    Self.stageFileFromDisk(
+                                        url,
+                                        suggestedName: suggestedName,
+                                        preferredExtension: ext,
+                                        isImage: isImg
+                                    )
+                                }.value
+                                switch result {
                                 case .staged(let attachment):
                                     stagedAttachments.append(attachment)
                                 case .oversized:
@@ -374,7 +378,10 @@ final class ShareViewController: UIViewController {
                     preferredExtension: encoded.ext,
                     isImage: true
                 )
-                return Self.stageRawData(encoded.data, originalFilename: fallbackName, isImage: true)
+                let rawData = encoded.data
+                return await Task.detached(priority: .userInitiated) {
+                    Self.stageRawData(rawData, originalFilename: fallbackName, isImage: true)
+                }.value
             }
         }
 

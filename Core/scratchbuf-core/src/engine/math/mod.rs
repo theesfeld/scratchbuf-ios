@@ -19,10 +19,11 @@ use super::types::{
     byte_to_utf16, truncate_utf8,
 };
 use format::{format_duration, format_math_val, format_number};
-use parser::{eval_arithmetic, scan_number};
+use parser::{Tok, eval_arithmetic, lookup_var_ci, scan_number};
 use units::{
     Dim, eval_base_conversion, eval_conversion, eval_date_expr, eval_duration_expr, lookup_unit,
     lookup_unit_two_words, parse_duration_atom, parse_iso_date, split_attached_number_unit,
+    split_to_or_in,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,7 +362,15 @@ fn parse_committed_value(rhs_raw: &str) -> Option<MathVal> {
 
 /// Extract a standalone trailing line-item number from a list-prefix-stripped non-URL line.
 fn extract_line_item_number(stripped: &str) -> Option<(f64, Option<Currency>)> {
-    let last_tok = stripped.split_whitespace().next_back()?;
+    let trimmed_end = stripped.trim_end();
+    let last_b = *trimmed_end.as_bytes().last()?;
+    if !matches!(
+        last_b,
+        b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' | b'k' | b'K' | b'M' | b'.' | b',' | b';'
+    ) {
+        return None;
+    }
+    let last_tok = trimmed_end.split_whitespace().next_back()?;
     if let Some(item) = parse_standalone_item_number(last_tok) {
         return Some(item);
     }
@@ -413,8 +422,10 @@ struct EvalState<'a> {
     agg: RunningAgg,
     last_result: Option<MathVal>,
     truncated: bool,
+    has_date_var: bool,
     md_fence: Option<(u8, usize)>,
     org_block_type: Option<&'a str>,
+    tok_buf: Vec<Tok<'a>>,
 }
 
 impl<'a> EvalState<'a> {
@@ -427,14 +438,19 @@ impl<'a> EvalState<'a> {
             agg: RunningAgg::new(),
             last_result: None,
             truncated: false,
+            has_date_var: false,
             md_fence: None,
             org_block_type: None,
+            tok_buf: Vec::new(),
         }
     }
 
     fn bind_var(&mut self, name: &str, val: MathVal) {
         let key = name.to_ascii_lowercase();
         if self.vars.contains_key(&key) || self.vars.len() < MAX_VARIABLES {
+            if matches!(val, MathVal::Date(_)) {
+                self.has_date_var = true;
+            }
             self.vars.insert(key, val);
         }
     }
@@ -496,16 +512,60 @@ impl<'a> EvalState<'a> {
         false
     }
 
-    fn eval_assign_rhs(&self, rhs: &str) -> Option<MathVal> {
-        if let Some(eval) = eval_arithmetic(rhs, &self.vars, self.last_result) {
+    fn eval_assign_rhs(&mut self, rhs: &'a str) -> Option<MathVal> {
+        let bytes = rhs.as_bytes();
+        let first = *bytes.first()?;
+        if first < 0x80
+            && !matches!(
+                first,
+                b'0'..=b'9'
+                    | b'.'
+                    | b'+'
+                    | b'-'
+                    | b'('
+                    | b'$'
+                    | b'a'..=b'z'
+                    | b'A'..=b'Z'
+                    | b'_'
+            )
+        {
+            return None;
+        }
+        // Fast path for bare single-word identifier RHS (`key = val`, `x = prev`, `a = pi`).
+        if (first.is_ascii_alphabetic() || first == b'_')
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            if rhs.eq_ignore_ascii_case("pi") {
+                return Some(MathVal::Scalar(std::f64::consts::PI, None));
+            }
+            if let Some(bound) = lookup_var_ci(&self.vars, rhs) {
+                return Some(bound);
+            }
+            if rhs.eq_ignore_ascii_case("ans") || rhs.eq_ignore_ascii_case("prev") {
+                return self.last_result;
+            }
+            return None;
+        }
+
+        if let Some(eval) = eval_arithmetic(rhs, &self.vars, self.last_result, &mut self.tok_buf) {
             return Some(eval.val);
         }
-        if let Some((secs, has_days)) = eval_duration_expr(rhs, &self.vars, self.last_result)
-            .or_else(|| parse_duration_atom(rhs))
+        if let Some((secs, has_days)) =
+            eval_duration_expr(rhs, &self.vars, self.last_result, &mut self.tok_buf).or_else(|| {
+                if first.is_ascii_alphabetic() || matches!(first, b'_' | b'$') {
+                    None
+                } else {
+                    parse_duration_atom(rhs)
+                }
+            })
         {
             return Some(MathVal::Duration(secs, has_days));
         }
-        if let Some((_, val)) = eval_date_expr(rhs, &self.vars, self.last_result) {
+        if let Some((_, val)) =
+            eval_date_expr(rhs, &self.vars, self.last_result, self.has_date_var)
+        {
             return Some(val);
         }
         if let Some(days) = parse_iso_date(rhs) {
@@ -555,7 +615,7 @@ impl<'a> EvalState<'a> {
         true
     }
 
-    fn eval_trailing_eq_line(&mut self, line: &LineSlice<'_>, trimmed_end: &str, lhs: &str) {
+    fn eval_trailing_eq_line(&mut self, line: &LineSlice<'a>, trimmed_end: &'a str, lhs: &'a str) {
         if lhs.ends_with(['=', '!', '<', '>']) {
             return;
         }
@@ -608,7 +668,7 @@ impl<'a> EvalState<'a> {
 
     fn eval_single_clause(
         &mut self,
-        clause: &str,
+        clause: &'a str,
         line_index: u32,
         utf16_offset: u32,
         trailing_u16: u32,
@@ -616,42 +676,57 @@ impl<'a> EvalState<'a> {
         if self.try_vertical_agg(clause, line_index, utf16_offset, trailing_u16) {
             return true;
         }
-        if let Some((formatted, num)) = eval_base_conversion(clause, &self.vars, self.last_result) {
-            self.push_ghost(line_index, utf16_offset, trailing_u16, &formatted, false);
-            self.last_result = Some(MathVal::Scalar(num, None));
-            self.agg.push(num, None);
-            return true;
+        if let Some((lhs_raw, rhs_raw)) = split_to_or_in(clause) {
+            if let Some((formatted, num)) = eval_base_conversion(
+                lhs_raw,
+                rhs_raw,
+                &self.vars,
+                self.last_result,
+                &mut self.tok_buf,
+            ) {
+                self.push_ghost(line_index, utf16_offset, trailing_u16, &formatted, false);
+                self.last_result = Some(MathVal::Scalar(num, None));
+                self.agg.push(num, None);
+                return true;
+            }
+            if let Some((raw_num, unit_label, dim)) = eval_conversion(
+                lhs_raw,
+                rhs_raw,
+                &self.vars,
+                self.last_result,
+                &mut self.tok_buf,
+            ) {
+                let num = if raw_num == 0.0 { 0.0 } else { raw_num };
+                let max_dec = if num != 0.0 && num.abs() < 1.0 { 6 } else { 2 };
+                let (num_str, was_rounded) = format_number(num, max_dec);
+                let formatted = format!("{num_str} {unit_label}");
+                self.push_ghost(line_index, utf16_offset, trailing_u16, &formatted, was_rounded);
+                self.last_result = Some(if dim == Dim::Time {
+                    let secs = lookup_unit(unit_label).map_or(num, |u| num * u.to_base);
+                    MathVal::Duration(secs, unit_label == "day" || unit_label == "wk")
+                } else {
+                    MathVal::Scalar(num, None)
+                });
+                self.agg.push(num, None);
+                return true;
+            }
         }
-        if let Some((raw_num, unit_label, dim)) =
-            eval_conversion(clause, &self.vars, self.last_result)
+        if let Some((formatted, val)) =
+            eval_date_expr(clause, &self.vars, self.last_result, self.has_date_var)
         {
-            let num = if raw_num == 0.0 { 0.0 } else { raw_num };
-            let max_dec = if num != 0.0 && num.abs() < 1.0 { 6 } else { 2 };
-            let (num_str, was_rounded) = format_number(num, max_dec);
-            let formatted = format!("{num_str} {unit_label}");
-            self.push_ghost(line_index, utf16_offset, trailing_u16, &formatted, was_rounded);
-            self.last_result = Some(if dim == Dim::Time {
-                let secs = lookup_unit(unit_label).map_or(num, |u| num * u.to_base);
-                MathVal::Duration(secs, unit_label == "day" || unit_label == "wk")
-            } else {
-                MathVal::Scalar(num, None)
-            });
-            self.agg.push(num, None);
-            return true;
-        }
-        if let Some((formatted, val)) = eval_date_expr(clause, &self.vars, self.last_result) {
             self.push_ghost(line_index, utf16_offset, trailing_u16, &formatted, false);
             self.last_result = Some(val);
             return true;
         }
-        if let Some((secs, has_days)) = eval_duration_expr(clause, &self.vars, self.last_result)
+        if let Some((secs, has_days)) =
+            eval_duration_expr(clause, &self.vars, self.last_result, &mut self.tok_buf)
             && let Some((formatted, was_rounded)) = format_duration(secs, has_days)
         {
             self.push_ghost(line_index, utf16_offset, trailing_u16, &formatted, was_rounded);
             self.last_result = Some(MathVal::Duration(secs, has_days));
             return true;
         }
-        if let Some(eval) = eval_arithmetic(clause, &self.vars, self.last_result)
+        if let Some(eval) = eval_arithmetic(clause, &self.vars, self.last_result, &mut self.tok_buf)
             && eval.is_triggerable()
             && let Some((formatted, was_rounded)) = format_math_val(eval.val)
         {
@@ -665,7 +740,7 @@ impl<'a> EvalState<'a> {
         false
     }
 
-    fn eval_non_trailing_eq_line(&mut self, line: &LineSlice<'_>) {
+    fn eval_non_trailing_eq_line(&mut self, line: &LineSlice<'a>) {
         let raw = line.content;
         let (stripped_raw, strip_offset) = strip_list_prefix(raw, self.mode);
 
@@ -706,9 +781,9 @@ impl<'a> EvalState<'a> {
 
     fn handle_single_eq_line(
         &mut self,
-        line: &LineSlice<'_>,
-        lhs_var: &str,
-        rhs_expr: &str,
+        line: &LineSlice<'a>,
+        lhs_var: &'a str,
+        rhs_expr: &'a str,
         strip_offset: usize,
     ) {
         let name = lhs_var.trim();
@@ -747,13 +822,29 @@ impl<'a> EvalState<'a> {
         // Committed calculation (`45 + 18 = 63`, `10% + 20% = 30%`, `1h 30m + 45m = 2h 15m`, `60mph to km/h = 96.56 km/h`)
         if let Some(committed) = parse_committed_value(rhs) {
             let (clauses, clause_len) = candidate_clauses_from_stripped(lhs_var);
-            let lhs_valid_math = clauses[..clause_len].iter().any(|&c| {
-                eval_arithmetic(c, &self.vars, self.last_result).is_some()
-                    || eval_conversion(c, &self.vars, self.last_result).is_some()
-                    || eval_base_conversion(c, &self.vars, self.last_result).is_some()
-                    || eval_duration_expr(c, &self.vars, self.last_result).is_some()
-                    || eval_date_expr(c, &self.vars, self.last_result).is_some()
-            });
+            let mut lhs_valid_math = false;
+            for &c in &clauses[..clause_len] {
+                if eval_arithmetic(c, &self.vars, self.last_result, &mut self.tok_buf).is_some()
+                    || split_to_or_in(c).is_some_and(|(l, r)| {
+                        eval_conversion(l, r, &self.vars, self.last_result, &mut self.tok_buf)
+                            .is_some()
+                            || eval_base_conversion(
+                                l,
+                                r,
+                                &self.vars,
+                                self.last_result,
+                                &mut self.tok_buf,
+                            )
+                            .is_some()
+                    })
+                    || eval_duration_expr(c, &self.vars, self.last_result, &mut self.tok_buf)
+                        .is_some()
+                    || eval_date_expr(c, &self.vars, self.last_result, self.has_date_var).is_some()
+                {
+                    lhs_valid_math = true;
+                    break;
+                }
+            }
             if lhs_valid_math {
                 self.last_result = Some(committed);
                 if let MathVal::Scalar(v, c) = committed {

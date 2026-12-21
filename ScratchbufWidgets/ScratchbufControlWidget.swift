@@ -12,7 +12,7 @@ struct ScratchbufControlWidget: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind) {
             ControlWidgetButton(action: OpenScratchIntent()) {
-                Label("*scratch*", systemImage: "asterisk")
+                Label("*scratch*", systemImage: "doc.plaintext")
             }
         }
         .displayName("Open *scratch*")

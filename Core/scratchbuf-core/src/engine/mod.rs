@@ -1016,4 +1016,114 @@ total=
             "Empty `sum=` after 4k prose lines took {elapsed:?} (expected O(1) accumulator)"
         );
     }
+
+    #[test]
+    fn round1_opt_in_order_spans_ci_tok_and_max_spans_early_exit() {
+        // 1. In-order span emission: Org headings with inline markup + tags and nested MD emphasis
+        let org_src = "* Title *bold* and [[https://ok.dev][link]] :work:urgent:\n** Sub /ital/ :dev:\n";
+        let (org_lines, _) = split_lines_verbatim(org_src);
+        let (_, org_spans, _, _) = org::scan_org(&org_lines, &[]);
+        for w in org_spans.windows(2) {
+            let ord = w[0]
+                .utf16_start
+                .cmp(&w[1].utf16_start)
+                .then_with(|| w[1].utf16_len.cmp(&w[0].utf16_len));
+            assert!(ord.is_le(), "org spans out of order: {:?} before {:?}", w[0], w[1]);
+        }
+        assert_eq!(org_spans.iter().filter(|s| s.kind == SpanKind::OrgTag).count(), 2);
+
+        let md_src = "**bold *nested `code` italic* tail** and ***both***\n";
+        let (md_lines, _) = split_lines_verbatim(md_src);
+        let (_, md_spans, _, _) = markup::scan_markdown(&md_lines);
+        for w in md_spans.windows(2) {
+            let ord = w[0]
+                .utf16_start
+                .cmp(&w[1].utf16_start)
+                .then_with(|| w[1].utf16_len.cmp(&w[0].utf16_len));
+            assert!(ord.is_le(), "md spans out of order: {:?} before {:?}", w[0], w[1]);
+        }
+
+        // 2. Case-insensitive zero-alloc Tok<'a>, date-var screening, split_to_or_in precedence,
+        //    and extract_line_item_number tail-byte guard (including CJK/trailing WS/suffixes/hex).
+        let math_src = "\
+TAX = 10%
+200 + Tax=
+SQRT(144)=
+15% OF 80=
+ABS(-5) + ROUND(3.6)=
+PI * 2=
+ANS + 1=
+d = 2026-12-21
+D + 14d=
+d2 = D
+d2 + 1w=
+10 in to cm=
+non_math_key = some_value
+
+Rent: 1k;
+Bonus: 0xff,
+Carry: 42.\u{3000}
+日本語の文章です。
+sum=
+";
+        let m_resp = analyze(math_src, &AnalyzeOptions::default());
+        let m_results: Vec<(u32, &str)> = m_resp
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(
+            m_results,
+            vec![
+                (1, "220"),
+                (2, "12"),
+                (3, "12"),
+                (4, "9"),
+                (5, "6.283185"),
+                (6, "7.283185"),
+                (8, "2027-01-04"),
+                (10, "2026-12-28"),
+                (11, "25.4 cm"),
+                (18, "1,297"),
+            ]
+        );
+        // `non_math_key = some_value` must NOT bind a variable or emit a MathAssignment span
+        let assign_count = m_resp
+            .spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::MathAssignment)
+            .count();
+        assert_eq!(assign_count, 3); // TAX, d, d2
+
+        // 3. MAX_SPANS early exit still collects trailing headings & checkboxes
+        let mut md_sat = String::with_capacity(200_000);
+        for _ in 0..17_000 {
+            md_sat.push_str("*a* ");
+        }
+        md_sat.push_str("\n# After Cap\n- [x] Done after cap\n");
+        let md_sat_resp = analyze(&md_sat, &AnalyzeOptions::default());
+        assert!(md_sat_resp.truncated);
+        assert_eq!(md_sat_resp.spans.len(), MAX_SPANS);
+        assert_eq!(md_sat_resp.headings.len(), 1);
+        assert_eq!(md_sat_resp.checkboxes.len(), 1);
+        assert!(md_sat_resp.checkboxes[0].checked);
+
+        let mut org_sat = String::with_capacity(200_000);
+        for _ in 0..17_000 {
+            org_sat.push_str("*a* ");
+        }
+        org_sat.push_str("\n* TO\u{0044}O After Cap\n- [x] Org box after cap\n");
+        let org_sat_resp = analyze(
+            &org_sat,
+            &AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: true,
+                ghost_math_enabled: false,
+            },
+        );
+        assert!(org_sat_resp.truncated);
+        assert_eq!(org_sat_resp.spans.len(), MAX_SPANS);
+        assert_eq!(org_sat_resp.headings.len(), 1);
+        assert_eq!(org_sat_resp.checkboxes.len(), 2); // OrgTodo + OrgCheckbox
+    }
 }

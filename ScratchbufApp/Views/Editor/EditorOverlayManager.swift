@@ -316,7 +316,7 @@ final class EditorOverlayManager: NSObject {
                     cfg.attributedTitle = attrTitle
                     pill.configuration = cfg
                     pill.accessibilityLabel = "Math result \(ghost.displayBadgeText), tap to stamp into text, long press for options"
-                    pill.menu = makeGhostContextMenu(for: ghost, revision: currentRevision, rawText: rawText, in: tv)
+                    pill.menu = makeGhostContextMenu(for: ghost, pill: pill)
                     pill.ghostDTO = ghost
                     pill.lastStyleSignature = baseSig
                     pill.isPlacedBelowLine = false
@@ -715,15 +715,14 @@ final class EditorOverlayManager: NSObject {
 
     private func makeGhostContextMenu(
         for ghost: ScratchbufMathGhostDTO,
-        revision: Int64,
-        rawText: String,
-        in tv: ScratchUITextView
+        pill: GhostPillButton
     ) -> UIMenu {
         let commitAction = UIAction(
             title: "Commit Result",
             image: UIImage(systemName: "checkmark.circle")
-        ) { [weak self] _ in
-            self?.callbacks.onCommitGhost(ghost, revision)
+        ) { [weak self, weak pill] _ in
+            guard let pill else { return }
+            self?.callbacks.onCommitGhost(ghost, pill.ghostRevision)
         }
         let copyAction = UIAction(
             title: "Copy Result",
