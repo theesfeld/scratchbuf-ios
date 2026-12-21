@@ -627,14 +627,39 @@ public struct ScratchbufDocumentIO: Sendable {
 
     /// Verifies `childURL` is directly inside `parentDirectory` after resolving symlinks,
     /// and strictly rejects symbolic links.
+    /// Resolves symlinks along the deepest existing ancestor of `url`, then re-appends
+    /// any not-yet-created tail components so `/var/...` vs `/private/var/...` compare
+    /// identically even before a subdirectory (e.g., `archives/` or `attachments/`) exists.
+    private static func canonicalPath(for url: URL) -> String {
+        let fm = FileManager.default
+        var current = url.standardizedFileURL
+        var tail: [String] = []
+        var steps = 0
+        while steps < 64 && !fm.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                break
+            }
+            tail.append(current.lastPathComponent)
+            current = parent
+            steps += 1
+        }
+        var resolved = current.resolvingSymlinksInPath().standardizedFileURL
+        for component in tail.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL.path
+    }
+
     public static func isContained(_ childURL: URL, inside parentDirectory: URL) -> Bool {
         if let vals = try? childURL.resourceValues(forKeys: [.isSymbolicLinkKey]),
            vals.isSymbolicLink == true {
             return false
         }
-        let resolvedParent = parentDirectory.resolvingSymlinksInPath().standardizedFileURL
-        let resolvedChild = childURL.resolvingSymlinksInPath().standardizedFileURL
-        return resolvedChild.deletingLastPathComponent() == resolvedParent
+        let resolvedParent = canonicalPath(for: parentDirectory)
+        let resolvedChild = canonicalPath(for: childURL)
+        let resolvedChildParent = URL(fileURLWithPath: resolvedChild).deletingLastPathComponent().standardizedFileURL.path
+        return resolvedChildParent == resolvedParent
     }
 
     // MARK: - Synchronous Coordinated Primitives (Call Off MainActor)
