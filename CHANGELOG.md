@@ -3,6 +3,19 @@
 All notable changes to `scratchbuf-ios` are documented here.  
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [1.1.1] - 2026-12-21
+
+### Added
+- **iPadOS Menu Bar Commands (`.commands`):** Added native SwiftUI menu bar commands (`Settings…` `⌘,`, `Archive Snapshots…` `⌘⇧A`, `Export File…` `⌘⇧E`, `Find in Buffer…` `⌘F`, `Jump to Bottom` `⌘↓`, conditional Org-Mode `Collapse All` / `Expand All`, and destructive `Clear Buffer` `⌘⇧⌫`) tailored for iPadOS 27's permanent menu bar while working cleanly on iPadOS 26 with zero duplicate keyboard shortcut conflicts.
+- **Side-Docked iPad Sheets (`presentationPlacement(.trailing)`):** Docked `SettingsSheet` and `ArchivesSheet` to the trailing edge on iPadOS 27+ with interactive background access (`presentationBackgroundInteraction(.enabled)`), guarded with `#available(iOS 27, *)` so iOS 26 keeps its standard modal sheet presentation.
+- **Tall 4×6 Portrait Widget (`WidgetFamily.systemExtraLargePortrait`):** Added iOS 27 `systemExtraLargePortrait` support to `ScratchbufPreviewWidget` displaying up to 18 lines with comfortable vertical spacing and live interactive Markdown/Org checkboxes (guarded with `#available(iOS 27, *)` for full iOS 26 backward compatibility).
+
+### Changed
+- **Xcode 27 / iOS 27 SDK Compliance (`ITMS-90725`):** Built with Xcode 27 and the iOS 27 SDK while preserving `IPHONEOS_DEPLOYMENT_TARGET = 26.0` for full iOS 26 / iPadOS 26 backward compatibility.
+
+### Fixed
+- **App Store Connect Document Declaration (`ITMS-90737`):** Set `LSSupportsOpeningDocumentsInPlace = false` in `ScratchbufApp/Info.plist` to match `*scratch*`'s copy-on-import buffer architecture.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

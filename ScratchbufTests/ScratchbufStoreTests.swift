@@ -761,4 +761,35 @@ struct ScratchbufStoreTests {
             #expect(item.checkboxState == ScratchbufCodec.parseCheckboxLine(expectedLine)?.checked)
         }
     }
+
+    @Test("Routes menu bar command triggers and Org Collapse/Expand All cleanly")
+    func routesMenuBarCommandTriggersAndOrgCollapseExpandAll() {
+        let (store, prefs, dir, _) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        #expect(store.settingsTriggerID == 0)
+        #expect(store.archivesTriggerID == 0)
+        #expect(store.exportTriggerID == 0)
+
+        store.requestOpenSettings()
+        store.requestOpenArchives()
+        store.requestExport() // empty buffer -> no-op
+        #expect(store.settingsTriggerID == 1)
+        #expect(store.archivesTriggerID == 1)
+        #expect(store.exportTriggerID == 0)
+
+        prefs.formatMode = .orgMode
+        store.updateBufferText("* Project\nBody line\n* Second\nMore detail\n", preferences: prefs)
+        store.requestExport()
+        #expect(store.exportTriggerID == 1)
+        #expect(store.hasFoldableOrgHeadings == true)
+
+        store.collapseAllOrgHeadings(preferences: prefs)
+        #expect(store.foldState.foldedHeadings.count == 2)
+        #expect(store.hiddenOrgLines(preferences: prefs) == Set([1, 3]))
+
+        store.expandAllOrgHeadings(preferences: prefs)
+        #expect(store.foldState.foldedHeadings.isEmpty)
+        #expect(store.hiddenOrgLines(preferences: prefs).isEmpty)
+    }
 }

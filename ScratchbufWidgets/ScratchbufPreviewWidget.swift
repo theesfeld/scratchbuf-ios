@@ -95,11 +95,21 @@ private struct ScratchbufPreviewWidgetView: View {
         }
     }
 
-    private var supportsInteractiveCheckboxes: Bool {
-        family == .systemMedium || family == .systemLarge
+    private var isExtraLargePortrait: Bool {
+        if #available(iOS 27, *) {
+            return family == .systemExtraLargePortrait
+        }
+        return false
     }
 
-    private var visibleLineCount: Int {
+    private var supportsInteractiveCheckboxes: Bool {
+        family == .systemMedium || family == .systemLarge || isExtraLargePortrait
+    }
+
+    private var maxVisibleLines: Int {
+        if isExtraLargePortrait {
+            return 18
+        }
         switch family {
         case .systemSmall: return 4
         case .systemMedium: return 5
@@ -110,7 +120,7 @@ private struct ScratchbufPreviewWidgetView: View {
     }
 
     private var latestVisibleItems: [SharedPreviewLine] {
-        Array(entry.items.suffix(visibleLineCount))
+        Array(entry.items.suffix(maxVisibleLines))
     }
 
     var body: some View {
@@ -168,9 +178,9 @@ private struct ScratchbufPreviewWidgetView: View {
     }
 
     private var homeScreenBody: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: isExtraLargePortrait ? 8 : 6) {
             Text("*scratch*")
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .font(.system(size: isExtraLargePortrait ? 13 : 12, weight: .bold, design: .monospaced))
                 .foregroundStyle(effectiveAccentColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
@@ -179,11 +189,11 @@ private struct ScratchbufPreviewWidgetView: View {
             if entry.items.isEmpty {
                 Spacer(minLength: 0)
                 Text("Tap to open *scratch*…")
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.system(size: isExtraLargePortrait ? 13 : 12, design: .monospaced))
                     .foregroundStyle(effectiveMutedColor)
                 Spacer(minLength: 0)
             } else {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: isExtraLargePortrait ? 5 : 3) {
                     ForEach(latestVisibleItems) { item in
                         if supportsInteractiveCheckboxes, let checked = item.checkboxState {
                             checkboxRow(for: item, checked: checked)
@@ -200,6 +210,7 @@ private struct ScratchbufPreviewWidgetView: View {
                 Spacer(minLength: 0)
             }
         }
+        .padding(.vertical, isExtraLargePortrait ? 2 : 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .dynamicTypeSize(.xSmall ... .accessibility1)
     }
@@ -249,19 +260,27 @@ private struct ScratchbufPreviewWidgetView: View {
 struct ScratchbufPreviewWidget: Widget {
     static let kind = ScratchbufBranding.previewWidgetKind
 
-    var body: some WidgetConfiguration {
-        StaticConfiguration(kind: Self.kind, provider: ScratchbufPreviewProvider()) { entry in
-            ScratchbufPreviewWidgetView(entry: entry)
-        }
-        .configurationDisplayName("*scratch* Buffer")
-        .description("Glance at the latest lines of your persistent *scratch* buffer and jump right back in.")
-        .supportedFamilies([
+    private static var supportedFamilies: [WidgetFamily] {
+        var families: [WidgetFamily] = [
             .systemSmall,
             .systemMedium,
             .systemLarge,
             .accessoryCircular,
             .accessoryInline,
             .accessoryRectangular,
-        ])
+        ]
+        if #available(iOS 27, *) {
+            families.append(.systemExtraLargePortrait)
+        }
+        return families
+    }
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: Self.kind, provider: ScratchbufPreviewProvider()) { entry in
+            ScratchbufPreviewWidgetView(entry: entry)
+        }
+        .configurationDisplayName("*scratch* Buffer")
+        .description("Glance at the latest lines of your persistent *scratch* buffer and jump right back in.")
+        .supportedFamilies(Self.supportedFamilies)
     }
 }

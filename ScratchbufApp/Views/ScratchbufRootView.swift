@@ -96,6 +96,15 @@ public struct ScratchbufRootView: View {
         .onChange(of: preferences.oledBlack) { _, _ in
             store.publishKeychainSnapshot(preferences: preferences)
         }
+        .onChange(of: store.settingsTriggerID) { _, _ in
+            showSettingsSheet = true
+        }
+        .onChange(of: store.archivesTriggerID) { _, _ in
+            showArchivesSheet = true
+        }
+        .onChange(of: store.exportTriggerID) { _, _ in
+            presentDefaultExport()
+        }
         .sheet(
             isPresented: $showSettingsSheet,
             onDismiss: {
@@ -122,12 +131,14 @@ public struct ScratchbufRootView: View {
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
             .presentationBackground(palette.bgCanvas)
+            .scratchbufTrailingSheet()
         }
         .sheet(isPresented: $showArchivesSheet) {
             ArchivesSheet(store: store, preferences: preferences, haptics: haptics, palette: palette)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
                 .presentationBackground(palette.bgCanvas)
+                .scratchbufTrailingSheet()
         }
         .quickLookPreview($store.previewAttachmentURL)
         .onChange(of: store.previewAttachmentURL) { _, newVal in

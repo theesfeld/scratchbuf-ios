@@ -336,4 +336,21 @@ extension View {
     ) -> some View {
         modifier(ScratchbufGlassSurfaceModifier(palette: palette, cornerRadius: cornerRadius, interactive: interactive))
     }
+
+    /// Docks sheets to the trailing edge on iPadOS 27+ while keeping the `*scratch*` canvas
+    /// interactive underneath, falling back cleanly to standard modal presentation on iOS 26.
+    @ViewBuilder
+    public func scratchbufTrailingSheet() -> some View {
+        #if os(iOS)
+        if #available(iOS 27, *) {
+            self
+                .presentationPlacement(.trailing)
+                .presentationBackgroundInteraction(.enabled)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
 }

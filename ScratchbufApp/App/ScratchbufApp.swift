@@ -99,6 +99,64 @@ struct ScratchbufApp: App {
                 quickActionRouter: ScratchbufQuickActionRouter.shared
             )
         }
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    store.requestOpenSettings()
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+
+            CommandGroup(after: .newItem) {
+                Button("Archive Snapshots…") {
+                    store.requestOpenArchives()
+                }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+
+                Button("Export File…") {
+                    store.requestExport()
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(store.bufferText.isEmpty)
+            }
+
+            CommandMenu(ScratchbufBranding.appDisplayName) {
+                Button("Find in Buffer…") {
+                    store.requestFind()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(store.bufferText.isEmpty)
+
+                Button("Jump to Bottom") {
+                    store.requestJumpToBottom()
+                }
+                .keyboardShortcut(.downArrow, modifiers: .command)
+                .disabled(store.bufferText.isEmpty)
+
+                Divider()
+
+                Button("Collapse All") {
+                    haptics.foldCycle()
+                    store.collapseAllOrgHeadings(preferences: preferences)
+                }
+                .disabled(!preferences.orgModeEnabled || !store.hasFoldableOrgHeadings)
+
+                Button("Expand All") {
+                    haptics.foldCycle()
+                    store.expandAllOrgHeadings(preferences: preferences)
+                }
+                .disabled(!preferences.orgModeEnabled || store.foldState.foldedHeadings.isEmpty)
+
+                Divider()
+
+                Button("Clear Buffer", role: .destructive) {
+                    haptics.warning()
+                    store.clearBufferWithAutoArchive(preferences: preferences)
+                }
+                .keyboardShortcut(.delete, modifiers: [.command, .shift])
+                .disabled(store.bufferText.isEmpty)
+            }
+        }
     }
 }
 

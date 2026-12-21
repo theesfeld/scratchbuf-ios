@@ -546,7 +546,7 @@ public struct PendingAppendItem: Codable, Sendable, Equatable, Identifiable {
     }
 
     public static func currentVersionLabel() -> String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "\(ver) (\(build))"
     }

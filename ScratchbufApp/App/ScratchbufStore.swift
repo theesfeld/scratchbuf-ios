@@ -50,6 +50,11 @@ public final class ScratchbufStore {
     public var findTriggerID: Int = 0
     public var jumpToBottomTriggerID: Int = 0
 
+    /// Triggers for menu bar & keyboard command routing observed by `ScratchbufRootView`.
+    public var settingsTriggerID: Int = 0
+    public var archivesTriggerID: Int = 0
+    public var exportTriggerID: Int = 0
+
     /// Pending initial link dialog when both local `*scratch*` and chosen file/folder are non-empty.
     public var pendingLinkURL: URL?
     public var pendingLinkRemoteText: String?
@@ -146,6 +151,19 @@ public final class ScratchbufStore {
         requestedCursorLocation = endCaret
         shouldScrollToRequestedCursor = true
         jumpToBottomTriggerID &+= 1
+    }
+
+    public func requestOpenSettings() {
+        settingsTriggerID &+= 1
+    }
+
+    public func requestOpenArchives() {
+        archivesTriggerID &+= 1
+    }
+
+    public func requestExport() {
+        guard !bufferText.isEmpty else { return }
+        exportTriggerID &+= 1
     }
 
     public func openSpotlightActivity(_ userActivity: NSUserActivity) {
@@ -304,28 +322,49 @@ public final class ScratchbufStore {
         persistFoldState(preferences: preferences)
     }
 
+    public var hasFoldableOrgHeadings: Bool {
+        analysis.orgHeadings.contains { $0.subtreeUtf16Len > 0 }
+    }
+
     /// Emacs Shift-TAB: Collapse All ↔ Expand All (folds top-most heading level present).
     public func toggleCollapseExpandAll(preferences: ScratchbufPreferences) {
         guard preferences.orgModeEnabled, !analysis.orgHeadings.isEmpty else { return }
         let foldable = analysis.orgHeadings.filter { $0.subtreeUtf16Len > 0 }
         guard !foldable.isEmpty else { return }
-        let minLevel = foldable.map(\.level).min() ?? 1
         let anyExpanded = foldable.contains { foldVisibility(for: $0) == .expanded }
-        foldState.foldedHeadings.removeAll()
         if anyExpanded {
-            let now = ScratchbufCodec.rfc3339UTC()
-            for heading in foldable where heading.level == minLevel {
-                foldState.foldedHeadings.append(
-                    FoldedHeadingEntry(
-                        lineIndex: heading.line,
-                        headingLevel: heading.level,
-                        headingFingerprint: heading.headingFingerprint,
-                        foldVisibility: .folded,
-                        updatedAt: now
-                    )
-                )
-            }
+            collapseAllOrgHeadings(preferences: preferences)
+        } else {
+            expandAllOrgHeadings(preferences: preferences)
         }
+    }
+
+    /// Collapse all top-level foldable Org headings.
+    public func collapseAllOrgHeadings(preferences: ScratchbufPreferences) {
+        guard preferences.orgModeEnabled, !analysis.orgHeadings.isEmpty else { return }
+        let foldable = analysis.orgHeadings.filter { $0.subtreeUtf16Len > 0 }
+        guard !foldable.isEmpty else { return }
+        let minLevel = foldable.map(\.level).min() ?? 1
+        let now = ScratchbufCodec.rfc3339UTC()
+        foldState.foldedHeadings.removeAll()
+        for heading in foldable where heading.level == minLevel {
+            foldState.foldedHeadings.append(
+                FoldedHeadingEntry(
+                    lineIndex: heading.line,
+                    headingLevel: heading.level,
+                    headingFingerprint: heading.headingFingerprint,
+                    foldVisibility: .folded,
+                    updatedAt: now
+                )
+            )
+        }
+        persistFoldState(preferences: preferences)
+    }
+
+    /// Expand all folded Org headings.
+    public func expandAllOrgHeadings(preferences: ScratchbufPreferences) {
+        guard preferences.orgModeEnabled, !foldState.foldedHeadings.isEmpty else { return }
+        foldState.foldedHeadings.removeAll()
         persistFoldState(preferences: preferences)
     }
 

@@ -1076,11 +1076,7 @@ public final class ScratchUITextView: UITextView {
 
     public override var keyCommands: [UIKeyCommand]? {
         var cmds: [UIKeyCommand] = [
-            UIKeyCommand(title: "Settings", action: #selector(cmdSettings), input: ",", modifierFlags: .command),
             UIKeyCommand(title: "Paste & Append to Bottom", action: #selector(cmdPasteAppend), input: "v", modifierFlags: [.command, .shift, .alternate]),
-            UIKeyCommand(title: "Export Buffer", action: #selector(cmdExport), input: "e", modifierFlags: [.command, .shift]),
-            UIKeyCommand(title: "Archive Snapshots", action: #selector(cmdArchives), input: "a", modifierFlags: [.command, .shift]),
-            UIKeyCommand(title: "Clear Buffer", action: #selector(cmdClear), input: UIKeyCommand.inputDelete, modifierFlags: [.command, .shift]),
             Self.makePriorityKeyCommand(title: "Insert Literal Newline", action: #selector(cmdLiteralNewline), input: "\r", modifierFlags: .shift),
             Self.makePriorityKeyCommand(title: "Cancel Ghost / Selection", action: #selector(cmdCancel), input: "g", modifierFlags: .control),
             Self.makePriorityKeyCommand(title: "Dismiss Ghost / Hide Keyboard", action: #selector(cmdEscape), input: UIKeyCommand.inputEscape, modifierFlags: []),
@@ -1106,11 +1102,7 @@ public final class ScratchUITextView: UITextView {
         return cmds
     }
 
-    @objc private func cmdSettings() { onHardwareShortcut?("settings") }
     @objc private func cmdPasteAppend() { onHardwareShortcut?("paste_append") }
-    @objc private func cmdExport() { onHardwareShortcut?("export") }
-    @objc private func cmdArchives() { onHardwareShortcut?("archives") }
-    @objc private func cmdClear() { onHardwareShortcut?("clear") }
     @objc private func cmdLiteralNewline() { onHardwareShortcut?("literal_newline") }
     @objc private func cmdCancel() { onHardwareShortcut?("cancel") }
     @objc private func cmdEscape() { onHardwareShortcut?("escape") }
