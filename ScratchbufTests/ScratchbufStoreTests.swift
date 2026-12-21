@@ -990,4 +990,46 @@ struct ScratchbufStoreTests {
 
         await store.waitForPendingLocalWrites()
     }
+
+    // MARK: - Heading Folding Toggle & Opt-In Calendar Handoff
+
+    @Test("Disabling headingFoldingEnabled expands folded headings and clears foldable state; requestCalendarHandoff trims text")
+    func disablesHeadingFoldingCleanlyAndTrimsCalendarHandoff() async {
+        let (store, prefs, dir, _, _) = makeIsolatedStore()
+        defer {
+            ScratchbufIPCStore.testOverrideContainerURL = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        prefs.formatMode = .markdown
+        store.updateBufferText("# Guide\n## Sub\nBody\n# End\n", preferences: prefs)
+        #expect(store.hasFoldableHeadings == true)
+        let rootHeading = store.analysis.headings[0]
+        store.cycleFold(for: rootHeading, preferences: prefs)
+        #expect(store.foldState.foldedHeadings.count == 1)
+        #expect(store.hiddenHeadingLines(preferences: prefs) == Set([1, 2]))
+
+        // Turning heading folding OFF must expand all folded headings and clear foldable/hidden state
+        store.setHeadingFoldingEnabled(false, preferences: prefs)
+        #expect(prefs.headingFoldingEnabled == false)
+        #expect(store.foldState.foldedHeadings.isEmpty)
+        #expect(store.hasFoldableHeadings == false)
+        #expect(store.hiddenHeadingLines(preferences: prefs).isEmpty)
+
+        // Re-enabling restores foldable state with headings expanded
+        store.setHeadingFoldingEnabled(true, preferences: prefs)
+        #expect(prefs.headingFoldingEnabled == true)
+        #expect(store.hasFoldableHeadings == true)
+        #expect(store.hiddenHeadingLines(preferences: prefs).isEmpty)
+
+        // Calendar handoff ignores whitespace-only input and trims valid notes
+        #expect(store.pendingCalendarDraftText == nil)
+        store.requestCalendarHandoff(for: "   \n\t  ")
+        #expect(store.pendingCalendarDraftText == nil)
+
+        store.requestCalendarHandoff(for: "  Dentist tomorrow 2pm \n")
+        #expect(store.pendingCalendarDraftText == "Dentist tomorrow 2pm")
+
+        await store.waitForPendingLocalWrites()
+    }
 }

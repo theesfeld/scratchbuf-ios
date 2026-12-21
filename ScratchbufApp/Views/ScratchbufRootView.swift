@@ -5,6 +5,9 @@ import PhotosUI
 import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
+#if canImport(EventKitUI)
+import EventKitUI
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -122,6 +125,9 @@ public struct ScratchbufRootView: View {
         .onChange(of: preferences.ghostMathEnabled) { _, _ in
             store.reanalyze(preferences: preferences)
         }
+        .onChange(of: preferences.headingFoldingEnabled) { _, newValue in
+            store.setHeadingFoldingEnabled(newValue, preferences: preferences)
+        }
         .onChange(of: preferences.themeID) { _, _ in
             store.publishKeychainSnapshot(preferences: preferences)
         }
@@ -179,6 +185,12 @@ public struct ScratchbufRootView: View {
         .onChange(of: store.shareAttachmentURL) { _, newURL in
             guard let url = newURL else { return }
             presentOrQueueSheet(.shareAttachment(url))
+        }
+        .onChange(of: store.pendingCalendarDraftText) { _, newText in
+            guard let rawText = newText else { return }
+            store.pendingCalendarDraftText = nil
+            let draft = ScratchbufCalendarDraft.parse(from: rawText)
+            presentOrQueueSheet(.calendarHandoff(draft))
         }
         .sheet(item: $activeSheet, onDismiss: handleActiveSheetDismissed) { sheet in
             sheetContent(for: sheet)
@@ -393,6 +405,18 @@ public struct ScratchbufRootView: View {
             ActivityShareView(items: [shareURL]) { [store = self.store] in
                 activeSheet = nil
                 store.dismissAttachmentShare()
+            }
+            .ignoresSafeArea()
+            #endif
+
+        case .calendarHandoff(let draft):
+            #if canImport(EventKit) && canImport(EventKitUI) && canImport(UIKit)
+            CalendarEventEditSheet(draft: draft) { [store = self.store, haptics = self.haptics] action in
+                activeSheet = nil
+                if action == .saved {
+                    haptics.commitSuccess()
+                    store.showToast("Added to Calendar")
+                }
             }
             .ignoresSafeArea()
             #endif
@@ -1169,6 +1193,7 @@ private enum ActiveRootSheet: Identifiable, Equatable, Sendable {
     case documentScanner
     case shareBuffer(String)
     case shareAttachment(URL)
+    case calendarHandoff(ScratchbufCalendarDraft)
 
     var id: String {
         switch self {
@@ -1178,6 +1203,7 @@ private enum ActiveRootSheet: Identifiable, Equatable, Sendable {
         case .documentScanner: "documentScanner"
         case .shareBuffer: "shareBuffer"
         case .shareAttachment(let url): "shareAttachment:\(url.absoluteString)"
+        case .calendarHandoff(let draft): "calendarHandoff:\(draft.title):\(draft.startDate.timeIntervalSince1970)"
         }
     }
 }

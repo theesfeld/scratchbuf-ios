@@ -806,8 +806,30 @@ public final class ScratchUITextView: UITextView {
         let topInset: CGFloat
     }
 
-    public var markdownEnabled: Bool = true
-    public var orgModeEnabled: Bool = false
+    public var markdownEnabled: Bool = true {
+        didSet {
+            if oldValue != markdownEnabled {
+                lastLayoutKey = nil
+                setNeedsLayout()
+            }
+        }
+    }
+    public var orgModeEnabled: Bool = false {
+        didSet {
+            if oldValue != orgModeEnabled {
+                lastLayoutKey = nil
+                setNeedsLayout()
+            }
+        }
+    }
+    public var headingFoldingEnabled: Bool = true {
+        didSet {
+            if oldValue != headingFoldingEnabled {
+                lastLayoutKey = nil
+                setNeedsLayout()
+            }
+        }
+    }
     public var hasFoldGutter: Bool = false {
         didSet {
             if oldValue != hasFoldGutter {
@@ -826,8 +848,16 @@ public final class ScratchUITextView: UITextView {
     public var onContentSizeCategoryChanged: (@MainActor () -> Void)?
     public var onFirstValidLayout: (@MainActor () -> Void)?
 
+    private struct PlaceholderStyleKey: Equatable {
+        let text: String
+        let fontName: String
+        let fontSize: CGFloat
+        let color: UIColor
+        let lineSpacing: CGFloat
+    }
+
     private var lastLayoutKey: LayoutKey?
-    private var lastPlaceholderFontSize: CGFloat = 0
+    private var lastPlaceholderStyleKey: PlaceholderStyleKey?
     private var didReportFirstValidLayout = false
     private let placeholderLabel = UILabel()
 
@@ -856,8 +886,9 @@ public final class ScratchUITextView: UITextView {
         accessibilityLabel = "*scratch* buffer"
         accessibilityHint = "Start typing, paste text, or enter math ending with equals"
 
-        placeholderLabel.text = "Start typing… paste anything or try 5+5="
+        placeholderLabel.text = ";; This is an iOS scratch buffer."
         placeholderLabel.numberOfLines = 0
+        placeholderLabel.lineBreakMode = .byWordWrapping
         placeholderLabel.isUserInteractionEnabled = false
         placeholderLabel.isAccessibilityElement = false
         addSubview(placeholderLabel)
@@ -890,21 +921,48 @@ public final class ScratchUITextView: UITextView {
         return super.canPerformAction(action, withSender: sender)
     }
 
-    public func updatePlaceholder(isEmpty: Bool, font: UIFont, color: UIColor) {
-        placeholderLabel.isHidden = !isEmpty
-        placeholderLabel.font = font
-        placeholderLabel.textColor = color
-        if abs(font.pointSize - lastPlaceholderFontSize) > 0.25 {
-            lastPlaceholderFontSize = font.pointSize
-            layoutPlaceholder()
+    public func updatePlaceholder(isEmpty: Bool) {
+        if placeholderLabel.isHidden == isEmpty {
+            placeholderLabel.isHidden = !isEmpty
         }
     }
 
+    public func updatePlaceholder(text: String, font: UIFont, color: UIColor, lineSpacing: CGFloat) {
+        let resolvedColor = color.resolvedColor(with: traitCollection)
+        let key = PlaceholderStyleKey(
+            text: text,
+            fontName: font.fontName,
+            fontSize: font.pointSize,
+            color: resolvedColor,
+            lineSpacing: lineSpacing
+        )
+        guard key != lastPlaceholderStyleKey else { return }
+        lastPlaceholderStyleKey = key
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = lineSpacing
+        paragraph.lineBreakMode = .byWordWrapping
+        placeholderLabel.attributedText = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: font,
+                .foregroundColor: color,
+                .paragraphStyle: paragraph,
+            ]
+        )
+        layoutPlaceholder()
+    }
+
     private func layoutPlaceholder() {
-        let availW = max(80, bounds.width - textContainerInset.left - textContainerInset.right - (textContainer.lineFragmentPadding * 2))
+        guard bounds.width > 0 else { return }
+        let padding = textContainer.lineFragmentPadding
+        let leftX = textContainerInset.left + padding
+        let rightEdge = bounds.width - textContainerInset.right - padding
+        let availW = max(80, rightEdge - leftX)
+        placeholderLabel.preferredMaxLayoutWidth = availW
         let fitted = placeholderLabel.sizeThatFits(CGSize(width: availW, height: .greatestFiniteMagnitude))
         placeholderLabel.frame = CGRect(
-            x: textContainerInset.left + textContainer.lineFragmentPadding,
+            x: leftX,
             y: textContainerInset.top,
             width: availW,
             height: max(24, ceil(fitted.height))
@@ -914,12 +972,13 @@ public final class ScratchUITextView: UITextView {
     public override func layoutSubviews() {
         super.layoutSubviews()
         let topInset = scaledTopChromeInset
+        let effectiveHasFoldGutter = hasFoldGutter && headingFoldingEnabled && (markdownEnabled || orgModeEnabled)
         let key = LayoutKey(
             width: bounds.width,
             height: bounds.height,
             safeLeft: safeAreaInsets.left,
             safeRight: safeAreaInsets.right,
-            hasFoldGutter: hasFoldGutter,
+            hasFoldGutter: effectiveHasFoldGutter,
             topInset: topInset
         )
         if bounds.width > 0 && key != lastLayoutKey {
@@ -927,7 +986,7 @@ public final class ScratchUITextView: UITextView {
             let usableWidth = max(0, bounds.width - safeAreaInsets.left - safeAreaInsets.right)
             let isWide = usableWidth > 808
             let baseHInset: CGFloat = isWide ? floor((usableWidth - 760) / 2.0) : 16
-            let leftInset = safeAreaInsets.left + (hasFoldGutter ? max(baseHInset, 44) : baseHInset)
+            let leftInset = safeAreaInsets.left + (effectiveHasFoldGutter ? max(baseHInset, 44) : baseHInset)
             let rightInset = safeAreaInsets.right + baseHInset
             let bottomInset = max(140, floor(bounds.height * 0.42))
             textContainerInset = UIEdgeInsets(top: topInset, left: leftInset, bottom: bottomInset, right: rightInset)
@@ -1007,13 +1066,12 @@ public final class ScratchUITextView: UITextView {
             Self.makePriorityKeyCommand(title: "Dismiss Ghost / Hide Keyboard", action: #selector(cmdEscape), input: UIKeyCommand.inputEscape, modifierFlags: []),
             Self.makePriorityKeyCommand(title: "Indent Line", action: #selector(cmdIndent), input: "]", modifierFlags: .command),
             Self.makePriorityKeyCommand(title: "Outdent Line", action: #selector(cmdOutdent), input: "[", modifierFlags: .command),
-            Self.makePriorityKeyCommand(
-                title: (orgModeEnabled || markdownEnabled) ? "Cycle Outline" : "Outdent Line",
-                action: #selector(cmdShiftTab),
-                input: "\t",
-                modifierFlags: .shift
-            ),
         ]
+        if (orgModeEnabled || markdownEnabled) && headingFoldingEnabled {
+            cmds.append(Self.makePriorityKeyCommand(title: "Cycle Outline", action: #selector(cmdShiftTab), input: "\t", modifierFlags: .shift))
+        } else if !orgModeEnabled && !markdownEnabled {
+            cmds.append(Self.makePriorityKeyCommand(title: "Outdent Line", action: #selector(cmdShiftTab), input: "\t", modifierFlags: .shift))
+        }
         if markdownEnabled || orgModeEnabled {
             cmds.append(Self.makePriorityKeyCommand(title: "Toggle Checkbox", action: #selector(cmdToggleCheckbox), input: ".", modifierFlags: .command))
         }

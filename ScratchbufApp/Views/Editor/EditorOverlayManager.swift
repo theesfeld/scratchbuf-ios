@@ -320,7 +320,7 @@ final class EditorOverlayManager: NSObject {
         var nextActiveGutters: [Int: ExpandedHitButton] = [:]
         var nextActiveSummaries: [Int: ExpandedHitButton] = [:]
 
-        let foldingEnabled = preferences.orgModeEnabled || preferences.markdownEnabled
+        let foldingEnabled = preferences.headingFoldingEnabled && preferences.formatMode != .none
         if foldingEnabled && !store.analysis.headings.isEmpty {
             let gutterCenterX = max(unobscuredLeft + 22, tv.textContainerInset.left - 22)
             let summaryFont = UIFontMetrics(forTextStyle: .caption2).scaledFont(
@@ -533,7 +533,7 @@ final class EditorOverlayManager: NSObject {
         }
 
         // Unified heading fold action (Org `*` & Markdown `#`)
-        if (preferences.orgModeEnabled || preferences.markdownEnabled),
+        if preferences.headingFoldingEnabled && preferences.formatMode != .none,
            let heading = store.analysis.headings.last(where: { $0.lineUtf16Start <= rawCaret && $0.subtreeUtf16Len > 0 }) {
             let vis = store.foldVisibility(for: heading)
             actions.append(UIAccessibilityCustomAction(name: "Cycle heading fold (currently \(vis.rawValue))") { [weak self] _ in

@@ -39,6 +39,7 @@ public struct ScratchEditorView: UIViewRepresentable {
         tv.textDropDelegate = coord
         tv.markdownEnabled = preferences.markdownEnabled
         tv.orgModeEnabled = preferences.orgModeEnabled
+        tv.headingFoldingEnabled = preferences.headingFoldingEnabled
         tv.onPlainTextPasteRequest = { [weak coord, weak tv] text in if let tv { coord?.insertText(text, into: tv) } }
         tv.onTransferItemsPasteRequest = { [weak coord, weak tv] items in
             guard let tv else { items.forEach { $0.cleanupStagedFileIfNeeded() }; return }
@@ -66,8 +67,8 @@ public struct ScratchEditorView: UIViewRepresentable {
             ),
             pasteTarget: tv
         )
-        tv.inputAccessoryView = bar
-        coord.accessoryBar = bar
+        coord.ownedAccessoryBar = bar
+        tv.inputAccessoryView = preferences.keyboardToolbarEnabled ? bar : nil
         coord.textView = tv
 
         let tapGR = UITapGestureRecognizer(target: coord, action: #selector(Coordinator.handleCheckboxTap(_:)))
@@ -106,7 +107,7 @@ public struct ScratchEditorView: UIViewRepresentable {
         let haptics: HapticsEngine
         let onHardwareShortcut: @MainActor (String) -> Void
         weak var textView: ScratchUITextView?
-        weak var accessoryBar: KeyboardAccessoryBar?
+        var ownedAccessoryBar: KeyboardAccessoryBar?
 
         let styler = EditorStyler()
         lazy var overlayManager: EditorOverlayManager = EditorOverlayManager(
@@ -124,7 +125,7 @@ public struct ScratchEditorView: UIViewRepresentable {
                     self.refreshOverlays(in: tv, force: true)
                 },
                 onCycleHeadingFold: { [weak self] heading in
-                    guard let self else { return }
+                    guard let self, self.preferences.headingFoldingEnabled, self.preferences.formatMode != .none else { return }
                     self.haptics.foldCycle()
                     self.store.cycleOrgFold(for: heading, preferences: self.preferences)
                     UIAccessibility.post(notification: .announcement, argument: "Heading \(self.store.foldVisibility(for: heading).rawValue)")
@@ -183,6 +184,8 @@ public struct ScratchEditorView: UIViewRepresentable {
             tv.delegate = nil
             tv.textDropDelegate = nil
             tv.inputAccessoryView = nil
+            ownedAccessoryBar?.pasteTarget = nil
+            ownedAccessoryBar = nil
             tv.onPlainTextPasteRequest = nil
             tv.onTransferItemsPasteRequest = nil
             tv.onAttachmentError = nil
@@ -211,10 +214,20 @@ public struct ScratchEditorView: UIViewRepresentable {
             self.palette = palette
             tv.markdownEnabled = preferences.markdownEnabled
             tv.orgModeEnabled = preferences.orgModeEnabled
-            tv.hasFoldGutter = preferences.orgModeEnabled || (preferences.markdownEnabled && store.analysis.headings.contains { $0.subtreeUtf16Len > 0 })
+            tv.headingFoldingEnabled = preferences.headingFoldingEnabled
+            tv.hasFoldGutter = preferences.headingFoldingEnabled && (preferences.orgModeEnabled || (preferences.markdownEnabled && store.analysis.headings.contains { $0.subtreeUtf16Len > 0 }))
             tv.tintColor = palette.uiAccent
             tv.keyboardAppearance = palette.isDark ? .dark : .light
             tv.linkTextAttributes = [.foregroundColor: palette.uiLink, .underlineStyle: NSUnderlineStyle.single.rawValue]
+            let targetAutocorrect: UITextAutocorrectionType = preferences.autocorrectEnabled ? .default : .no
+            if tv.autocorrectionType != targetAutocorrect { tv.autocorrectionType = targetAutocorrect }
+            let targetSpellCheck: UITextSpellCheckingType = preferences.autocorrectEnabled ? .default : .no
+            if tv.spellCheckingType != targetSpellCheck { tv.spellCheckingType = targetSpellCheck }
+            let desiredAccessoryView: UIView? = preferences.keyboardToolbarEnabled ? ownedAccessoryBar : nil
+            if tv.inputAccessoryView !== desiredAccessoryView {
+                tv.inputAccessoryView = desiredAccessoryView
+                tv.reloadInputViews()
+            }
 
             let currentFindTrigger = store.findTriggerID
             let currentJumpTrigger = store.jumpToBottomTriggerID
@@ -226,7 +239,11 @@ public struct ScratchEditorView: UIViewRepresentable {
 
             guard !isWritingToolsActive else { return }
             overlayManager.pruneChangedDismissedGhosts(rawText: currentRawText)
-            tv.updatePlaceholder(isEmpty: currentRawText.isEmpty, font: preferences.fontChoice.uiFont(size: CGFloat(preferences.fontSize)), color: palette.uiFgSyntaxDim)
+            let baseFontSize = CGFloat(preferences.fontSize)
+            let baseFont = preferences.fontChoice.uiFont(size: baseFontSize)
+            let lineSpacing = ScratchbufPalette.lineSpacingPoints(forFontSize: baseFontSize)
+            tv.updatePlaceholder(isEmpty: currentRawText.isEmpty)
+            tv.updatePlaceholder(text: preferences.emptyBufferPlaceholderText(syncActive: store.isSyncCurrentlyActive), font: baseFont, color: palette.uiFgSyntaxDim, lineSpacing: lineSpacing)
 
             // Defer cursor/jump/rewrite triggers while IME markedTextRange is active (never drop them!)
             guard tv.markedTextRange == nil else {
@@ -246,7 +263,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             if store.shouldScrollToRequestedCursor { store.shouldScrollToRequestedCursor = false }
 
             let foldedSig = store.foldState.foldedHeadings.map { "\($0.lineIndex):\($0.foldVisibility.rawValue)" }.joined(separator: ",")
-            let styleFingerprint = "\(preferences.themeID.rawValue)|\(palette.isDark)|\(palette.isHighContrast)|\(preferences.oledBlack)|\(preferences.fontChoice.rawValue)|\(preferences.fontSize)|\(preferences.formatMode.rawValue)|\(preferences.ghostMathEnabled)|\(tv.traitCollection.preferredContentSizeCategory.rawValue)|\(store.analysis.spans.count)|\(store.analysis.ghosts.count)|\(foldedSig)|\(overlayManager.dismissedGhostCount)"
+            let styleFingerprint = "\(preferences.themeID.rawValue)|\(palette.isDark)|\(palette.isHighContrast)|\(preferences.oledBlack)|\(preferences.fontChoice.rawValue)|\(preferences.fontSize)|\(preferences.formatMode.rawValue)|\(preferences.ghostMathEnabled)|\(preferences.smartTypingEnabled)|\(preferences.dataDetectionEnabled)|\(preferences.headingFoldingEnabled)|\(preferences.autocorrectEnabled)|\(preferences.keyboardToolbarEnabled)|\(preferences.calendarHandoffEnabled)|\(store.isSyncCurrentlyActive)|\(tv.traitCollection.preferredContentSizeCategory.rawValue)|\(store.analysis.spans.count)|\(store.analysis.ghosts.count)|\(foldedSig)|\(overlayManager.dismissedGhostCount)"
 
             let needsRebuild = forceTextSync || forceFullStyle || currentRevision != lastAppliedRevision || styleFingerprint != lastAppliedStyleFingerprint
             if !needsRebuild {
@@ -313,12 +330,17 @@ public struct ScratchEditorView: UIViewRepresentable {
 
             refreshAccessoryBar(in: tv)
             refreshOverlays(in: tv, force: true)
-            styler.scheduleDataDetector(in: tv, analysis: store.analysis, projection: nextProjection, preferences: preferences, palette: palette, bufferRevision: currentRevision, delayMs: 300)
+            if preferences.dataDetectionEnabled {
+                styler.scheduleDataDetector(in: tv, analysis: store.analysis, projection: nextProjection, preferences: preferences, palette: palette, bufferRevision: currentRevision, delayMs: 300)
+            } else {
+                styler.cancelPendingWork()
+            }
             schedulePendingInsertSnippetIfNeeded(pendingInsertSnippet, in: tv)
         }
 
         func refreshAccessoryBar(in tv: ScratchUITextView) {
-            accessoryBar?.applyStyle(palette: palette, markdownEnabled: preferences.markdownEnabled, orgModeEnabled: preferences.orgModeEnabled, ghostMathEnabled: preferences.ghostMathEnabled, canUndo: tv.undoManager?.canUndo ?? false, canRedo: tv.undoManager?.canRedo ?? false)
+            guard preferences.keyboardToolbarEnabled else { return }
+            ownedAccessoryBar?.applyStyle(palette: palette, markdownEnabled: preferences.markdownEnabled, orgModeEnabled: preferences.orgModeEnabled, ghostMathEnabled: preferences.ghostMathEnabled, canUndo: tv.undoManager?.canUndo ?? false, canRedo: tv.undoManager?.canRedo ?? false)
         }
 
         func refreshOverlays(in tv: ScratchUITextView, force: Bool = false) {
@@ -457,6 +479,26 @@ public struct ScratchEditorView: UIViewRepresentable {
             )
         }
 
+        public func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+            guard preferences.calendarHandoffEnabled else { return UIMenu(children: suggestedActions) }
+            let ns = (textView.text ?? "") as NSString
+            guard ns.length > 0, range.location != NSNotFound else { return UIMenu(children: suggestedActions) }
+            let clampedLoc = min(max(0, range.location), ns.length)
+            let clampedLen = min(max(0, range.length), ns.length - clampedLoc)
+            let extractRange: NSRange = clampedLen > 0
+                ? NSRange(location: clampedLoc, length: clampedLen)
+                : EditorTextTransforms.strictLFLineContentRange(in: ns, lineRange: EditorTextTransforms.strictLFLineRange(in: ns, at: clampedLoc))
+            guard extractRange.length > 0 else { return UIMenu(children: suggestedActions) }
+            let extracted = ns.substring(with: extractRange).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !extracted.isEmpty else { return UIMenu(children: suggestedActions) }
+            let calendarAction = UIAction(title: "Add to Calendar…", image: UIImage(systemName: "calendar.badge.plus")) { [weak self] _ in
+                guard let self else { return }
+                self.haptics.subtleTap()
+                self.store.requestCalendarHandoff(for: extracted)
+            }
+            return UIMenu(children: suggestedActions + [calendarAction])
+        }
+
         public func textViewWritingToolsWillBegin(_ textView: UITextView) {
             guard let scratchTV = textView as? ScratchUITextView else { return }
             if !store.foldState.foldedHeadings.isEmpty || !projection.isIdentity {
@@ -494,15 +536,16 @@ public struct ScratchEditorView: UIViewRepresentable {
                    let ghost = store.analysis.ghosts.first(where: { !overlayManager.isGhostDismissed($0, rawText: store.bufferText) && rawRange.location >= $0.utf16Offset && rawRange.location <= $0.utf16Offset + $0.utf16ReplaceLen }) {
                     commitGhost(ghost, expectedRevision: store.bufferRevision, appendNewline: true, in: scratchTV); return false
                 }
-                if let edit = EditorTextTransforms.autoContinueReturn(in: store.bufferText, atRawOffset: rawRange.location, markdownEnabled: preferences.markdownEnabled, orgModeEnabled: preferences.orgModeEnabled) {
+                if preferences.smartTypingEnabled,
+                   let edit = EditorTextTransforms.autoContinueReturn(in: store.bufferText, atRawOffset: rawRange.location, markdownEnabled: preferences.markdownEnabled, orgModeEnabled: preferences.orgModeEnabled) {
                     replaceRawRangeUndoably(edit.rawRange, with: edit.replacement, targetRawSelection: edit.targetRawSelection, in: scratchTV); return false
                 }
             }
             if text == "\t" { indentSelectedLines(in: scratchTV); return false }
-            if range.length > 0, text.count == 1, let edit = EditorTextTransforms.smartPairWrap(in: store.bufferText, rawSelection: rawRange, typedText: text) {
+            if preferences.smartTypingEnabled, range.length > 0, text.count == 1, let edit = EditorTextTransforms.smartPairWrap(in: store.bufferText, rawSelection: rawRange, typedText: text) {
                 replaceRawRangeUndoably(edit.rawRange, with: edit.replacement, targetRawSelection: edit.targetRawSelection, in: scratchTV); return false
             }
-            if text.isEmpty, range.length == 1, scratchTV.selectedRange.length == 0,
+            if preferences.smartTypingEnabled, text.isEmpty, range.length == 1, scratchTV.selectedRange.length == 0,
                let edit = EditorTextTransforms.smartBackspace(in: store.bufferText, caretRawOffset: rawRange.location + rawRange.length, markdownEnabled: preferences.markdownEnabled, orgModeEnabled: preferences.orgModeEnabled) {
                 replaceRawRangeUndoably(edit.rawRange, with: edit.replacement, targetRawSelection: edit.targetRawSelection, in: scratchTV); return false
             }
@@ -562,7 +605,11 @@ public struct ScratchEditorView: UIViewRepresentable {
             guard let tv = scrollView as? ScratchUITextView else { return }
             styler.ensureStyledForViewport(in: tv, analysis: store.analysis, projection: projection, preferences: preferences, palette: palette, bufferRevision: store.bufferRevision)
             refreshOverlays(in: tv, force: true)
-            styler.scheduleDataDetector(in: tv, analysis: store.analysis, projection: projection, preferences: preferences, palette: palette, bufferRevision: store.bufferRevision, delayMs: 300)
+            if preferences.dataDetectionEnabled {
+                styler.scheduleDataDetector(in: tv, analysis: store.analysis, projection: projection, preferences: preferences, palette: palette, bufferRevision: store.bufferRevision, delayMs: 300)
+            } else {
+                styler.cancelPendingWork()
+            }
         }
 
         public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {

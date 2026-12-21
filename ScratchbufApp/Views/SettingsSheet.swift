@@ -79,6 +79,21 @@ public struct SettingsSheet: View {
 
                     Toggle("Inline '=' Math", isOn: $preferences.ghostMathEnabled)
                         .listRowBackground(palette.bgElevated)
+
+                    NavigationLink {
+                        EditorBehaviorSettingsView(
+                            store: store,
+                            preferences: preferences,
+                            haptics: haptics,
+                            palette: palette
+                        )
+                    } label: {
+                        LabeledContent("Editor Behavior") {
+                            Text(preferences.editorBehaviorSummary)
+                                .foregroundStyle(palette.fgSecondary)
+                        }
+                    }
+                    .listRowBackground(palette.bgElevated)
                 } header: {
                     Text("Writing")
                 } footer: {
@@ -270,17 +285,20 @@ public struct SettingsSheet: View {
                     Text(verbatim: "Off by default — *scratch* persists locally on this device. Enable sync to link a Sync Folder (recommended — syncs *scratch* and attachments) or a single plain-text .txt, .md, or .org file in iCloud Drive or Files.")
                 }
 
-                // Section 4: Feedback & Privacy
+                // Section 4: System & Privacy
                 Section {
                     Toggle("Haptics", isOn: $preferences.hapticsEnabled)
                         .listRowBackground(palette.bgElevated)
 
                     Toggle("Spotlight Indexing", isOn: spotlightBinding)
                         .listRowBackground(palette.bgElevated)
+
+                    Toggle("Calendar Handoff", isOn: $preferences.calendarHandoffEnabled)
+                        .listRowBackground(palette.bgElevated)
                 } header: {
-                    Text("Feedback & Privacy")
+                    Text("System & Privacy")
                 } footer: {
-                    Text(verbatim: "Spotlight indexing stays strictly on-device so you can search *scratch* from the Home Screen. Turn it off anytime to immediately clear the index.")
+                    Text(verbatim: "Adds 'Add to Calendar…' to the text selection menu using Apple's system sheet. One-way only — *scratch* never reads your calendars. Spotlight indexing also stays strictly on-device so you can search *scratch* from the Home Screen and clears immediately when turned off.")
                 }
 
                 // Section 5: Attachment Storage (conditional)
@@ -341,6 +359,9 @@ public struct SettingsSheet: View {
             }
             .onDisappear {
                 orphanRefreshTask?.cancel()
+            }
+            .onChange(of: preferences.headingFoldingEnabled) { _, newValue in
+                store.setHeadingFoldingEnabled(newValue, preferences: preferences)
             }
             .onChange(of: preferences.icloudSyncEnabled) { _, enabled in
                 if enabled {
@@ -493,6 +514,94 @@ public struct SettingsSheet: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(theme.displayName) theme")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+// MARK: - Editor Behavior Drill-Down
+
+public struct EditorBehaviorSettingsView: View {
+    @Bindable var store: ScratchbufStore
+    @Bindable var preferences: ScratchbufPreferences
+    let haptics: HapticsEngine
+    let palette: ScratchbufPalette
+
+    public init(
+        store: ScratchbufStore,
+        preferences: ScratchbufPreferences,
+        haptics: HapticsEngine,
+        palette: ScratchbufPalette
+    ) {
+        self.store = store
+        self.preferences = preferences
+        self.haptics = haptics
+        self.palette = palette
+    }
+
+    private var isFormattingActive: Bool {
+        preferences.formatMode != .none
+    }
+
+    public var body: some View {
+        List {
+            Section {
+                Toggle("Smart Typing", isOn: $preferences.smartTypingEnabled)
+                    .listRowBackground(palette.bgElevated)
+
+                Toggle("Detect Links, Phones & Addresses", isOn: $preferences.dataDetectionEnabled)
+                    .listRowBackground(palette.bgElevated)
+
+                Toggle(isOn: $preferences.headingFoldingEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Heading Folding")
+                        if !isFormattingActive {
+                            Text("Available in Markdown or Org-Mode")
+                                .font(.caption)
+                                .foregroundStyle(palette.fgSecondary)
+                        }
+                    }
+                }
+                .disabled(!isFormattingActive)
+                .listRowBackground(palette.bgElevated)
+
+                Toggle("Autocorrect", isOn: $preferences.autocorrectEnabled)
+                    .listRowBackground(palette.bgElevated)
+
+                Toggle("Keyboard Toolbar", isOn: $preferences.keyboardToolbarEnabled)
+                    .listRowBackground(palette.bgElevated)
+            } header: {
+                Text("Editor Behavior")
+            } footer: {
+                Text("Smart Typing handles list and checkbox continuation, paired brackets, and inline completion. Turn off any behavior you don't want for a quieter buffer.")
+            }
+
+            Section {
+                Button {
+                    haptics.subtleTap()
+                    preferences.applyRawPlainTextPreset()
+                    store.setHeadingFoldingEnabled(false, preferences: preferences)
+                } label: {
+                    Label("Switch to Raw Plain Text", systemImage: "doc.plaintext")
+                }
+                .disabled(preferences.isRawPlainTextMode && !preferences.headingFoldingEnabled)
+                .listRowBackground(palette.bgElevated)
+
+                Button {
+                    haptics.commitSuccess()
+                    preferences.restoreWritingDefaults()
+                } label: {
+                    Label("Restore Writing Defaults", systemImage: "arrow.counterclockwise")
+                }
+                .listRowBackground(palette.bgElevated)
+            } header: {
+                Text("Presets")
+            } footer: {
+                Text("Raw Plain Text sets Formatting to None and turns off Inline '=' Math, Smart Typing, Link Detection, Heading Folding, Autocorrect, and the Keyboard Toolbar.")
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(palette.bgCanvas)
+        .navigationTitle("Editor Behavior")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

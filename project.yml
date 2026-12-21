@@ -63,6 +63,8 @@ targets:
       - sdk: CoreSpotlight.framework
       - sdk: VisionKit.framework
       - sdk: PDFKit.framework
+      - sdk: EventKit.framework
+      - sdk: EventKitUI.framework
 
   ScratchbufWidgets:
     type: app-extension

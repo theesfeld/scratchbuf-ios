@@ -482,4 +482,131 @@ struct ScratchbufEditorTests {
         #expect(tokyoInfo.isAutoSplit == false)
         #expect(tokyoInfo.lightBG == tokyoInfo.darkBG)
     }
+
+    // MARK: - Opt-In Calendar Handoff Parsing, Editor Behavior Toggles & Emacs Placeholder
+
+    @Test("ScratchbufCalendarDraft.parse handles natural date, Org timestamp, Markdown checkbox stripping, and no-date fallback")
+    func calendarDraftParsingCoversNaturalOrgMarkdownAndFallback() {
+        let cal = Calendar.current
+        var refComps = DateComponents()
+        refComps.year = 2026
+        refComps.month = 12
+        refComps.day = 21
+        refComps.hour = 10
+        refComps.minute = 15
+        refComps.second = 0
+        let refDate = cal.date(from: refComps) ?? Date()
+
+        // 1. Natural date ("Dentist tomorrow 2pm")
+        let beforeNatural = Date()
+        let natural = ScratchbufCalendarDraft.parse(from: "Dentist tomorrow 2pm", referenceDate: refDate)
+        #expect(natural.title == "Dentist tomorrow 2pm")
+        #expect(natural.notes == "Dentist tomorrow 2pm")
+        #expect(natural.isAllDay == false)
+        #expect(natural.endDate.timeIntervalSince(natural.startDate) == ScratchbufCalendarDraft.defaultDuration)
+        #expect(cal.component(.hour, from: natural.startDate) == 14)
+        #expect(cal.component(.minute, from: natural.startDate) == 0)
+        if let expectedTomorrow = cal.date(byAdding: .day, value: 1, to: beforeNatural) {
+            #expect(cal.isDate(natural.startDate, inSameDayAs: expectedTomorrow))
+        }
+
+        // 2. Org timestamp with heading + task keyword prefix
+        let orgRaw = "* " + "TO" + "DO Call Mike <2026-12-24 Thu 14:00>"
+        let orgDraft = ScratchbufCalendarDraft.parse(from: orgRaw, referenceDate: refDate)
+        #expect(orgDraft.title == "Call Mike <2026-12-24 Thu 14:00>")
+        #expect(orgDraft.notes == orgRaw)
+        #expect(orgDraft.isAllDay == false)
+        let orgComps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: orgDraft.startDate)
+        #expect(orgComps.year == 2026)
+        #expect(orgComps.month == 12)
+        #expect(orgComps.day == 24)
+        #expect(orgComps.hour == 14)
+        #expect(orgComps.minute == 0)
+        #expect(orgDraft.endDate.timeIntervalSince(orgDraft.startDate) == ScratchbufCalendarDraft.defaultDuration)
+
+        // 3. Markdown checkbox prefix stripping
+        let checkboxDraft = ScratchbufCalendarDraft.parse(from: "- [ ] Pay bill", referenceDate: refDate)
+        #expect(checkboxDraft.title == "Pay bill")
+        #expect(checkboxDraft.notes == "- [ ] Pay bill")
+
+        // 4. No-date fallback -> next top-of-hour after referenceDate (10:15 -> 11:00..12:00)
+        let fallback = ScratchbufCalendarDraft.parse(from: "Buy coffee beans", referenceDate: refDate)
+        #expect(fallback.title == "Buy coffee beans")
+        #expect(fallback.isAllDay == false)
+        let fbComps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: fallback.startDate)
+        #expect(fbComps.year == 2026)
+        #expect(fbComps.month == 12)
+        #expect(fbComps.day == 21)
+        #expect(fbComps.hour == 11)
+        #expect(fbComps.minute == 0)
+        #expect(fallback.endDate.timeIntervalSince(fallback.startDate) == ScratchbufCalendarDraft.defaultDuration)
+    }
+
+    @Test("ScratchbufPreferences presets, editorBehaviorSummary, and dynamic Emacs ;; placeholder reflect active toggles")
+    @MainActor
+    func preferencesPresetsSummaryAndEmacsPlaceholder() {
+        let suiteName = "com.theesfeld.scratchbuf.tests.editor-behavior.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        let prefs = ScratchbufPreferences(defaults: defaults)
+
+        // Default mode -> Standard
+        #expect(prefs.smartTypingEnabled == true)
+        #expect(prefs.dataDetectionEnabled == true)
+        #expect(prefs.headingFoldingEnabled == true)
+        #expect(prefs.autocorrectEnabled == true)
+        #expect(prefs.keyboardToolbarEnabled == true)
+        #expect(prefs.calendarHandoffEnabled == false)
+        #expect(prefs.isRawPlainTextMode == false)
+        #expect(prefs.editorBehaviorSummary == "Standard")
+
+        let defaultPlaceholder = prefs.emptyBufferPlaceholderText(syncActive: false)
+        #expect(defaultPlaceholder.hasPrefix(";; This is an iOS scratch buffer.\n;; Active: "))
+        #expect(defaultPlaceholder.contains("Markdown"))
+        #expect(defaultPlaceholder.contains("Inline '=' Math"))
+        #expect(defaultPlaceholder.contains("Folding"))
+        #expect(defaultPlaceholder.contains("Smart Typing"))
+        #expect(defaultPlaceholder.contains("Links"))
+        #expect(defaultPlaceholder.contains("Autocorrect"))
+        #expect(defaultPlaceholder.contains("Toolbar"))
+        #expect(!defaultPlaceholder.contains("Sync"))
+        #expect(!defaultPlaceholder.contains("Calendar"))
+
+        // Custom mode when one behavior toggle is flipped
+        prefs.autocorrectEnabled = false
+        #expect(prefs.isRawPlainTextMode == false)
+        #expect(prefs.editorBehaviorSummary == "Custom")
+
+        // Raw Plain Text preset -> Raw Text + minimal ;; Active: Plain Text placeholder
+        prefs.applyRawPlainTextPreset()
+        #expect(prefs.formatMode == .none)
+        #expect(prefs.ghostMathEnabled == false)
+        #expect(prefs.smartTypingEnabled == false)
+        #expect(prefs.dataDetectionEnabled == false)
+        #expect(prefs.headingFoldingEnabled == false)
+        #expect(prefs.autocorrectEnabled == false)
+        #expect(prefs.keyboardToolbarEnabled == false)
+        #expect(prefs.isRawPlainTextMode == true)
+        #expect(prefs.editorBehaviorSummary == "Raw Text")
+        #expect(prefs.emptyBufferPlaceholderText(syncActive: false) == ";; This is an iOS scratch buffer.\n;; Active: Plain Text")
+
+        // Restore writing defaults -> back to Standard
+        prefs.restoreWritingDefaults()
+        #expect(prefs.formatMode == .markdown)
+        #expect(prefs.ghostMathEnabled == true)
+        #expect(prefs.smartTypingEnabled == true)
+        #expect(prefs.dataDetectionEnabled == true)
+        #expect(prefs.headingFoldingEnabled == true)
+        #expect(prefs.autocorrectEnabled == true)
+        #expect(prefs.keyboardToolbarEnabled == true)
+        #expect(prefs.isRawPlainTextMode == false)
+        #expect(prefs.editorBehaviorSummary == "Standard")
+
+        // Org-Mode + Sync + Calendar mode
+        prefs.formatMode = .orgMode
+        prefs.calendarHandoffEnabled = true
+        let orgPlaceholder = prefs.emptyBufferPlaceholderText(syncActive: true)
+        #expect(orgPlaceholder.hasPrefix(";; This is an iOS scratch buffer.\n;; Active: Org-Mode"))
+        #expect(orgPlaceholder.contains("Sync"))
+        #expect(orgPlaceholder.contains("Calendar"))
+    }
 }

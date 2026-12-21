@@ -108,6 +108,9 @@ public final class ScratchbufStore {
     public var pendingImportText: String?
     public var pendingImportFilename: String?
 
+    /// Pending one-way Calendar handoff text triggered from the editor selection menu.
+    public var pendingCalendarDraftText: String?
+
     /// Attachment QuickLook preview, Share sheet, delete confirmation, orphan cleanup, and caret insert snippet.
     public var previewAttachmentURL: URL?
     public var shareAttachmentURL: URL?
@@ -249,6 +252,12 @@ public final class ScratchbufStore {
     public func triggerQuickCapture() {
         requestJumpToBottom()
         quickCaptureTriggerID &+= 1
+    }
+
+    public func requestCalendarHandoff(for rawText: String) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingCalendarDraftText = trimmed
     }
 
     public func copyAllToPasteboard() {
@@ -447,8 +456,19 @@ public final class ScratchbufStore {
 
     // MARK: - Unified Heading Folding (Org `*` & Markdown `#`) & Progress Cookies (F7.3)
 
-    private func isFoldingEnabled(preferences: ScratchbufPreferences) -> Bool {
-        preferences.formatMode != .none
+    public func isFoldingEnabled(preferences: ScratchbufPreferences) -> Bool {
+        preferences.formatMode != .none && preferences.headingFoldingEnabled
+    }
+
+    public func setHeadingFoldingEnabled(_ enabled: Bool, preferences: ScratchbufPreferences) {
+        if preferences.headingFoldingEnabled != enabled {
+            preferences.headingFoldingEnabled = enabled
+        }
+        if !enabled {
+            foldState.foldedHeadings.removeAll()
+            persistFoldStateOffMainActor()
+        }
+        refreshDerivedEdgeProperties(preferences: preferences)
     }
 
     public func foldVisibility(for heading: ScratchbufOrgHeadingDTO) -> OrgFoldVisibility {
@@ -718,7 +738,7 @@ public final class ScratchbufStore {
             bufferStatsSummary = newSummary
         }
 
-        let newHeadings = foldingActive ? analysis.headings : []
+        let newHeadings = (preferences.formatMode != .none) ? analysis.headings : []
         let headingsChanged = headingsForJump.count != newHeadings.count
             || zip(headingsForJump, newHeadings).contains { lhs, rhs in
                 lhs.line != rhs.line
@@ -1408,6 +1428,11 @@ public final class ScratchbufStore {
     }
 
     // MARK: - Plain-Text Attachments (Local-First + Optional Folder Sync)
+
+    public var isSyncCurrentlyActive: Bool {
+        syncState.bookmarkDataBase64 != nil
+            && (syncState.status == .active || syncState.status == .conflictResolved)
+    }
 
     public var isFolderSyncActive: Bool {
         syncState.isFolderSync

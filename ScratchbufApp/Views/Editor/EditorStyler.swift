@@ -53,6 +53,7 @@ public final class EditorStyler {
         let fontSize: Double
         let formatMode: ScratchbufFormatMode
         let ghostMathEnabled: Bool
+        let dataDetectionEnabled: Bool
         let contentSizeCategory: UIContentSizeCategory
         let projectionIsIdentity: Bool
         let hiddenLineCount: Int
@@ -393,12 +394,18 @@ public final class EditorStyler {
             return
         }
 
+        if !preferences.dataDetectionEnabled {
+            cancelPendingWork()
+            detectorCache = nil
+        }
+
         let configKey = StyleConfigKey(
             palette: palette,
             fontChoice: preferences.fontChoice,
             fontSize: preferences.fontSize,
             formatMode: preferences.formatMode,
             ghostMathEnabled: preferences.ghostMathEnabled,
+            dataDetectionEnabled: preferences.dataDetectionEnabled,
             contentSizeCategory: tv.traitCollection.preferredContentSizeCategory,
             projectionIsIdentity: projection.isIdentity,
             hiddenLineCount: projection.hiddenLines.count
@@ -428,7 +435,9 @@ public final class EditorStyler {
                 palette: palette,
                 fonts: fonts
             )
-            reapplyCachedDetectorLinksIfValid(to: storage, in: spanTargetRange, revision: bufferRevision, palette: palette)
+            if preferences.dataDetectionEnabled {
+                reapplyCachedDetectorLinksIfValid(to: storage, in: spanTargetRange, revision: bufferRevision, palette: palette)
+            }
             storage.endEditing()
 
             sortedProtectedRanges = Self.sortAndMergeRanges(protected)
@@ -464,7 +473,9 @@ public final class EditorStyler {
                 palette: palette,
                 fonts: fonts
             )
-            reapplyCachedDetectorLinksIfValid(to: storage, in: targetRange, revision: bufferRevision, palette: palette)
+            if preferences.dataDetectionEnabled {
+                reapplyCachedDetectorLinksIfValid(to: storage, in: targetRange, revision: bufferRevision, palette: palette)
+            }
             storage.endEditing()
 
             sortedProtectedRanges = Self.sortAndMergeRanges(protected)
@@ -525,7 +536,9 @@ public final class EditorStyler {
             palette: palette,
             fonts: fonts
         )
-        reapplyCachedDetectorLinksIfValid(to: storage, in: targetRange, revision: bufferRevision, palette: palette)
+        if preferences.dataDetectionEnabled {
+            reapplyCachedDetectorLinksIfValid(to: storage, in: targetRange, revision: bufferRevision, palette: palette)
+        }
         storage.endEditing()
 
         if !protected.isEmpty {
@@ -741,7 +754,8 @@ public final class EditorStyler {
         delayMs: Int = 300
     ) {
         detectorTask?.cancel()
-        guard tv.textStorage.length > 0 else {
+        detectorTask = nil
+        guard preferences.dataDetectionEnabled, tv.textStorage.length > 0 else {
             detectorCache = nil
             return
         }
@@ -761,13 +775,14 @@ public final class EditorStyler {
         }
         let capturedGhostLines = ghostVisibleLines
 
-        detectorTask = Task { @MainActor [weak self, weak tv] in
+        detectorTask = Task { @MainActor [weak self, weak tv, weak preferences] in
             if delayMs > 0 {
                 try? await Task.sleep(for: .milliseconds(delayMs))
             }
             guard !Task.isCancelled,
                   let currentSelf = self,
                   let currentTV = tv,
+                  preferences?.dataDetectionEnabled == true,
                   currentTV.markedTextRange == nil else {
                 return
             }
@@ -802,6 +817,7 @@ public final class EditorStyler {
             guard !Task.isCancelled,
                   let self,
                   let tv,
+                  preferences?.dataDetectionEnabled == true,
                   tv.markedTextRange == nil,
                   self.currentBufferRevision == bufferRevision,
                   tv.textStorage.length == totalLen else {

@@ -771,8 +771,8 @@ extension ScratchEditorView.Coordinator {
             commitGhost(ghost, expectedRevision: store.bufferRevision, appendNewline: false, in: tv)
             return
         }
-        // In Org/Markdown with collapsed caret on a heading line, Tab cycles that heading's fold
-        if (preferences.orgModeEnabled || preferences.markdownEnabled), rawSel.length == 0,
+        // In Org/Markdown with heading folding enabled and collapsed caret on a heading line, Tab cycles that heading's fold
+        if preferences.headingFoldingEnabled && (preferences.orgModeEnabled || preferences.markdownEnabled), rawSel.length == 0,
            let heading = store.analysis.headings.first(where: { rawSel.location >= $0.lineUtf16Start && rawSel.location <= $0.lineUtf16Start + $0.lineUtf16Len }) {
             if heading.subtreeUtf16Len > 0 {
                 haptics.foldCycle()
@@ -832,6 +832,7 @@ extension ScratchEditorView.Coordinator {
     }
 
     func cycleHeadingFoldAtCaret(in tv: ScratchUITextView) {
+        guard preferences.headingFoldingEnabled && (preferences.orgModeEnabled || preferences.markdownEnabled) else { return }
         let rawCaret = projection.visibleToRawOffset(tv.selectedRange.location)
         if let heading = store.analysis.headings.last(where: { $0.lineUtf16Start <= rawCaret && $0.subtreeUtf16Len > 0 }) {
             haptics.foldCycle()
@@ -841,7 +842,7 @@ extension ScratchEditorView.Coordinator {
     }
 
     func cycleGlobalOutlineVisibility(in tv: ScratchUITextView) {
-        guard preferences.orgModeEnabled || preferences.markdownEnabled else { return }
+        guard preferences.headingFoldingEnabled && (preferences.orgModeEnabled || preferences.markdownEnabled) else { return }
         let foldable = store.analysis.headings.filter { $0.subtreeUtf16Len > 0 }
         guard !foldable.isEmpty else { return }
         let minLevel = foldable.map(\.level).min() ?? 1
@@ -869,8 +870,13 @@ extension ScratchEditorView.Coordinator {
         case "outdent":
             outdentSelectedLines(in: textView)
         case "shift_tab":
-            if (preferences.orgModeEnabled || preferences.markdownEnabled) && !store.analysis.headings.isEmpty {
-                cycleGlobalOutlineVisibility(in: textView)
+            if preferences.orgModeEnabled || preferences.markdownEnabled {
+                guard preferences.headingFoldingEnabled else { return }
+                if !store.analysis.headings.isEmpty {
+                    cycleGlobalOutlineVisibility(in: textView)
+                } else {
+                    outdentSelectedLines(in: textView)
+                }
             } else {
                 outdentSelectedLines(in: textView)
             }
