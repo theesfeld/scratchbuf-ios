@@ -19,7 +19,7 @@ permissions:
 jobs:
   build-and-test:
     name: Rust Core & iOS 26 Universal Build/Test
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
 
     steps:
@@ -74,7 +74,7 @@ jobs:
           xcodegen generate
           test -d scratchbuf.xcodeproj
 
-      - name: Resolve iOS 26 iPhone & iPad Simulators
+      - name: Resolve iOS 27 iPhone & iPad Simulators
         id: sims
         shell: sh
         run: |
@@ -83,28 +83,28 @@ jobs:
 
           IPHONE_UDID="$(printf '%s' "$SIM_JSON" | jq -r '
             [ .devices | to_entries[]
-              | select(.key | test("iOS-26|iOS"))
+              | select(.key | test("iOS-27|iOS"))
               | { runtime: .key, devs: .value }
               | . as $r
               | $r.devs[]
               | select(.isAvailable == true and (.name | startswith("iPhone")))
-              | { udid: .udid, name: .name, is26: ($r.runtime | contains("iOS-26")) }
+              | { udid: .udid, name: .name, is27: ($r.runtime | contains("iOS-27")) }
             ]
-            | sort_by(.is26 | not)
+            | sort_by(.is27 | not)
             | first
             | .udid // empty
           ')"
 
           IPAD_UDID="$(printf '%s' "$SIM_JSON" | jq -r '
             [ .devices | to_entries[]
-              | select(.key | test("iOS-26|iOS"))
+              | select(.key | test("iOS-27|iOS"))
               | { runtime: .key, devs: .value }
               | . as $r
               | $r.devs[]
               | select(.isAvailable == true and (.name | startswith("iPad")))
-              | { udid: .udid, name: .name, is26: ($r.runtime | contains("iOS-26")) }
+              | { udid: .udid, name: .name, is27: ($r.runtime | contains("iOS-27")) }
             ]
-            | sort_by(.is26 | not)
+            | sort_by(.is27 | not)
             | first
             | .udid // empty
           ')"
@@ -125,7 +125,7 @@ jobs:
           printf 'iphone_udid=%s\n' "$IPHONE_UDID" >> "$GITHUB_OUTPUT"
           printf 'ipad_udid=%s\n' "$IPAD_UDID" >> "$GITHUB_OUTPUT"
 
-      - name: Run Swift Testing suite on iOS 26 iPhone Simulator
+      - name: Run Swift Testing suite on iOS 27 iPhone Simulator
         shell: sh
         env:
           IPHONE_UDID: ${{ steps.sims.outputs.iphone_udid }}

@@ -26,6 +26,8 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>*scratch* uses the camera only when you choose Scan Document to save a PDF attachment.</string>
 	<key>UIApplicationShortcutItems</key>

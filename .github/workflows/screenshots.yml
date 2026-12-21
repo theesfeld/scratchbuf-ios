@@ -20,7 +20,7 @@ jobs:
   capture-iphone:
     name: Capture 6.9" iPhone Screenshots
     if: ${{ (inputs.device || 'all') == 'all' || inputs.device == 'iphone' }}
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
 
     steps:
@@ -149,7 +149,7 @@ jobs:
   capture-ipad:
     name: Capture 13" iPad Screenshots
     if: ${{ (inputs.device || 'all') == 'all' || inputs.device == 'ipad' }}
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
 
     steps:
