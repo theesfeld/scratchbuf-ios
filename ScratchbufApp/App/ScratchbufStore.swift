@@ -128,6 +128,9 @@ public final class ScratchbufStore {
         if let snap = ScratchbufKeychainStore.loadSnapshot() {
             self.lastDrainedAppendIDs = snap.lastDrainedAppendIDs
         }
+        if !loadedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ScratchbufSpotlightIndex.reindex(bufferText: loadedText)
+        }
     }
 
     // MARK: - Navigation & Export Helpers
@@ -143,6 +146,18 @@ public final class ScratchbufStore {
         requestedCursorLocation = endCaret
         shouldScrollToRequestedCursor = true
         jumpToBottomTriggerID &+= 1
+    }
+
+    public func openSpotlightActivity(_ userActivity: NSUserActivity) {
+        guard let offset = ScratchbufSpotlightIndex.utf16Offset(from: userActivity) else {
+            return
+        }
+        let clamped = min(max(0, offset), (bufferText as NSString).length)
+        liveCursorUTF16 = clamped
+        liveCursorUtf16Length = 0
+        requestedCursorLocation = clamped
+        shouldScrollToRequestedCursor = true
+        bufferRevision += 1
     }
 
     public func exportDefaultFormat(for preferences: ScratchbufPreferences) -> ScratchbufExportFormat {
@@ -187,6 +202,7 @@ public final class ScratchbufStore {
         }
         persistFoldState(preferences: preferences)
         publishKeychainSnapshot(preferences: preferences, reloadWidgets: reloadWidgets)
+        ScratchbufSpotlightIndex.reindex(bufferText: bufferText)
         pushToLinkedFileIfActive(preferences: preferences)
     }
 
@@ -426,6 +442,7 @@ public final class ScratchbufStore {
         lastBufferModifiedAt = ScratchbufCodec.rfc3339UTC()
         reanalyze(preferences: preferences)
         flushPersistence(preferences: preferences, reloadWidgets: true)
+        ScratchbufSpotlightIndex.clearIndex()
         showToast("Buffer cleared & archived", canUndo: true)
     }
 
@@ -571,8 +588,72 @@ public final class ScratchbufStore {
 
     // MARK: - Keychain IPC Drain & Snapshot Publish
 
+    /// Pure FIFO checkbox toggle applier matching `ScratchbufKeychainStore.composePreviewItems`.
+    /// Verifies exact 0-based `lineIndex` and FNV-1a hash of the current line before toggling,
+    /// advancing line text in place so rapid double-toggles reconcile cleanly while stale hashes
+    /// from edited lines are safely ignored.
+    public static func applyPendingCheckboxToggles(
+        _ toggles: [PendingCheckboxToggle],
+        to text: String
+    ) -> (updatedText: String, appliedCount: Int) {
+        guard !toggles.isEmpty, !text.isEmpty else {
+            return (text, 0)
+        }
+        var lines = text.components(separatedBy: "\n")
+        var appliedCount = 0
+
+        for toggle in toggles {
+            guard lines.indices.contains(toggle.lineIndex) else { continue }
+            let currentLine = lines[toggle.lineIndex]
+            guard ScratchbufCodec.fnv1a64Hex(currentLine) == toggle.lineHash else { continue }
+            guard let parsed = ScratchbufCodec.parseCheckboxLine(currentLine),
+                  parsed.checked != toggle.targetChecked else {
+                continue
+            }
+            lines[toggle.lineIndex] = parsed.toggledLine
+            appliedCount += 1
+        }
+
+        guard appliedCount > 0 else {
+            return (text, 0)
+        }
+        return (lines.joined(separator: "\n"), appliedCount)
+    }
+
+    @discardableResult
+    public func drainPendingCheckboxToggles(preferences: ScratchbufPreferences) -> Int {
+        let toggles = ScratchbufKeychainStore.readPendingCheckboxToggles()
+        guard !toggles.isEmpty else { return 0 }
+
+        let drainedIDs = Set(toggles.map(\.id))
+        let result = Self.applyPendingCheckboxToggles(toggles, to: bufferText)
+
+        if result.appliedCount > 0 && result.updatedText != bufferText {
+            bufferText = result.updatedText
+            bufferRevision += 1
+            lastBufferModifiedAt = ScratchbufCodec.rfc3339UTC()
+            reanalyze(preferences: preferences)
+            // Persist scratch.txt + shared_snapshot FIRST before deleting drained Keychain toggles (zero crash-loss window).
+            flushPersistence(preferences: preferences, reloadWidgets: false)
+            ScratchbufKeychainStore.removeDrainedCheckboxToggles(ids: drainedIDs)
+            #if canImport(WidgetKit)
+            WidgetCenter.shared.reloadAllTimelines()
+            #endif
+        } else {
+            // Always clear processed, no-op, or stale toggle IDs so they never loop forever.
+            ScratchbufKeychainStore.removeDrainedCheckboxToggles(ids: drainedIDs)
+            if result.appliedCount > 0 {
+                publishKeychainSnapshot(preferences: preferences, reloadWidgets: true)
+            }
+        }
+        return result.appliedCount
+    }
+
     @discardableResult
     public func drainKeychainAppendQueue(preferences: ScratchbufPreferences) -> Int {
+        // Drain widget checkbox toggles FIRST while line indices still match snapshot time.
+        _ = drainPendingCheckboxToggles(preferences: preferences)
+
         let envelope = ScratchbufKeychainStore.loadPendingAppends()
         guard !envelope.items.isEmpty else { return 0 }
 
@@ -626,11 +707,23 @@ public final class ScratchbufStore {
         preferences: ScratchbufPreferences,
         reloadWidgets: Bool = false
     ) {
-        let nonEmptyLines = bufferText.isEmpty
+        let indexedNonEmptyLines: [(Int, String)] = bufferText.isEmpty
             ? []
-            : bufferText.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            : bufferText
+                .components(separatedBy: "\n")
+                .enumerated()
+                .compactMap { idx, rawLine in
+                    guard !rawLine.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+                    return (idx, rawLine)
+                }
+        let tailIndexed = Array(indexedNonEmptyLines.suffix(24))
+        let tailLines = tailIndexed.map(\.1)
+        let tailItems = tailIndexed.map { idx, line in
+            SharedPreviewLine(lineIndex: idx, rawLine: line)
+        }
         let snapshot = SharedBufferSnapshot(
-            tailLines: Array(nonEmptyLines.suffix(24)),
+            tailLines: tailLines,
+            tailLineItems: tailItems,
             totalLineCount: analysis.stats.lines,
             themeID: preferences.themeID,
             oledBlack: preferences.oledBlack,
@@ -1252,6 +1345,7 @@ public final class ScratchbufStore {
             showToast(error.localizedDescription, isError: true)
         }
         publishKeychainSnapshot(preferences: preferences, reloadWidgets: true)
+        ScratchbufSpotlightIndex.reindex(bufferText: bufferText)
         showToast("Linked \(url.lastPathComponent)")
     }
 
@@ -1365,6 +1459,7 @@ public final class ScratchbufStore {
             showToast(error.localizedDescription, isError: true)
         }
         publishKeychainSnapshot(preferences: preferences, reloadWidgets: true)
+        ScratchbufSpotlightIndex.reindex(bufferText: bufferText)
 
         let migratedCount = await io.migrateLocalAttachmentsToFolderAsync(folderBookmarkBase64: bookmarkBase64)
         guard !Task.isCancelled else { return }
@@ -1449,6 +1544,7 @@ public final class ScratchbufStore {
                     }
                     self.reanalyze(preferences: preferences)
                     self.publishKeychainSnapshot(preferences: preferences, reloadWidgets: true)
+                    ScratchbufSpotlightIndex.reindex(bufferText: self.bufferText)
                     self.syncState.lastSyncedSHA256 = remoteSHA
                     if let mod = outcome.read.modifiedAt {
                         self.syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(mod)
@@ -1590,6 +1686,7 @@ public final class ScratchbufStore {
             }
             reanalyze(preferences: preferences)
             publishKeychainSnapshot(preferences: preferences, reloadWidgets: true)
+            ScratchbufSpotlightIndex.reindex(bufferText: bufferText)
             syncState.lastSyncedSHA256 = remoteSHA
             if let mod = remoteModifiedAt {
                 syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(mod)

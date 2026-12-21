@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
+import AppIntents
 import SwiftUI
 import WidgetKit
 
@@ -8,21 +9,29 @@ import WidgetKit
 
 struct ScratchbufPreviewEntry: TimelineEntry {
     let date: Date
-    let lines: [String]
+    let items: [SharedPreviewLine]
     let themeID: ScratchbufThemeID
     let oledBlack: Bool
+
+    var lines: [String] {
+        items.map(\.text)
+    }
 }
 
 struct ScratchbufPreviewProvider: TimelineProvider {
     func placeholder(in context: Context) -> ScratchbufPreviewEntry {
-        ScratchbufPreviewEntry(
+        let sampleLines = [
+            "# Weekend Notes",
+            "rent = $1,850",
+            "rent + $240 = $2,090",
+            "- [ ] Pick up groceries",
+        ]
+        let sampleItems = sampleLines.enumerated().map { offset, line in
+            SharedPreviewLine(lineIndex: offset, rawLine: line)
+        }
+        return ScratchbufPreviewEntry(
             date: Date(),
-            lines: [
-                "# Weekend Notes",
-                "rent = $1,850",
-                "rent + $240 = $2,090",
-                "- [ ] Pick up groceries",
-            ],
+            items: sampleItems,
             themeID: .tokyoNight,
             oledBlack: false
         )
@@ -39,10 +48,10 @@ struct ScratchbufPreviewProvider: TimelineProvider {
     }
 
     private func loadEntry() -> ScratchbufPreviewEntry {
-        let composed = ScratchbufKeychainStore.composedPreviewLines()
+        let composed = ScratchbufKeychainStore.composedPreviewItems()
         return ScratchbufPreviewEntry(
             date: Date(),
-            lines: composed.lines,
+            items: composed.items,
             themeID: composed.themeID,
             oledBlack: composed.oledBlack
         )
@@ -56,6 +65,7 @@ private struct ScratchbufPreviewWidgetView: View {
     @Environment(\.widgetFamily) private var family
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.showsWidgetContainerBackground) private var showsContainerBackground
 
     private var palette: ScratchbufWidgetPalette {
         ScratchbufWidgetPalette.resolve(
@@ -66,11 +76,27 @@ private struct ScratchbufPreviewWidgetView: View {
         )
     }
 
+    private var effectivePrimaryColor: Color {
+        showsContainerBackground ? palette.fg : .primary
+    }
+
+    private var effectiveMutedColor: Color {
+        showsContainerBackground ? palette.muted : .secondary
+    }
+
+    private var effectiveAccentColor: Color {
+        showsContainerBackground ? palette.accent : .primary
+    }
+
     private var isAccessoryFamily: Bool {
         switch family {
         case .accessoryCircular, .accessoryInline, .accessoryRectangular: true
         default: false
         }
+    }
+
+    private var supportsInteractiveCheckboxes: Bool {
+        family == .systemMedium || family == .systemLarge
     }
 
     private var visibleLineCount: Int {
@@ -83,8 +109,8 @@ private struct ScratchbufPreviewWidgetView: View {
         }
     }
 
-    private var latestVisibleLines: [String] {
-        Array(entry.lines.suffix(visibleLineCount))
+    private var latestVisibleItems: [SharedPreviewLine] {
+        Array(entry.items.suffix(visibleLineCount))
     }
 
     var body: some View {
@@ -133,7 +159,7 @@ private struct ScratchbufPreviewWidgetView: View {
         }
         .widgetURL(URL(string: "scratchbuf://open"))
         .containerBackground(for: .widget) {
-            if isAccessoryFamily {
+            if isAccessoryFamily || !showsContainerBackground {
                 Color.clear
             } else {
                 palette.bg
@@ -145,26 +171,30 @@ private struct ScratchbufPreviewWidgetView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("*scratch*")
                 .font(.system(size: 12, weight: .bold, design: .monospaced))
-                .foregroundStyle(palette.accent)
+                .foregroundStyle(effectiveAccentColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .widgetAccentable()
 
-            if entry.lines.isEmpty {
+            if entry.items.isEmpty {
                 Spacer(minLength: 0)
                 Text("Tap to open *scratch*…")
                     .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(palette.muted)
+                    .foregroundStyle(effectiveMutedColor)
                 Spacer(minLength: 0)
             } else {
                 VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(latestVisibleLines.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: family == .systemSmall ? 11.5 : 12.5, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(lineColor(for: line))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                    ForEach(latestVisibleItems) { item in
+                        if supportsInteractiveCheckboxes, let checked = item.checkboxState {
+                            checkboxRow(for: item, checked: checked)
+                        } else {
+                            Text(item.text)
+                                .font(.system(size: family == .systemSmall ? 11.5 : 12.5, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(lineColor(for: item.text))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
                 }
                 Spacer(minLength: 0)
@@ -174,19 +204,50 @@ private struct ScratchbufPreviewWidgetView: View {
         .dynamicTypeSize(.xSmall ... .accessibility1)
     }
 
+    @ViewBuilder
+    private func checkboxRow(for item: SharedPreviewLine, checked: Bool) -> some View {
+        let taskText = ScratchbufCodec.strippedCheckboxText(item.text)
+        Button(
+            intent: ToggleScratchCheckboxIntent(
+                lineIndex: item.lineIndex,
+                lineHash: item.lineHash,
+                targetChecked: !checked
+            )
+        ) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(checked ? effectiveAccentColor : effectiveMutedColor)
+                    .widgetAccentable()
+                Text(taskText.isEmpty ? " " : taskText)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .monospacedDigit()
+                    .strikethrough(checked)
+                    .foregroundStyle(checked ? effectiveMutedColor : effectivePrimaryColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(taskText.isEmpty ? "Checkbox" : taskText)
+        .accessibilityValue(checked ? "Checked" : "Unchecked")
+    }
+
     private func lineColor(for line: String) -> Color {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix("#") || trimmed.hasPrefix("*") {
-            return palette.accent
+            return effectiveAccentColor
         }
-        return palette.fg
+        return effectivePrimaryColor
     }
 }
 
 // MARK: - Widget Configuration
 
 struct ScratchbufPreviewWidget: Widget {
-    static let kind = "com.theesfeld.scratchbuf.preview"
+    static let kind = ScratchbufBranding.previewWidgetKind
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: Self.kind, provider: ScratchbufPreviewProvider()) { entry in

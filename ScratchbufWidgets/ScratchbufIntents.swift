@@ -113,3 +113,42 @@ public struct ReadScratchIntent: AppIntent {
         )
     }
 }
+
+// MARK: - Interactive Widget Checkbox Toggle (Background WidgetKit Intent)
+
+public struct ToggleScratchCheckboxIntent: AppIntent {
+    public static let title: LocalizedStringResource = "Toggle Checkbox in *scratch*"
+    public static let description = IntentDescription(
+        "Toggle a Markdown or Org checkbox line in your persistent *scratch* buffer directly from a Home Screen widget."
+    )
+    public static let supportedModes: IntentModes = .background
+    public static let isDiscoverable: Bool = false
+
+    @Parameter(title: "Line Index")
+    public var lineIndex: Int
+
+    @Parameter(title: "Line Hash")
+    public var lineHash: String
+
+    @Parameter(title: "Checked")
+    public var targetChecked: Bool
+
+    public init() {}
+
+    public init(lineIndex: Int, lineHash: String, targetChecked: Bool) {
+        self.lineIndex = lineIndex
+        self.lineHash = lineHash
+        self.targetChecked = targetChecked
+    }
+
+    public func perform() async throws -> some IntentResult {
+        let toggle = PendingCheckboxToggle(
+            lineIndex: lineIndex,
+            lineHash: lineHash,
+            targetChecked: targetChecked
+        )
+        _ = ScratchbufKeychainStore.enqueueCheckboxToggle(toggle)
+        WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
+        return .result()
+    }
+}

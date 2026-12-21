@@ -63,6 +63,9 @@ targets:
       - sdk: AppIntents.framework
       - sdk: QuickLook.framework
       - sdk: PhotosUI.framework
+      - sdk: CoreSpotlight.framework
+      - sdk: VisionKit.framework
+      - sdk: PDFKit.framework
 
   ScratchbufWidgets:
     type: app-extension

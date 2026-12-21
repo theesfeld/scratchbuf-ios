@@ -26,6 +26,27 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>*scratch* uses the camera only when you choose Scan Document to save a PDF attachment.</string>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.theesfeld.scratchbuf.shortcut.bottom</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Jump to Bottom</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>arrow.down.to.line</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.theesfeld.scratchbuf.shortcut.find</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Find in *scratch*</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>magnifyingglass</string>
+		</dict>
+	</array>
 	<key>UIAppFonts</key>
 	<array>
 		<string>IntelOneMono-Regular.ttf</string>

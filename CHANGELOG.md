@@ -22,6 +22,11 @@ Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVe
   - Live clickable URLs and phone numbers while editing (`NSAttributedString.Key.link`), list & checkbox auto-continuation on Return, whole-line indent/outdent (`Tab`, `Shift+Tab`, `Cmd+]`, `Cmd+[`), 3-state Org `TODO → DONE → none` cycling, 3-state global Org visibility cycle, ghost pill long-press menu (`Commit Result`, `Copy Result`, `Dismiss`), native Undo preservation, and iPad Split View file drag-and-drop.
   - `Find in Buffer…`, `Jump to Bottom`, single-tap `Share…`, native `PasteButton` in the `*scratch* ▾` menu, and mode-aware default export (`.md`, `.org`, `.txt`).
   - Tail-preview Home/Lock Screen widgets showing latest lines and Share Extension extraction for Safari web pages (`propertyList`), RTF, HTML, and UTF-8 data.
+- **Native iOS System Integrations:**
+  - **CoreSpotlight Search Indexing:** Indexes logical Markdown/Org headings and paragraphs with exact UTF-16 jump offsets (auto-unfolding matching Org subtrees on tap) and clears the Spotlight domain immediately on `Clear Buffer` so cleared text never lingers in Search.
+  - **Interactive Home Screen Widget Checkboxes:** Toggle Markdown and Org checkboxes directly from `systemMedium` and `systemLarge` Home Screen widgets via background `ToggleScratchCheckboxIntent`, with optimistic widget updates and FNV-1a hash-verified FIFO reconciliation on app activation.
+  - **VisionKit Document Scanning:** `Scan Document…` in `*scratch* ▾` captures multi-page scans as staged PDFs and inserts mode-aware plain-text attachment links.
+  - **Home Screen Quick Actions:** Long-press the app icon for `Jump to Bottom` or `Find in *scratch*` with cold- and warm-launch routing.
 
 ### Changed
 - **License Migration (`MITNC-1.0`):** Relicensed `scratchbuf-ios` to the MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`, `Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>`) across `LICENSE`, `NOTICE`, `Core/scratchbuf-core/Cargo.toml`, source SPDX headers, in-app Settings/About/Offline License views, and repository documentation.
@@ -30,6 +35,8 @@ Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVe
 
 ### Fixed
 - Bullet-prefixed math (`- 45 + 18=` → `63`), unary exponent precedence (`-2^2=` → `-4`), strict 3-digit comma validation (`1,5 + 2,500=` rejected), adaptive small-unit precision (`1 mm to m=` → `0.001 m`), skipping math inside fenced/Org code blocks, `2*3 + 4*5=` italic false positives, typing at the end of folded Org documents, launch scroll restoration, Share Extension URL double-append, and `#if DEBUG` gating + auto-archiving on `scratchbuf://load`.
+- **StandBy Widget Legibility:** Falls back to `.primary`/`.secondary` foreground styles and a clear container background when `showsWidgetContainerBackground` is `false`, keeping light themes like `Daylight Paper` legible in StandBy mode.
+- **Org-Mode Writing Tools Fold Shield:** Auto-expands folded Org subtrees in `textViewWritingToolsWillBegin(_:)` before Apple Intelligence Writing Tools rewrites text so hidden subtree lines are never lost.
 
 ### Removed
 - Dynamic Island Live Activities / `Pin Current Line`, alternate app icons (`AppIconManager`), procedural key acoustics (`SoundEngine`), offline FX currency table and `fpm`/`kt` units, standalone `AboutSheet.swift`, manual `+` snapshot button in `ArchivesSheet` (Archives is strictly an automatic safety net), and redundant preferences (`Ghost Answer Color`, `Thousands Grouping`, `Liquid Glass Finish`, `Line Spacing`, `New York` font, and 4 redundant color themes).

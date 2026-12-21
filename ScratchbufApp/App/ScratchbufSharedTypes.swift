@@ -25,8 +25,11 @@ public enum ScratchbufBranding: Sendable {
     public static let keychainService = "com.theesfeld.scratchbuf.ipc"
     public static let snapshotAccount = "shared_snapshot"
     public static let pendingAppendsAccount = "pending_appends"
+    public static let pendingTogglesAccount = "pending_checkbox_toggles"
+    public static let previewWidgetKind = "com.theesfeld.scratchbuf.preview"
     public static let urlScheme = "scratchbuf"
     public static let maxPendingAppends = 64
+    public static let maxPendingCheckboxToggles = 64
     public static let maxBufferBytes = 1_048_576
     public static let maxArchives = 50
 }
@@ -55,6 +58,102 @@ public enum ScratchbufCodec: Sendable {
     public static func sha256Hex(_ text: String) -> String {
         let digest = SHA256.hash(data: Data(text.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Deterministic lowercase 16-char hex FNV-1a 64-bit hash over UTF-8 bytes.
+    public static func fnv1a64Hex(_ text: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x00000100000001b3
+        }
+        let hex = String(hash, radix: 16, uppercase: false)
+        if hex.count < 16 {
+            return String(repeating: "0", count: 16 - hex.count) + hex
+        }
+        return hex
+    }
+
+    private struct ParsedCheckboxLine: Sendable {
+        let checked: Bool
+        let toggledLine: String
+        let strippedText: String
+    }
+
+    private static func inspectCheckboxLine(_ line: String) -> ParsedCheckboxLine? {
+        var idx = line.startIndex
+        while idx < line.endIndex && (line[idx] == " " || line[idx] == "\t") {
+            idx = line.index(after: idx)
+        }
+        guard idx < line.endIndex else { return nil }
+
+        var boxStart = idx
+        let firstChar = line[idx]
+        if firstChar == "-" || firstChar == "*" || firstChar == "+" {
+            let afterBullet = line.index(after: idx)
+            var spaceEnd = afterBullet
+            while spaceEnd < line.endIndex && (line[spaceEnd] == " " || line[spaceEnd] == "\t") {
+                spaceEnd = line.index(after: spaceEnd)
+            }
+            if spaceEnd > afterBullet {
+                boxStart = spaceEnd
+            }
+        }
+
+        let remaining = line[boxStart...]
+        let matchedBox: String
+        let checked: Bool
+        if remaining.hasPrefix("[ ]") {
+            matchedBox = "[ ]"
+            checked = false
+        } else if remaining.hasPrefix("[x]") {
+            matchedBox = "[x]"
+            checked = true
+        } else if remaining.hasPrefix("[X]") {
+            matchedBox = "[X]"
+            checked = true
+        } else if remaining.hasPrefix("[-]") {
+            matchedBox = "[-]"
+            checked = false
+        } else {
+            return nil
+        }
+
+        let afterBox = line.index(boxStart, offsetBy: matchedBox.count)
+        if afterBox < line.endIndex {
+            let boundary = line[afterBox]
+            guard boundary == " " || boundary == "\t" else {
+                return nil
+            }
+        }
+
+        let replacementBox = checked ? "[ ]" : "[x]"
+        let toggledLine = String(line[..<boxStart]) + replacementBox + String(line[afterBox...])
+
+        var textStart = afterBox
+        while textStart < line.endIndex && (line[textStart] == " " || line[textStart] == "\t") {
+            textStart = line.index(after: textStart)
+        }
+        let strippedText = String(line[textStart...])
+
+        return ParsedCheckboxLine(
+            checked: checked,
+            toggledLine: toggledLine,
+            strippedText: strippedText
+        )
+    }
+
+    /// Parses Markdown (`- [ ] `, `- [x] `, `- [X] `, `* [ ] `, `* [x] `, `+ [ ] `) and
+    /// Org (`- [ ] `, `- [X] `, `- [-] `, `[-] `) checkbox lines, returning current checked state
+    /// and the exact toggled line with leading indentation and list marker preserved.
+    public static func parseCheckboxLine(_ line: String) -> (checked: Bool, toggledLine: String)? {
+        guard let parsed = inspectCheckboxLine(line) else { return nil }
+        return (checked: parsed.checked, toggledLine: parsed.toggledLine)
+    }
+
+    /// Returns task text with any leading Markdown/Org checkbox prefix removed for compact widget display.
+    public static func strippedCheckboxText(_ line: String) -> String {
+        inspectCheckboxLine(line)?.strippedText ?? line
     }
 
     /// Truncate string cleanly on a UTF-8 scalar boundary.
@@ -241,10 +340,76 @@ public struct ScratchbufWidgetPalette: Sendable, Equatable {
 
 public typealias ScratchbufKeychainSnapshot = SharedBufferSnapshot
 
+public struct PendingCheckboxToggle: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let lineIndex: Int
+    public let lineHash: String
+    public let targetChecked: Bool
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case lineIndex = "line_index"
+        case lineHash = "line_hash"
+        case targetChecked = "target_checked"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        lineIndex: Int,
+        lineHash: String,
+        targetChecked: Bool,
+        createdAt: String = ScratchbufCodec.rfc3339UTC()
+    ) {
+        self.id = id
+        self.lineIndex = max(0, lineIndex)
+        self.lineHash = lineHash
+        self.targetChecked = targetChecked
+        self.createdAt = createdAt
+    }
+}
+
+public struct SharedPreviewLine: Codable, Sendable, Equatable, Identifiable {
+    public let lineIndex: Int
+    public let text: String
+    public let lineHash: String
+    public let checkboxState: Bool?
+
+    public var id: String { "\(lineIndex)-\(lineHash)" }
+
+    enum CodingKeys: String, CodingKey {
+        case lineIndex = "line_index"
+        case text
+        case lineHash = "line_hash"
+        case checkboxState = "checkbox_state"
+    }
+
+    public init(
+        lineIndex: Int,
+        text: String,
+        lineHash: String,
+        checkboxState: Bool?
+    ) {
+        self.lineIndex = max(0, lineIndex)
+        self.text = ScratchbufCodec.truncateUTF8(text, maxBytes: 256)
+        self.lineHash = lineHash
+        self.checkboxState = checkboxState
+    }
+
+    public init(lineIndex: Int, rawLine: String) {
+        self.lineIndex = max(0, lineIndex)
+        self.text = ScratchbufCodec.truncateUTF8(rawLine, maxBytes: 256)
+        self.lineHash = ScratchbufCodec.fnv1a64Hex(rawLine)
+        self.checkboxState = ScratchbufCodec.parseCheckboxLine(rawLine)?.checked
+    }
+}
+
 public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
     public let schemaVersion: Int
     public let updatedAt: String
     public let tailLines: [String]
+    public var tailLineItems: [SharedPreviewLine]?
     public let totalLineCount: Int
     public let themeID: ScratchbufThemeID
     public let oledBlack: Bool
@@ -255,6 +420,7 @@ public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
         case schemaVersion = "schema_version"
         case updatedAt = "updated_at"
         case tailLines = "tail_lines"
+        case tailLineItems = "tail_line_items"
         case legacyTopLines = "top_lines"
         case totalLineCount = "total_line_count"
         case legacyTotalLines = "total_lines"
@@ -268,6 +434,7 @@ public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
         schemaVersion: Int = 2,
         updatedAt: String = ScratchbufCodec.rfc3339UTC(),
         tailLines: [String],
+        tailLineItems: [SharedPreviewLine]? = nil,
         totalLineCount: Int,
         themeID: ScratchbufThemeID = .auto,
         oledBlack: Bool = false,
@@ -278,6 +445,7 @@ public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
         self.updatedAt = updatedAt
         let clampedTail = Array(tailLines.suffix(24)).map { ScratchbufCodec.truncateUTF8($0, maxBytes: 256) }
         self.tailLines = clampedTail
+        self.tailLineItems = tailLineItems.map { Array($0.suffix(24)) }
         self.totalLineCount = max(0, totalLineCount)
         self.themeID = themeID
         self.oledBlack = oledBlack
@@ -293,6 +461,8 @@ public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
             ?? c.decodeIfPresent([String].self, forKey: .legacyTopLines)
             ?? []
         self.tailLines = Array(lines.suffix(24)).map { ScratchbufCodec.truncateUTF8($0, maxBytes: 256) }
+        let decodedItems = try c.decodeIfPresent([SharedPreviewLine].self, forKey: .tailLineItems)
+        self.tailLineItems = decodedItems.map { Array($0.suffix(24)) }
         let lineCount = try c.decodeIfPresent(Int.self, forKey: .totalLineCount)
             ?? c.decodeIfPresent(Int.self, forKey: .legacyTotalLines)
             ?? self.tailLines.count
@@ -308,6 +478,7 @@ public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
         try c.encode(schemaVersion, forKey: .schemaVersion)
         try c.encode(updatedAt, forKey: .updatedAt)
         try c.encode(tailLines, forKey: .tailLines)
+        try c.encodeIfPresent(tailLineItems, forKey: .tailLineItems)
         try c.encode(totalLineCount, forKey: .totalLineCount)
         try c.encode(themeID, forKey: .themeID)
         try c.encode(oledBlack, forKey: .oledBlack)
@@ -497,6 +668,14 @@ public enum ScratchbufKeychainStore: Sendable {
         return envelope
     }
 
+    private static func loadPendingCheckboxTogglesUnlocked() -> [PendingCheckboxToggle] {
+        guard let data = readData(account: ScratchbufBranding.pendingTogglesAccount),
+              let toggles = try? JSONDecoder().decode([PendingCheckboxToggle].self, from: data) else {
+            return []
+        }
+        return toggles
+    }
+
     @discardableResult
     public static func saveSnapshot(_ snapshot: SharedBufferSnapshot) -> Bool {
         guard let data = try? ScratchbufCodec.makeSortedEncoder().encode(snapshot),
@@ -569,35 +748,157 @@ public enum ScratchbufKeychainStore: Sendable {
         }
     }
 
-    /// Compose live preview lines across `shared_snapshot` + undrained `pending_appends`
-    /// for Widgets and `ReadScratchIntent`, returning the latest (bottom) lines so
-    /// appended Share/Siri notes appear immediately.
-    public static func composedPreviewLines(
-        maxLines: Int = 24
-    ) -> (lines: [String], totalLineCount: Int, themeID: ScratchbufThemeID, oledBlack: Bool, isEmpty: Bool) {
-        let cap = max(1, maxLines)
-        let snapshot = loadSnapshot()
-        let drained = Set(snapshot?.lastDrainedAppendIDs ?? [])
-        let pending = loadPendingAppends().items.filter { !drained.contains($0.id) }
+    public static func readPendingCheckboxToggles() -> [PendingCheckboxToggle] {
+        ipcLock.withLock {
+            loadPendingCheckboxTogglesUnlocked()
+        }
+    }
 
-        var lines = snapshot?.tailLines ?? []
+    @discardableResult
+    public static func enqueueCheckboxToggle(_ toggle: PendingCheckboxToggle) -> Bool {
+        guard !toggle.lineHash.isEmpty else { return false }
+        return ipcLock.withLock {
+            var toggles = loadPendingCheckboxTogglesUnlocked()
+            if toggles.contains(where: { $0.id == toggle.id }) {
+                return true
+            }
+            toggles.append(toggle)
+            if toggles.count > ScratchbufBranding.maxPendingCheckboxToggles {
+                toggles.removeFirst(toggles.count - ScratchbufBranding.maxPendingCheckboxToggles)
+            }
+            let encoder = ScratchbufCodec.makeSortedEncoder()
+            while let data = try? encoder.encode(toggles), data.count > 32_768, toggles.count > 1 {
+                toggles.removeFirst()
+            }
+            guard let finalData = try? encoder.encode(toggles), finalData.count <= 32_768 else {
+                return false
+            }
+            return writeData(finalData, account: ScratchbufBranding.pendingTogglesAccount)
+        }
+    }
+
+    /// Re-reads pending checkbox toggles immediately before writing back filtered entries
+    /// so concurrent widget taps are never dropped.
+    @discardableResult
+    public static func removeDrainedCheckboxToggles(ids: Set<String>) -> Bool {
+        guard !ids.isEmpty else { return true }
+        return ipcLock.withLock {
+            var current = loadPendingCheckboxTogglesUnlocked()
+            let before = current.count
+            current.removeAll { ids.contains($0.id) }
+            guard current.count != before else { return true }
+            guard let data = try? ScratchbufCodec.makeSortedEncoder().encode(current) else {
+                return false
+            }
+            return writeData(data, account: ScratchbufBranding.pendingTogglesAccount)
+        }
+    }
+
+    /// Pure preview composition across a snapshot, undrained appends, and optimistic checkbox toggles.
+    public static func composePreviewItems(
+        snapshot: SharedBufferSnapshot?,
+        pendingAppends: [PendingAppendItem],
+        pendingToggles: [PendingCheckboxToggle],
+        maxLines: Int = 24
+    ) -> (items: [SharedPreviewLine], totalLineCount: Int, themeID: ScratchbufThemeID, oledBlack: Bool, isEmpty: Bool) {
+        let cap = max(1, maxLines)
+        let drained = Set(snapshot?.lastDrainedAppendIDs ?? [])
+        let pending = pendingAppends.filter { !drained.contains($0.id) }
+
+        var items: [SharedPreviewLine]
+        if let snapshotItems = snapshot?.tailLineItems {
+            items = snapshotItems
+        } else if let tailLines = snapshot?.tailLines {
+            let baseIndex = max(0, (snapshot?.totalLineCount ?? tailLines.count) - tailLines.count)
+            items = tailLines.enumerated().map { offset, line in
+                SharedPreviewLine(lineIndex: baseIndex + offset, rawLine: line)
+            }
+        } else {
+            items = []
+        }
+
+        // Apply pending widget checkbox toggles optimistically so taps reflect immediately.
+        for toggle in pendingToggles {
+            guard let idx = items.firstIndex(where: {
+                $0.lineIndex == toggle.lineIndex && $0.lineHash == toggle.lineHash
+            }) else {
+                continue
+            }
+            let current = items[idx]
+            guard let parsed = ScratchbufCodec.parseCheckboxLine(current.text),
+                  parsed.checked != toggle.targetChecked else {
+                continue
+            }
+            let updatedText = parsed.toggledLine
+            items[idx] = SharedPreviewLine(
+                lineIndex: current.lineIndex,
+                text: updatedText,
+                lineHash: ScratchbufCodec.fnv1a64Hex(updatedText),
+                checkboxState: toggle.targetChecked
+            )
+        }
+
+        var nextLineIndex = max((items.last.map { $0.lineIndex + 1 } ?? 0), snapshot?.totalLineCount ?? 0)
         var addedLineCount = 0
-        for item in pending {
-            let split = item.text
+        for appendItem in pending {
+            let split = appendItem.text
                 .components(separatedBy: .newlines)
                 .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            lines.append(contentsOf: split)
-            addedLineCount += split.count
+            for line in split {
+                items.append(
+                    SharedPreviewLine(
+                        lineIndex: nextLineIndex,
+                        text: line,
+                        lineHash: ScratchbufCodec.fnv1a64Hex(line),
+                        checkboxState: nil
+                    )
+                )
+                nextLineIndex += 1
+                addedLineCount += 1
+            }
         }
-        let tail = Array(lines.suffix(cap))
+
+        let tail = Array(items.suffix(cap))
         let totalCount = (snapshot?.totalLineCount ?? 0) + addedLineCount
         let empty = tail.isEmpty && (snapshot?.isEmpty ?? true) && pending.isEmpty
         return (
-            lines: tail,
+            items: tail,
             totalLineCount: max(totalCount, tail.count),
             themeID: snapshot?.themeID ?? .auto,
             oledBlack: snapshot?.oledBlack ?? false,
             isEmpty: empty
+        )
+    }
+
+    /// Compose structured live preview items across `shared_snapshot`, undrained `pending_appends`,
+    /// and optimistic `pending_checkbox_toggles` for interactive Home Screen widgets.
+    public static func composedPreviewItems(
+        maxLines: Int = 24
+    ) -> (items: [SharedPreviewLine], totalLineCount: Int, themeID: ScratchbufThemeID, oledBlack: Bool, isEmpty: Bool) {
+        let snapshot = loadSnapshot()
+        let pendingAppends = loadPendingAppends().items
+        let pendingToggles = readPendingCheckboxToggles()
+        return composePreviewItems(
+            snapshot: snapshot,
+            pendingAppends: pendingAppends,
+            pendingToggles: pendingToggles,
+            maxLines: maxLines
+        )
+    }
+
+    /// Compose live preview lines across `shared_snapshot` + undrained `pending_appends`
+    /// + optimistic `pending_checkbox_toggles` for Widgets and `ReadScratchIntent`,
+    /// returning the latest (bottom) lines so appended Share/Siri notes and checkbox flips appear immediately.
+    public static func composedPreviewLines(
+        maxLines: Int = 24
+    ) -> (lines: [String], totalLineCount: Int, themeID: ScratchbufThemeID, oledBlack: Bool, isEmpty: Bool) {
+        let composed = composedPreviewItems(maxLines: maxLines)
+        return (
+            lines: composed.items.map(\.text),
+            totalLineCount: composed.totalLineCount,
+            themeID: composed.themeID,
+            oledBlack: composed.oledBlack,
+            isEmpty: composed.isEmpty
         )
     }
 }

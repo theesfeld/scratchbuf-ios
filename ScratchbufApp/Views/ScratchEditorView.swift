@@ -1252,6 +1252,11 @@ public struct ScratchEditorView: UIViewRepresentable {
             let visibleRange: NSRange
         }
 
+        private struct PendingLaunchScrollRequest {
+            let rawCaret: Int?
+            let toBottom: Bool
+        }
+
         private static let phoneAndAddressDetector: NSDataDetector? = try? NSDataDetector(
             types: NSTextCheckingResult.CheckingType.phoneNumber.rawValue
                 | NSTextCheckingResult.CheckingType.address.rawValue
@@ -1301,11 +1306,14 @@ public struct ScratchEditorView: UIViewRepresentable {
         private var lastSyncedRawCaret: Int = 0
 
         // Trigger & launch restoration state
-        private var lastHandledFindTriggerID: Int
-        private var lastHandledJumpToBottomTriggerID: Int
+        private var lastHandledFindTriggerID: Int = 0
+        private var lastHandledJumpToBottomTriggerID: Int = 0
         private var lastHandledInsertSnippetID: Int = -1
         private var hasCompletedInitialLayoutRestore = false
         private var didScrollToRequestedCursorOnLaunch = false
+        private var pendingFindPresentationOnLaunch = false
+        private var pendingLaunchScrollRequest: PendingLaunchScrollRequest?
+        private var isWritingToolsActive = false
 
         init(
             store: ScratchbufStore,
@@ -1317,8 +1325,8 @@ public struct ScratchEditorView: UIViewRepresentable {
             self.preferences = preferences
             self.haptics = haptics
             self.onHardwareShortcut = onHardwareShortcut
-            self.lastHandledFindTriggerID = store.findTriggerID
-            self.lastHandledJumpToBottomTriggerID = store.jumpToBottomTriggerID
+            self.lastHandledFindTriggerID = 0
+            self.lastHandledJumpToBottomTriggerID = 0
             self.lastSyncedRawText = store.bufferText
             self.lastSyncedRawCaret = store.liveCursorUTF16
         }
@@ -1400,10 +1408,106 @@ public struct ScratchEditorView: UIViewRepresentable {
             guard !hasCompletedInitialLayoutRestore else { return }
             hasCompletedInitialLayoutRestore = true
 
+            // Pick up any cold-launch Quick Action or CoreSpotlight request that arrived before first layout.
+            if store.findTriggerID != lastHandledFindTriggerID {
+                lastHandledFindTriggerID = store.findTriggerID
+                pendingFindPresentationOnLaunch = true
+            }
+
+            let didTriggerJumpToBottom = store.jumpToBottomTriggerID != lastHandledJumpToBottomTriggerID
+            if didTriggerJumpToBottom {
+                lastHandledJumpToBottomTriggerID = store.jumpToBottomTriggerID
+            }
+
+            let storeRequestedCaret = store.requestedCursorLocation
+            let storeShouldScroll = store.shouldScrollToRequestedCursor || didTriggerJumpToBottom
+            if storeRequestedCaret != nil {
+                store.requestedCursorLocation = nil
+            }
+            if store.shouldScrollToRequestedCursor {
+                store.shouldScrollToRequestedCursor = false
+            }
+
+            if didTriggerJumpToBottom {
+                didScrollToRequestedCursorOnLaunch = true
+                pendingLaunchScrollRequest = PendingLaunchScrollRequest(rawCaret: nil, toBottom: true)
+            } else if let targetRaw = storeRequestedCaret {
+                didScrollToRequestedCursorOnLaunch = true
+                if storeShouldScroll {
+                    pendingLaunchScrollRequest = PendingLaunchScrollRequest(rawCaret: targetRaw, toBottom: false)
+                } else {
+                    let maxLen = (tv.text as NSString).length
+                    let visLoc = mapRawToVisibleCaret(targetRaw, fallbackLength: maxLen)
+                    isApplyingProgrammaticUpdate = true
+                    tv.selectedRange = NSRange(location: visLoc, length: 0)
+                    isApplyingProgrammaticUpdate = false
+                    lastSyncedRawCaret = projection.visibleToRawOffset(visLoc)
+                }
+            }
+
+            let maxLen = (tv.text as NSString).length
+            if let launchScroll = pendingLaunchScrollRequest {
+                pendingLaunchScrollRequest = nil
+                didScrollToRequestedCursorOnLaunch = true
+
+                if let rawCaret = launchScroll.rawCaret,
+                   scheduleUnfoldIfRawOffsetHidden(rawCaret, shouldScroll: true, in: tv) {
+                    if !tv.isFirstResponder {
+                        tv.becomeFirstResponder()
+                    }
+                    if pendingFindPresentationOnLaunch {
+                        pendingFindPresentationOnLaunch = false
+                        presentDeferredFindNavigator(in: tv)
+                    }
+                    return
+                }
+
+                let targetRange: NSRange
+                let shouldScrollToBottom: Bool
+                if launchScroll.toBottom {
+                    targetRange = NSRange(location: maxLen, length: 0)
+                    shouldScrollToBottom = true
+                } else if let rawCaret = launchScroll.rawCaret {
+                    let visLoc = mapRawToVisibleCaret(rawCaret, fallbackLength: maxLen)
+                    targetRange = NSRange(location: visLoc, length: 0)
+                    shouldScrollToBottom = visLoc >= maxLen
+                } else {
+                    targetRange = NSRange(location: maxLen, length: 0)
+                    shouldScrollToBottom = true
+                }
+
+                isApplyingProgrammaticUpdate = true
+                tv.selectedRange = targetRange
+                isApplyingProgrammaticUpdate = false
+                let resolvedRawCaret = projection.visibleToRawOffset(targetRange.location)
+                lastSyncedRawCaret = resolvedRawCaret
+                store.updateLiveCursorAndScroll(
+                    location: resolvedRawCaret,
+                    length: 0,
+                    scrollY: Double(tv.contentOffset.y)
+                )
+
+                if !tv.isFirstResponder {
+                    tv.becomeFirstResponder()
+                }
+
+                Task { @MainActor [weak self, weak tv] in
+                    guard let self, let tv, tv.bounds.height > 0 else { return }
+                    tv.layoutIfNeeded()
+                    self.scrollToRangeCleanly(targetRange, in: tv, toBottom: shouldScrollToBottom, animated: false)
+                    self.refreshOverlays(in: tv, force: true)
+                }
+
+                if pendingFindPresentationOnLaunch {
+                    pendingFindPresentationOnLaunch = false
+                    presentDeferredFindNavigator(in: tv)
+                }
+                return
+            }
+
             let savedScrollY = CGFloat(store.liveScrollOffsetY)
             let savedLoc = store.liveCursorUTF16
             let savedLen = store.liveCursorUtf16Length
-            let maxLen = (tv.text as NSString).length
 
             if !didScrollToRequestedCursorOnLaunch {
                 let visLoc = mapRawToVisibleCaret(savedLoc, fallbackLength: maxLen)
@@ -1411,6 +1515,7 @@ public struct ScratchEditorView: UIViewRepresentable {
                 isApplyingProgrammaticUpdate = true
                 tv.selectedRange = NSRange(location: visLoc, length: clampedLen)
                 isApplyingProgrammaticUpdate = false
+                lastSyncedRawCaret = projection.visibleToRawOffset(visLoc)
             }
 
             if !tv.isFirstResponder {
@@ -1419,7 +1524,7 @@ public struct ScratchEditorView: UIViewRepresentable {
 
             if savedScrollY > 0 && !didScrollToRequestedCursorOnLaunch {
                 Task { @MainActor [weak self, weak tv] in
-                    guard let self, let tv else { return }
+                    guard let self, let tv, !self.didScrollToRequestedCursorOnLaunch else { return }
                     let maxY = max(0, tv.contentSize.height - tv.bounds.height + tv.adjustedContentInset.bottom)
                     let clampedY = maxY > 0 ? min(savedScrollY, maxY) : savedScrollY
                     if clampedY > 0 {
@@ -1430,6 +1535,63 @@ public struct ScratchEditorView: UIViewRepresentable {
             } else {
                 refreshOverlays(in: tv, force: true)
             }
+
+            if pendingFindPresentationOnLaunch {
+                pendingFindPresentationOnLaunch = false
+                presentDeferredFindNavigator(in: tv)
+            }
+        }
+
+        private func triggerFindNavigator(in tv: ScratchUITextView) {
+            if !hasCompletedInitialLayoutRestore || tv.bounds.height <= 0 {
+                pendingFindPresentationOnLaunch = true
+                return
+            }
+            if tv.window == nil {
+                presentDeferredFindNavigator(in: tv)
+                return
+            }
+            tv.isFindInteractionEnabled = true
+            if !tv.isFirstResponder {
+                tv.becomeFirstResponder()
+            }
+            tv.findInteraction?.presentFindNavigator(showingReplace: false)
+        }
+
+        private func presentDeferredFindNavigator(in tv: ScratchUITextView) {
+            Task { @MainActor [weak tv] in
+                guard let tv, tv.window != nil else { return }
+                tv.isFindInteractionEnabled = true
+                if !tv.isFirstResponder {
+                    tv.becomeFirstResponder()
+                }
+                tv.findInteraction?.presentFindNavigator(showingReplace: false)
+            }
+        }
+
+        private func scheduleUnfoldIfRawOffsetHidden(_ rawOffset: Int, shouldScroll: Bool, in tv: ScratchUITextView) -> Bool {
+            guard preferences.orgModeEnabled,
+                  !store.foldState.foldedHeadings.isEmpty,
+                  !projection.isIdentity,
+                  projection.rawToVisible(rawOffset, isEndBound: true) == nil else {
+                return false
+            }
+            let enclosing = store.analysis.orgHeadings.filter { heading in
+                store.foldVisibility(for: heading) != .expanded
+                    && rawOffset > heading.lineUtf16Start + heading.lineUtf16Len
+                    && rawOffset <= heading.subtreeUtf16Start + heading.subtreeUtf16Len
+            }
+            guard !enclosing.isEmpty else { return false }
+            Task { @MainActor [weak self, weak tv] in
+                guard let self, let tv else { return }
+                for heading in enclosing {
+                    self.store.setFoldVisibility(.expanded, for: heading, preferences: self.preferences)
+                }
+                self.store.requestedCursorLocation = rawOffset
+                self.store.shouldScrollToRequestedCursor = shouldScroll
+                self.applyAll(to: tv, palette: self.palette, forceTextSync: true, allowExternalUndoRegistration: false)
+            }
+            return true
         }
 
         // MARK: - Viewport UTF-16 Range (TextKit 2 Viewport Culling)
@@ -1519,6 +1681,9 @@ public struct ScratchEditorView: UIViewRepresentable {
             let currentRawText = store.bufferText
             let hidden = store.hiddenOrgLines(preferences: preferences)
 
+            // Do not overwrite textStorage or attributes while Apple Intelligence Writing Tools owns the session.
+            guard !isWritingToolsActive else { return }
+
             pruneChangedDismissedGhosts()
 
             let contentSizeCat = tv.traitCollection.preferredContentSizeCategory.rawValue
@@ -1542,8 +1707,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             // Handle one-shot Find trigger
             if currentFindTrigger != lastHandledFindTriggerID {
                 lastHandledFindTriggerID = currentFindTrigger
-                tv.isFindInteractionEnabled = true
-                tv.findInteraction?.presentFindNavigator(showingReplace: false)
+                triggerFindNavigator(in: tv)
             }
 
             // Handle one-shot Jump-to-Bottom trigger
@@ -1552,7 +1716,7 @@ public struct ScratchEditorView: UIViewRepresentable {
                 lastHandledJumpToBottomTriggerID = currentJumpTrigger
             }
 
-            // Consume explicit caret jump + scroll flag (Undo Clear, Restore Archive, Paste & Append, Share/Siri drain, Jump to Bottom)
+            // Consume explicit caret jump + scroll flag (Undo Clear, Restore Archive, Paste & Append, Share/Siri drain, Jump to Bottom, CoreSpotlight)
             let requestedRawCaret = store.requestedCursorLocation
             let shouldScrollToCaret = store.shouldScrollToRequestedCursor || didTriggerJumpToBottom
             if requestedRawCaret != nil {
@@ -1573,9 +1737,23 @@ public struct ScratchEditorView: UIViewRepresentable {
                     isApplyingProgrammaticUpdate = true
                     tv.selectedRange = endRange
                     isApplyingProgrammaticUpdate = false
-                    scrollToRangeCleanly(endRange, in: tv, toBottom: true)
-                    refreshOverlays(in: tv, force: true)
+                    lastSyncedRawCaret = projection.visibleToRawOffset(endRange.location)
+                    didScrollToRequestedCursorOnLaunch = true
+                    if !hasCompletedInitialLayoutRestore || tv.bounds.height <= 0 {
+                        pendingLaunchScrollRequest = PendingLaunchScrollRequest(rawCaret: nil, toBottom: true)
+                    } else {
+                        pendingLaunchScrollRequest = nil
+                        scrollToRangeCleanly(endRange, in: tv, toBottom: true)
+                        refreshOverlays(in: tv, force: true)
+                    }
                 } else if let targetRaw = requestedRawCaret {
+                    if shouldScrollToCaret {
+                        didScrollToRequestedCursorOnLaunch = true
+                    }
+                    if scheduleUnfoldIfRawOffsetHidden(targetRaw, shouldScroll: shouldScrollToCaret, in: tv) {
+                        schedulePendingInsertSnippetIfNeeded(pendingInsertSnippet, in: tv)
+                        return
+                    }
                     let maxLen = (tv.text as NSString).length
                     let visLoc = mapRawToVisibleCaret(targetRaw, fallbackLength: maxLen)
                     let target = NSRange(location: visLoc, length: 0)
@@ -1584,9 +1762,15 @@ public struct ScratchEditorView: UIViewRepresentable {
                         tv.selectedRange = target
                     }
                     isApplyingProgrammaticUpdate = false
+                    lastSyncedRawCaret = projection.visibleToRawOffset(visLoc)
                     if shouldScrollToCaret {
-                        didScrollToRequestedCursorOnLaunch = true
-                        scrollToRangeCleanly(target, in: tv, toBottom: visLoc >= maxLen)
+                        let toBottom = visLoc >= maxLen
+                        if !hasCompletedInitialLayoutRestore || tv.bounds.height <= 0 {
+                            pendingLaunchScrollRequest = PendingLaunchScrollRequest(rawCaret: targetRaw, toBottom: toBottom)
+                        } else {
+                            pendingLaunchScrollRequest = nil
+                            scrollToRangeCleanly(target, in: tv, toBottom: toBottom)
+                        }
                     }
                     refreshOverlays(in: tv, force: false)
                 }
@@ -1652,7 +1836,22 @@ public struct ScratchEditorView: UIViewRepresentable {
 
             if shouldScrollToCaret && (requestedRawCaret != nil || didTriggerJumpToBottom) {
                 didScrollToRequestedCursorOnLaunch = true
-                scrollToRangeCleanly(targetRange, in: tv, toBottom: didTriggerJumpToBottom || targetRange.location >= maxLen)
+                if let targetRaw = requestedRawCaret,
+                   !didTriggerJumpToBottom,
+                   scheduleUnfoldIfRawOffsetHidden(targetRaw, shouldScroll: true, in: tv) {
+                    // Deferred unfold will re-invoke applyAll with the revealed range.
+                } else {
+                    let toBottom = didTriggerJumpToBottom || targetRange.location >= maxLen
+                    if !hasCompletedInitialLayoutRestore || tv.bounds.height <= 0 {
+                        pendingLaunchScrollRequest = PendingLaunchScrollRequest(
+                            rawCaret: didTriggerJumpToBottom ? nil : requestedRawCaret,
+                            toBottom: toBottom
+                        )
+                    } else {
+                        pendingLaunchScrollRequest = nil
+                        scrollToRangeCleanly(targetRange, in: tv, toBottom: toBottom)
+                    }
+                }
             }
 
             accessoryBar?.applyStyle(
@@ -1715,15 +1914,21 @@ public struct ScratchEditorView: UIViewRepresentable {
             )
         }
 
-        private func scrollToRangeCleanly(_ range: NSRange, in tv: ScratchUITextView, toBottom: Bool) {
+        private func scrollToRangeCleanly(
+            _ range: NSRange,
+            in tv: ScratchUITextView,
+            toBottom: Bool,
+            animated: Bool = true
+        ) {
+            guard tv.bounds.height > 0 else { return }
             tv.scrollRangeToVisible(range)
-            if toBottom && tv.bounds.height > 0 {
+            if toBottom {
                 Task { @MainActor [weak tv] in
-                    guard let tv else { return }
+                    guard let tv, tv.bounds.height > 0 else { return }
                     tv.scrollRangeToVisible(range)
                     let maxY = tv.contentSize.height - tv.bounds.height + tv.adjustedContentInset.bottom
                     if maxY > tv.contentOffset.y {
-                        tv.setContentOffset(CGPoint(x: 0, y: max(0, maxY)), animated: true)
+                        tv.setContentOffset(CGPoint(x: 0, y: max(0, maxY)), animated: animated)
                     }
                 }
             }
@@ -2725,12 +2930,83 @@ public struct ScratchEditorView: UIViewRepresentable {
             return UITextItem.MenuConfiguration(menu: UIMenu(title: copyValue, children: [openAction, copyAction]))
         }
 
+        // MARK: - Apple Intelligence Writing Tools Data-Loss Shield (`UITextViewDelegate`)
+
+        public func textViewWritingToolsWillBegin(_ textView: UITextView) {
+            guard let scratchTV = textView as? ScratchUITextView else { return }
+            if preferences.orgModeEnabled && (!store.foldState.foldedHeadings.isEmpty || !projection.isIdentity) {
+                let visLen = (scratchTV.text as NSString).length
+                let currentVisSel: NSRange
+                if scratchTV.selectedRange.location != NSNotFound {
+                    let loc = min(max(0, scratchTV.selectedRange.location), visLen)
+                    let len = min(max(0, scratchTV.selectedRange.length), visLen - loc)
+                    currentVisSel = NSRange(location: loc, length: len)
+                } else {
+                    currentVisSel = NSRange(location: visLen, length: 0)
+                }
+                let rawSelection = projection.visibleToRawRange(currentVisSel)
+
+                store.foldState.foldedHeadings.removeAll()
+                if let lastHeading = store.analysis.orgHeadings.last {
+                    store.setFoldVisibility(.expanded, for: lastHeading, preferences: preferences)
+                }
+
+                if scratchTV.markedTextRange != nil {
+                    scratchTV.unmarkText()
+                }
+                isWritingToolsActive = false
+                applyAll(to: scratchTV, palette: palette, forceTextSync: true, allowExternalUndoRegistration: false)
+
+                let fullLen = (scratchTV.text as NSString).length
+                let clampedLoc = min(max(0, rawSelection.location), fullLen)
+                let clampedLen = min(max(0, rawSelection.length), fullLen - clampedLoc)
+                let restoredSelection = NSRange(location: clampedLoc, length: clampedLen)
+
+                isApplyingProgrammaticUpdate = true
+                if scratchTV.selectedRange != restoredSelection {
+                    scratchTV.selectedRange = restoredSelection
+                }
+                isApplyingProgrammaticUpdate = false
+                lastSyncedRawCaret = restoredSelection.location
+                store.updateLiveCursorAndScroll(
+                    location: restoredSelection.location,
+                    length: restoredSelection.length,
+                    scrollY: Double(scratchTV.contentOffset.y)
+                )
+            }
+            isWritingToolsActive = true
+        }
+
+        public func textViewWritingToolsDidEnd(_ textView: UITextView) {
+            isWritingToolsActive = false
+            guard let scratchTV = textView as? ScratchUITextView else { return }
+            let updatedText = scratchTV.text ?? ""
+            if updatedText.utf8.count <= ScratchbufBranding.maxBufferBytes {
+                lastSyncedRawText = updatedText
+            }
+            store.updateBufferText(updatedText, preferences: preferences)
+            applyAll(to: scratchTV, palette: palette, forceTextSync: true, allowExternalUndoRegistration: false)
+
+            let maxLen = (scratchTV.text as NSString).length
+            if scratchTV.selectedRange.location != NSNotFound {
+                let loc = min(max(0, scratchTV.selectedRange.location), maxLen)
+                let len = min(max(0, scratchTV.selectedRange.length), maxLen - loc)
+                let rawSel = projection.visibleToRawRange(NSRange(location: loc, length: len))
+                lastSyncedRawCaret = rawSel.location
+                store.updateLiveCursorAndScroll(
+                    location: rawSel.location,
+                    length: rawSel.length,
+                    scrollY: Double(scratchTV.contentOffset.y)
+                )
+            }
+        }
+
         public func textView(
             _ textView: UITextView,
             shouldChangeTextIn range: NSRange,
             replacementText text: String
         ) -> Bool {
-            guard !isApplyingProgrammaticUpdate else { return true }
+            guard !isApplyingProgrammaticUpdate, !isWritingToolsActive else { return true }
 
             // 1. Return immediately after '=' commits the inline ghost answer cleanly (unless dismissed)
             if text == "\n", range.length == 0, preferences.ghostMathEnabled {
@@ -2801,7 +3077,7 @@ public struct ScratchEditorView: UIViewRepresentable {
         }
 
         public func textViewDidChange(_ textView: UITextView) {
-            guard !isApplyingProgrammaticUpdate, projection.isIdentity else { return }
+            guard !isApplyingProgrammaticUpdate, !isWritingToolsActive, projection.isIdentity else { return }
             let newText = textView.text ?? ""
             lastSyncedRawText = newText
             store.updateBufferText(newText, preferences: preferences)
@@ -2811,7 +3087,7 @@ public struct ScratchEditorView: UIViewRepresentable {
         }
 
         public func textViewDidChangeSelection(_ textView: UITextView) {
-            guard !isApplyingProgrammaticUpdate else { return }
+            guard !isApplyingProgrammaticUpdate, !isWritingToolsActive else { return }
             let rawRange = projection.visibleToRawRange(textView.selectedRange)
             lastSyncedRawCaret = rawRange.location
             store.updateLiveCursorAndScroll(

@@ -25,6 +25,7 @@ public struct ScratchbufRootView: View {
     @State private var activeFileImporter: ActiveFileImporterKind = .importText
     @State private var pendingSettingsFileImporter: ActiveFileImporterKind?
     @State private var showPhotosPicker = false
+    @State private var showDocumentScanner = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showFileExporter = false
     @State private var exportFormat: ScratchbufExportFormat = .md
@@ -154,6 +155,31 @@ public struct ScratchbufRootView: View {
                 }
                 .ignoresSafeArea()
             }
+        }
+        .sheet(isPresented: $showDocumentScanner) {
+            DocumentScannerView(
+                onScanCompleted: { pdfURL in
+                    showDocumentScanner = false
+                    Task { @MainActor in
+                        defer { try? FileManager.default.removeItem(at: pdfURL) }
+                        _ = await store.attachFromStagedFile(
+                            url: pdfURL,
+                            suggestedName: "scan.pdf",
+                            preferredExtension: "pdf",
+                            preferences: preferences,
+                            insertViaPendingSnippet: true
+                        )
+                    }
+                },
+                onCancel: {
+                    showDocumentScanner = false
+                },
+                onError: { message in
+                    showDocumentScanner = false
+                    store.showToast(message, isError: true)
+                }
+            )
+            .ignoresSafeArea()
         }
         #endif
         .photosPicker(
@@ -412,6 +438,17 @@ public struct ScratchbufRootView: View {
                         } label: {
                             Label("Attach File…", systemImage: "paperclip")
                         }
+
+                        #if canImport(UIKit)
+                        if DocumentScannerView.isSupported {
+                            Button {
+                                haptics.subtleTap()
+                                showDocumentScanner = true
+                            } label: {
+                                Label("Scan Document…", systemImage: "doc.viewfinder")
+                            }
+                        }
+                        #endif
                     }
 
                     Section {

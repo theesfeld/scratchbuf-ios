@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
+import CoreSpotlight
 import Foundation
 import Testing
 @testable import ScratchbufApp
@@ -556,5 +557,208 @@ struct ScratchbufStoreTests {
         #expect(doc.folderBufferFilename == nil)
         #expect(doc.effectiveTargetKind == .file)
         #expect(doc.isFolderSync == false)
+    }
+
+    // MARK: - CoreSpotlight & Interactive Widget Checkbox Tests
+
+    @Test("Builds CoreSpotlight chunks for Markdown/Org headings & paragraphs with exact UTF-16 offsets and maxChunks cap")
+    func buildsSpotlightChunksWithExactUTF16OffsetsAndMaxCap() {
+        #expect(ScratchbufSpotlightIndex.buildChunks(from: "   \n\t\n").isEmpty)
+
+        let text = """
+        🚀 Intro paragraph line 1
+        Intro line 2
+        Intro line 3
+        Intro line 4
+        Intro line 5
+        Intro line 6
+
+        Second paragraph after six lines
+        # Launch Plan
+        Ship checklist items
+        ## Risks & Mitigations
+        Keep local-only default
+        * Org Sprint
+        ** Subtask Details
+        Done criteria
+        """
+        let ns = text as NSString
+        let chunks = ScratchbufSpotlightIndex.buildChunks(from: text)
+        #expect(chunks.count == 6)
+
+        #expect(chunks[0].utf16Offset == 0)
+        #expect(chunks[0].title.hasPrefix("*scratch* · 🚀 Intro"))
+
+        #expect(chunks[1].utf16Offset == ns.range(of: "Second paragraph").location)
+        #expect(chunks[1].title == "*scratch* · Second paragraph after six lines")
+
+        #expect(chunks[2].utf16Offset == ns.range(of: "# Launch Plan").location)
+        #expect(chunks[2].title == "Launch Plan")
+        #expect(chunks[2].snippet.contains("Ship checklist items"))
+
+        #expect(chunks[3].utf16Offset == ns.range(of: "## Risks & Mitigations").location)
+        #expect(chunks[3].title == "Risks & Mitigations")
+
+        #expect(chunks[4].utf16Offset == ns.range(of: "* Org Sprint").location)
+        #expect(chunks[4].title == "Org Sprint")
+
+        #expect(chunks[5].utf16Offset == ns.range(of: "** Subtask Details").location)
+        #expect(chunks[5].title == "Subtask Details")
+        #expect(chunks[5].snippet.contains("Done criteria"))
+
+        // Enforces both default cap (20) and explicit maxChunks cap
+        let manyHeadings = (1...25).map { "# Heading \($0)\nBody \($0)" }.joined(separator: "\n")
+        #expect(ScratchbufSpotlightIndex.buildChunks(from: manyHeadings).count == 20)
+        #expect(ScratchbufSpotlightIndex.buildChunks(from: manyHeadings, maxChunks: 5).count == 5)
+
+        // openSpotlightActivity parses and clamps UTF-16 offset safely
+        let (store, prefs, dir, _) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        store.updateBufferText("Hello\n# Section\nBody", preferences: prefs)
+        let targetOffset = (store.bufferText as NSString).range(of: "# Section").location
+
+        let validActivity = NSUserActivity(activityType: CSSearchableItemActionType)
+        validActivity.userInfo = [CSSearchableItemActivityIdentifier: "\(ScratchbufSpotlightIndex.itemIDPrefix)\(targetOffset)"]
+        store.openSpotlightActivity(validActivity)
+        #expect(store.requestedCursorLocation == targetOffset)
+        #expect(store.shouldScrollToRequestedCursor == true)
+
+        let outOfBoundsActivity = NSUserActivity(activityType: CSSearchableItemActionType)
+        outOfBoundsActivity.userInfo = [CSSearchableItemActivityIdentifier: "\(ScratchbufSpotlightIndex.itemIDPrefix)99999"]
+        store.openSpotlightActivity(outOfBoundsActivity)
+        #expect(store.requestedCursorLocation == (store.bufferText as NSString).length)
+        #expect(store.shouldScrollToRequestedCursor == true)
+    }
+
+    @Test("Applies pending widget checkbox toggles with FIFO double-toggle advancement and stale-hash rejection")
+    func appliesPendingCheckboxTogglesWithDoubleToggleAndStaleHashRejection() {
+        let original = """
+        # Groceries
+        - [ ] Buy milk
+          - [x] Buy bread
+        * [ ] Pick up coffee
+        """
+        let lines = original.components(separatedBy: "\n")
+
+        // 1. Single matching toggle
+        let toggleMilkCheck = PendingCheckboxToggle(
+            lineIndex: 1,
+            lineHash: ScratchbufCodec.fnv1a64Hex(lines[1]),
+            targetChecked: true
+        )
+        let single = ScratchbufStore.applyPendingCheckboxToggles([toggleMilkCheck], to: original)
+        #expect(single.appliedCount == 1)
+        #expect(single.updatedText.components(separatedBy: "\n")[1] == "- [x] Buy milk")
+
+        // 2. Rapid double-toggle (FIFO hash advances from unchecked -> checked -> unchecked)
+        let toggleMilkUncheck = PendingCheckboxToggle(
+            lineIndex: 1,
+            lineHash: ScratchbufCodec.fnv1a64Hex("- [x] Buy milk"),
+            targetChecked: false
+        )
+        let doubleToggle = ScratchbufStore.applyPendingCheckboxToggles(
+            [toggleMilkCheck, toggleMilkUncheck],
+            to: original
+        )
+        #expect(doubleToggle.appliedCount == 2)
+        #expect(doubleToggle.updatedText == original)
+
+        // 3. Stale hash rejection when the user edited the line before returning to the app
+        let edited = original.replacingOccurrences(of: "- [ ] Buy milk", with: "- [ ] Buy oat milk")
+        let staleResult = ScratchbufStore.applyPendingCheckboxToggles([toggleMilkCheck], to: edited)
+        #expect(staleResult.appliedCount == 0)
+        #expect(staleResult.updatedText == edited)
+
+        // 4. Out-of-bounds line index and non-checkbox lines are safely ignored
+        let outOfBounds = PendingCheckboxToggle(
+            lineIndex: 99,
+            lineHash: ScratchbufCodec.fnv1a64Hex("- [ ] Phantom"),
+            targetChecked: true
+        )
+        let nonCheckbox = PendingCheckboxToggle(
+            lineIndex: 0,
+            lineHash: ScratchbufCodec.fnv1a64Hex(lines[0]),
+            targetChecked: true
+        )
+        let ignored = ScratchbufStore.applyPendingCheckboxToggles([outOfBounds, nonCheckbox], to: original)
+        #expect(ignored.appliedCount == 0)
+        #expect(ignored.updatedText == original)
+    }
+
+    @Test("Composes widget preview items with optimistic checkbox toggles matching app drain identically")
+    func composesWidgetPreviewItemsMatchingAppDrain() {
+        let buffer = """
+        # Tasks
+
+        - [ ] First task
+        - [x] Second task
+
+          - [ ] Indented task
+        Plain note line
+        """
+        let rawLines = buffer.components(separatedBy: "\n")
+        let indexedNonEmpty = rawLines.enumerated().compactMap { idx, line -> (Int, String)? in
+            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+            return (idx, line)
+        }
+        let tailItems = indexedNonEmpty.map { idx, line in
+            SharedPreviewLine(lineIndex: idx, rawLine: line)
+        }
+        let snapshot = SharedBufferSnapshot(
+            tailLines: indexedNonEmpty.map(\.1),
+            tailLineItems: tailItems,
+            totalLineCount: rawLines.count,
+            themeID: .tokyoNight,
+            oledBlack: false,
+            isEmpty: false
+        )
+
+        // Mix of single flip (line 2), rapid double-toggle (line 3), indented flip (line 5), and stale toggle
+        let toggles: [PendingCheckboxToggle] = [
+            PendingCheckboxToggle(
+                lineIndex: 2,
+                lineHash: ScratchbufCodec.fnv1a64Hex(rawLines[2]),
+                targetChecked: true
+            ),
+            PendingCheckboxToggle(
+                lineIndex: 3,
+                lineHash: ScratchbufCodec.fnv1a64Hex(rawLines[3]),
+                targetChecked: false
+            ),
+            PendingCheckboxToggle(
+                lineIndex: 3,
+                lineHash: ScratchbufCodec.fnv1a64Hex("- [ ] Second task"),
+                targetChecked: true
+            ),
+            PendingCheckboxToggle(
+                lineIndex: 5,
+                lineHash: ScratchbufCodec.fnv1a64Hex(rawLines[5]),
+                targetChecked: true
+            ),
+            PendingCheckboxToggle(
+                lineIndex: 2,
+                lineHash: "deadbeef00000000",
+                targetChecked: false
+            ),
+        ]
+
+        let widgetComposed = ScratchbufKeychainStore.composePreviewItems(
+            snapshot: snapshot,
+            pendingAppends: [],
+            pendingToggles: toggles,
+            maxLines: 24
+        )
+        let appDrained = ScratchbufStore.applyPendingCheckboxToggles(toggles, to: buffer)
+        let drainedLines = appDrained.updatedText.components(separatedBy: "\n")
+
+        #expect(appDrained.appliedCount == 4)
+        #expect(widgetComposed.items.count == tailItems.count)
+
+        for item in widgetComposed.items {
+            let expectedLine = drainedLines[item.lineIndex]
+            #expect(item.text == expectedLine)
+            #expect(item.lineHash == ScratchbufCodec.fnv1a64Hex(expectedLine))
+            #expect(item.checkboxState == ScratchbufCodec.parseCheckboxLine(expectedLine)?.checked)
+        }
     }
 }
