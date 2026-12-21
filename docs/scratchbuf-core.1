@@ -1,21 +1,29 @@
-.TH SCRATCHBUF-CORE 1 "December 2026" "scratchbuf 1.1.0" "User Commands"
+.TH SCRATCHBUF-CORE 1 "December 2026" "scratchbuf 1.2.0" "User Commands"
 .SH NAME
-scratchbuf-core \- pure-Rust analysis engine for the *scratch* iOS/iPadOS buffer
+scratchbuf-core \- zero-dependency pure-Rust analysis engine for the *scratch* iOS/iPadOS buffer
 .SH SYNOPSIS
 .B make
 [\fIall\fR|\fIbuild\fR|\fItest\fR|\fIsanitize\fR|\fIlint\fR|\fIman-lint\fR|\fIinstall\fR|\fIuninstall\fR|\fIclean\fR]
 .SH DESCRIPTION
 .B scratchbuf-core
-is the zero-unsafe pure-Rust static library powering the
+is the zero-dependency pure-Rust static library (with
+.B #![forbid(unsafe_code)]
+across the analysis engine) powering the
 .B *scratch*
 persistent buffer app for iOS 26 and iPadOS 26.
-It provides UTF-16-indexed Markdown syntax analysis (including link targets,
-strikethrough, rules, and checkboxes), mutually exclusive Org-Mode heading tree,
-rich inline/block spans, and task-state parsing (up to 12 levels), and
-prose-safe inline `=' ghost math evaluation (arithmetic, percentages,
-currency, suffixes, variables, ans/prev chaining, vertical sum/avg, compound
-durations, binary data sizes, cooking, and everyday units) over a
-length-delimited C ABI exposed in
+It provides
+.I O(L)
+UTF-16-indexed Markdown syntax analysis (including unified heading trees,
+link targets, strikethrough, rules, and checkboxes), mutually exclusive
+Org-Mode heading trees (up to 12 levels) with subtree checkbox rollup counts,
+rich inline/block spans, and task-state parsing, and prose-safe inline `='
+ghost math evaluation (arithmetic, percentages, currency, suffixes, variables,
+ans/prev chaining, vertical sum/avg with post-stamp barriers, compound
+durations, binary data sizes, area/cooking/everyday units, hex/bin/oct base
+literals and conversions, and Howard Hinnant civil date math) over a packed
+binary wire format
+.RB ( SBW1 )
+exposed in
 .IR Core/scratchbuf-core/include/scratchbuf_core.h .
 .SH OPTIONS
 .TP
@@ -32,8 +40,8 @@ Overrides the default Cargo registry and cache location during local builds.
 .SH FILES
 .TP
 .I Core/scratchbuf-core/include/scratchbuf_core.h
-C ABI header defining \fBscratchbuf_analyze_utf8\fR,
-\fBscratchbuf_analyze_json\fR, and \fBscratchbuf_free_string\fR.
+C ABI header defining \fBscratchbuf_analyze_bin\fR,
+\fBscratchbuf_free_buffer\fR, option bitflags, and \fBSBW1\fR wire constants.
 .TP
 .I project.yml
 XcodeGen project specification for the Universal iOS 26 / iPadOS 26 app,

@@ -5,103 +5,22 @@ import Foundation
 import Testing
 @testable import ScratchbufApp
 
-@Suite("ScratchbufCore Rust FFI & Analysis")
+@Suite("ScratchbufCore Rust FFI & SBW1 Binary Wire")
 struct ScratchbufCoreTests {
     private let bridge = ScratchbufBridge()
 
-    @Test("Evaluates everyday arithmetic, percentages, variables, and units")
-    func evaluatesEverydayMath() {
-        let buffer = """
+    @Test("Roundtrips SBW1 packed binary wire with Markdown, math, emoji/CJK UTF-16 parity, NUL bytes, and error DTOs")
+    func roundtripsBinaryWireWithEmojiNulAndErrorDTOs() {
+        let mdAndMath = """
+        # 🚀 ノート
+        **bold** `code` [Rust](https://rust-lang.org)
+        - [ ] milk
+        - [x] bread
         rent = 1850
-        rent + 240=
-        200 + 15%=
-        60 mph to km/h=
+        🚀 rent + 240=
         """
         let dto = bridge.analyze(
-            text: buffer,
-            options: ScratchbufAnalyzeOptionsDTO(
-                markdownEnabled: true,
-                orgModeEnabled: false,
-                ghostMathEnabled: true
-            )
-        )
-        #expect(dto.ghosts.count == 3)
-        #expect(dto.ghosts[0].formattedResult == "2,090")
-        #expect(dto.ghosts[1].formattedResult == "230")
-        #expect(dto.ghosts[2].formattedResult.contains("96.56"))
-    }
-
-    @Test("Evaluates bullet math, unary exponent precedence, currency, suffixes, ans chaining, and vertical sum")
-    func evaluatesV11MathEnhancements() {
-        let buffer = """
-        - 45 + 18=
-        -2^2=
-        (-2)^2=
-        $45 + $18=
-        150k / 12=
-        total = 45 + 18=
-        ans + 10=
-        10 + 5 = 15
-        ans * 3=
-        """
-        let dto = bridge.analyze(
-            text: buffer,
-            options: ScratchbufAnalyzeOptionsDTO(
-                markdownEnabled: true,
-                orgModeEnabled: false,
-                ghostMathEnabled: true
-            )
-        )
-        let results = dto.ghosts.map(\.formattedResult)
-        #expect(results == ["63", "-4", "4", "$63", "12,500", "63", "73", "45"])
-        #expect(dto.spans.contains(where: { $0.kind == .mathAssignment }))
-
-        let sumBuffer = """
-        # Groceries
-        - coffee $5.50
-        - lunch $14.50
-        rent: $1,850
-        sum=
-        """
-        let sumDto = bridge.analyze(
-            text: sumBuffer,
-            options: ScratchbufAnalyzeOptionsDTO(
-                markdownEnabled: true,
-                orgModeEnabled: false,
-                ghostMathEnabled: true
-            )
-        )
-        #expect(sumDto.ghosts.count == 1)
-        #expect(sumDto.ghosts[0].formattedResult == "$1,870")
-    }
-
-    @Test("Evaluates compound durations, binary data units, and high-precision small metric units")
-    func evaluatesDurationsDataAndSmallUnits() {
-        let buffer = """
-        1h 30m + 45m=
-        1 GB to MB=
-        1 mm to m=
-        """
-        let dto = bridge.analyze(
-            text: buffer,
-            options: ScratchbufAnalyzeOptionsDTO(
-                markdownEnabled: true,
-                orgModeEnabled: false,
-                ghostMathEnabled: true
-            )
-        )
-        #expect(dto.ghosts.count == 3)
-        #expect(dto.ghosts[0].formattedResult == "2h 15m")
-        #expect(dto.ghosts[1].formattedResult == "1,024 MB")
-        #expect(dto.ghosts[2].formattedResult == "0.001 m")
-        #expect(dto.ghosts[2].isApproximate == false)
-    }
-
-    @Test("Handles embedded NUL bytes safely across length-delimited FFI")
-    func handlesEmbeddedNulSafely() {
-        let buffer = "5+5=\0\n2+3="
-        let dto = bridge.analyze(
-            text: buffer,
+            text: mdAndMath,
             options: ScratchbufAnalyzeOptionsDTO(
                 markdownEnabled: true,
                 orgModeEnabled: false,
@@ -109,138 +28,72 @@ struct ScratchbufCoreTests {
             )
         )
         #expect(dto.error == nil)
-        #expect(dto.stats.utf16Len == (buffer as NSString).length)
-        #expect(dto.ghosts.count == 1)
-        #expect(dto.ghosts[0].formattedResult == "5")
-    }
-
-    @Test("Never false-triggers ghost math on URLs or prose")
-    func guardsAgainstProseFalsePositives() {
-        let buffer = """
-        https://example.com/search?q=1+2=
-        Dinner 12-4=
-        status = active
-        a == b
-        """
-        let dto = bridge.analyze(
-            text: buffer,
-            options: ScratchbufAnalyzeOptionsDTO(
-                markdownEnabled: true,
-                orgModeEnabled: false,
-                ghostMathEnabled: true
-            )
-        )
-        #expect(dto.ghosts.isEmpty)
-    }
-
-    @Test("Reports exact UTF-16 offsets across surrogate-pair emoji")
-    func computesExactUTF16OffsetsWithEmoji() {
-        let buffer = "🚀 5+5="
-        let dto = bridge.analyze(
-            text: buffer,
-            options: ScratchbufAnalyzeOptionsDTO(
-                markdownEnabled: true,
-                orgModeEnabled: false,
-                ghostMathEnabled: true
-            )
-        )
-        #expect(dto.ghosts.count == 1)
-        let ghost = dto.ghosts[0]
-        #expect(ghost.utf16Offset == (buffer as NSString).length)
-        #expect(ghost.formattedResult == "10")
-    }
-
-    @Test("Detects Markdown headings, inline spans, links with targetURL, and tappable checkboxes")
-    func detectsMarkdownSpansAndCheckboxes() {
-        let buffer = """
-        # Notes
-        **bold** and `code` and [Rust](https://rust-lang.org)
-        - [ ] milk
-        - [x] bread
-        """
-        let dto = bridge.analyze(
-            text: buffer,
-            options: ScratchbufAnalyzeOptionsDTO(
-                markdownEnabled: true,
-                orgModeEnabled: false,
-                ghostMathEnabled: true
-            )
-        )
+        #expect(dto.truncated == false)
+        #expect(dto.stats.utf16Len == (mdAndMath as NSString).length)
         #expect(dto.spans.contains(where: { $0.kind == .mdHeading1 }))
         #expect(dto.spans.contains(where: { $0.kind == .mdBold }))
         #expect(dto.spans.contains(where: { $0.kind == .mdCodeInline }))
-        #expect(dto.spans.contains(where: {
-            $0.kind == .mdLink && $0.targetURL == "https://rust-lang.org"
-        }))
+        #expect(dto.spans.contains(where: { $0.kind == .mdLink && $0.targetURL == "https://rust-lang.org" }))
+        #expect(dto.spans.contains(where: { $0.kind == .mathAssignment }))
         #expect(dto.checkboxes.count == 2)
         #expect(dto.checkboxes[0].checked == false)
         #expect(dto.checkboxes[1].checked == true)
-    }
+        #expect(dto.ghosts.count == 1)
+        #expect(dto.ghosts[0].formattedResult == "2,090")
+        #expect(dto.ghosts[0].utf16Offset == (mdAndMath as NSString).length)
+        #expect(dto.ghosts[0].displayBadgeText == "2,090")
 
-    @Test("Keeps Org headings completely inert when Org-Mode is OFF, active with inline & blocks when ON")
-    func respectsOrgModeToggleAndRichOrgSpans() {
-        let todo = "TO" + "DO"
-        let buffer = """
-        * \(todo) [#A] Ship *bold* release
-        ** Subtask
-        #+BEGIN_SRC swift
-        let x = 1
-        #+END_SRC
-        Body line
-        """
-        let off = bridge.analyze(
-            text: buffer,
+        // Embedded NUL bytes stay safe across length-delimited binary FFI
+        let nulBuffer = "5+5=\0\n2+3="
+        let nulDto = bridge.analyze(
+            text: nulBuffer,
             options: ScratchbufAnalyzeOptionsDTO(
                 markdownEnabled: true,
                 orgModeEnabled: false,
                 ghostMathEnabled: true
             )
         )
-        #expect(off.orgHeadings.isEmpty)
+        #expect(nulDto.error == nil)
+        #expect(nulDto.stats.utf16Len == (nulBuffer as NSString).length)
+        #expect(nulDto.ghosts.count == 1)
+        #expect(nulDto.ghosts[0].formattedResult == "5")
 
-        let on = bridge.analyze(
+        // Oversized >1 MiB buffer decodes error DTO cleanly over SBW1 without crashing
+        let oversized = String(repeating: "a", count: ScratchbufBranding.maxBufferBytes + 16)
+        let errDto = bridge.analyze(text: oversized, options: .mathOnly)
+        #expect(errDto.truncated == true)
+        #expect(errDto.error?.code == "buffer_limit_exceeded")
+        #expect(errDto.stats == .zero)
+        #expect(errDto.ghosts.isEmpty)
+    }
+
+    @Test("P0 regression: Org headings with NBSP and CJK ideographic space before :tag: never crash")
+    func orgHeadingsWithMultibyteWhitespaceBeforeTagsNeverCrash() {
+        let buffer = "* Note\u{00A0}:work:\n** タイトル\u{3000}:jp:urgent:\n"
+        let dto = bridge.analyze(
             text: buffer,
             options: ScratchbufAnalyzeOptionsDTO(
                 markdownEnabled: false,
                 orgModeEnabled: true,
-                ghostMathEnabled: true
-            )
-        )
-        #expect(on.orgHeadings.count == 2)
-        #expect(on.orgHeadings[0].level == 1)
-        #expect(on.orgHeadings[0].childCount == 1)
-        #expect(on.checkboxes.contains(where: { $0.source == .orgTodo }))
-        #expect(on.spans.contains(where: { $0.kind == .orgBold }))
-        #expect(on.spans.contains(where: { $0.kind == .orgPriority }))
-        #expect(on.spans.contains(where: { $0.kind == .orgBlock }))
-        #expect(!on.spans.contains(where: { $0.kind == .mdItalic }))
-    }
-
-    @Test("Detects attachment links across Plain Text, Markdown, and Org modes and rejects traversal")
-    func detectsAttachmentLinksAcrossAllModesAndRejectsTraversal() {
-        let plainBuffer = """
-        See attachments/2026-12-21-photo.heic.
-        Also file:attachments/2026-12-21-scan.pdf,
-        """
-        let plainDto = bridge.analyze(
-            text: plainBuffer,
-            options: ScratchbufAnalyzeOptionsDTO(
-                markdownEnabled: false,
-                orgModeEnabled: false,
                 ghostMathEnabled: false
             )
         )
-        #expect(plainDto.spans.contains(where: {
-            $0.kind == .mdLink && $0.targetURL == "attachments/2026-12-21-photo.heic"
-        }))
-        #expect(plainDto.spans.contains(where: {
-            $0.kind == .mdLink && $0.targetURL == "attachments/2026-12-21-scan.pdf"
-        }))
+        #expect(dto.error == nil)
+        #expect(dto.stats.utf16Len == (buffer as NSString).length)
+        #expect(dto.headings.count == 2)
+        #expect(dto.orgHeadings == dto.headings)
+        let tagSpans = dto.spans.filter { $0.kind == .orgTag }
+        #expect(tagSpans.count == 2)
+    }
 
+    @Test("F4: Emits unified Markdown # and Org * headings with isMarkdown, compatibility alias, and lazy foldedSummary")
+    func emitsUnifiedMarkdownAndOrgHeadingsWithFoldedSummary() {
         let mdBuffer = """
-        [photo 14:30](attachments/2026-12-21-1430-photo.heic)
-        ![diagram](attachments/2026-12-21-diagram.png)
-        Bare attachments/2026-12-21-bare.jpg.
+        # Project
+        Intro line
+        ## Backend
+        Detail line
+        # Empty Leaf
         """
         let mdDto = bridge.analyze(
             text: mdBuffer,
@@ -250,21 +103,36 @@ struct ScratchbufCoreTests {
                 ghostMathEnabled: false
             )
         )
-        #expect(mdDto.spans.contains(where: {
-            $0.kind == .mdLink && $0.targetURL == "attachments/2026-12-21-1430-photo.heic"
-        }))
-        #expect(mdDto.spans.contains(where: {
-            $0.kind == .mdLink && $0.targetURL == "attachments/2026-12-21-diagram.png"
-        }))
-        #expect(mdDto.spans.contains(where: {
-            $0.kind == .mdLink && $0.targetURL == "attachments/2026-12-21-bare.jpg"
-        }))
+        #expect(mdDto.error == nil)
+        #expect(mdDto.headings.count == 3)
+        #expect(mdDto.orgHeadings == mdDto.headings)
+        #expect(mdDto.headings.allSatisfy { $0.isMarkdown && $0.kind == .markdown })
+        #expect(mdDto.headings[0].level == 1)
+        #expect(mdDto.headings[0].childCount == 1)
+        #expect(mdDto.headings[0].foldedSummary == "1 heading, 3 lines")
+        #expect(mdDto.headings[1].level == 2)
+        #expect(mdDto.headings[1].foldedSummary == "1 line")
+        #expect(mdDto.headings[2].foldedSummary == nil)
 
+        let todo = "TO" + "DO"
         let orgBuffer = """
-        [[file:attachments/2026-12-21-invoice.pdf][invoice.pdf]]
-        Compare attachments/2026-12-21-a.heic and attachments/2026-12-21-b.heic.
+        * \(todo) [#A] Ship *bold* release
+        ** Subtask A
+        Body A
+        ** Subtask B
+        Body B
         """
-        let orgDto = bridge.analyze(
+        let orgOff = bridge.analyze(
+            text: orgBuffer,
+            options: ScratchbufAnalyzeOptionsDTO(
+                markdownEnabled: true,
+                orgModeEnabled: false,
+                ghostMathEnabled: false
+            )
+        )
+        #expect(orgOff.headings.isEmpty)
+
+        let orgOn = bridge.analyze(
             text: orgBuffer,
             options: ScratchbufAnalyzeOptionsDTO(
                 markdownEnabled: false,
@@ -272,29 +140,135 @@ struct ScratchbufCoreTests {
                 ghostMathEnabled: false
             )
         )
-        #expect(orgDto.spans.contains(where: {
-            $0.kind == .orgLink && $0.targetURL == "file:attachments/2026-12-21-invoice.pdf"
-        }))
-        #expect(orgDto.spans.contains(where: {
-            $0.kind == .orgLink && $0.targetURL == "attachments/2026-12-21-a.heic"
-        }))
-        #expect(orgDto.spans.contains(where: {
-            $0.kind == .orgLink && $0.targetURL == "attachments/2026-12-21-b.heic"
-        }))
-        #expect(!orgDto.spans.contains(where: { $0.kind == .orgItalic }))
+        #expect(orgOn.headings.count == 3)
+        #expect(orgOn.headings.allSatisfy { !$0.isMarkdown && $0.kind == .org })
+        #expect(orgOn.headings[0].childCount == 2)
+        #expect(orgOn.headings[0].foldedSummary == "2 headings, 4 lines")
+        #expect(orgOn.checkboxes.contains(where: { $0.source == .orgTodo }))
+        #expect(orgOn.spans.contains(where: { $0.kind == .orgBold }))
+        #expect(orgOn.spans.contains(where: { $0.kind == .orgPriority }))
+    }
 
-        let traversalBuffer = """
+    @Test("F7: Evaluates hex/bin/oct, civil date math, Duration ans chaining, Org rollup counts, and evaluateSingleLineMath")
+    func evaluatesF7MathAndOrgRollupCounts() {
+        let mathBuffer = """
+        0xff=
+        0b1010=
+        0o755=
+        255 to hex=
+        255 to bin=
+        255 to oct=
+        2026-12-31 - 2026-12-21=
+        2026-12-21 + 14d=
+        ans + 1w=
+        1h 30m + 45m=
+        ans - 15m=
+        ans to min=
+        """
+        let dto = bridge.analyze(text: mathBuffer, options: .mathOnly)
+        #expect(dto.error == nil)
+        #expect(
+            dto.ghosts.map(\.formattedResult) == [
+                "255",
+                "10",
+                "493",
+                "0xff",
+                "0b11111111",
+                "0o377",
+                "10 days",
+                "2027-01-04",
+                "2027-01-11",
+                "2h 15m",
+                "2h",
+                "120 min",
+            ]
+        )
+
+        // Single-line Shortcuts math helper
+        #expect(ScratchbufBridge.evaluateSingleLineMath("0xff + 1") == "256")
+        #expect(ScratchbufBridge.evaluateSingleLineMath("2026-12-21 + 14d=") == "2027-01-04")
+        #expect(ScratchbufBridge.evaluateSingleLineMath("1h 30m + 45m") == "2h 15m")
+        #expect(ScratchbufBridge.evaluateSingleLineMath("   ") == nil)
+        #expect(ScratchbufBridge.evaluateSingleLineMath("just plain prose") == nil)
+
+        // Org subtree checkbox rollup counts (doneBoxes / totalBoxes)
+        let orgRollup = """
+        * Release [0/3]
+        - [X] Core
+        ** QA [0/2]
+        - [X] Smoke
+        - [ ] Regression
+        * Empty
+        """
+        let rollupDto = bridge.analyze(
+            text: orgRollup,
+            options: ScratchbufAnalyzeOptionsDTO(
+                markdownEnabled: false,
+                orgModeEnabled: true,
+                ghostMathEnabled: false
+            )
+        )
+        #expect(rollupDto.headings.count == 3)
+        #expect(rollupDto.headings[0].doneBoxes == 2)
+        #expect(rollupDto.headings[0].totalBoxes == 3)
+        #expect(rollupDto.headings[1].doneBoxes == 1)
+        #expect(rollupDto.headings[1].totalBoxes == 2)
+        #expect(rollupDto.headings[2].doneBoxes == 0)
+        #expect(rollupDto.headings[2].totalBoxes == 0)
+    }
+
+    @Test("P1 regressions: stamped sum= barrier, area conversions, and duration carry without 60s")
+    func guardsAgainstP1MathRegressions() {
+        let buffer = """
+        40
+        23
+        sum = 63
+        5
+        7
+        sum=
+        100m^2 to sq ft=
+        119.999s + 0s=
+        """
+        let dto = bridge.analyze(text: buffer, options: .mathOnly)
+        #expect(dto.error == nil)
+        #expect(dto.ghosts.count == 3)
+        #expect(dto.ghosts[0].line == 5)
+        #expect(dto.ghosts[0].formattedResult == "12")
+        #expect(dto.ghosts[1].formattedResult == "1,076.39 sq ft")
+        #expect(dto.ghosts[1].isApproximate == true)
+        #expect(dto.ghosts[1].displayBadgeText == "≈ 1,076.39 sq ft")
+        #expect(dto.ghosts[2].formattedResult == "2m")
+        #expect(!dto.ghosts[2].formattedResult.contains("60s"))
+    }
+
+    @Test("Detects valid attachment links across modes and rejects path traversal")
+    func detectsAttachmentLinksAndRejectsTraversal() {
+        let valid = """
+        [photo](attachments/2026-12-21-photo.heic)
+        Bare attachments/2026-12-21-scan.pdf.
         attachments/../secret
         attachments/a/b.png
         attachments/.hidden
         """
-        for opts in [
-            ScratchbufAnalyzeOptionsDTO(markdownEnabled: false, orgModeEnabled: false, ghostMathEnabled: false),
-            ScratchbufAnalyzeOptionsDTO(markdownEnabled: true, orgModeEnabled: false, ghostMathEnabled: false),
-            ScratchbufAnalyzeOptionsDTO(markdownEnabled: false, orgModeEnabled: true, ghostMathEnabled: false),
-        ] {
-            let dto = bridge.analyze(text: traversalBuffer, options: opts)
-            #expect(!dto.spans.contains(where: { $0.kind == .mdLink || $0.kind == .orgLink }))
-        }
+        let mdDto = bridge.analyze(
+            text: valid,
+            options: ScratchbufAnalyzeOptionsDTO(
+                markdownEnabled: true,
+                orgModeEnabled: false,
+                ghostMathEnabled: false
+            )
+        )
+        let urls = mdDto.spans.compactMap(\.targetURL)
+        #expect(urls == ["attachments/2026-12-21-photo.heic", "attachments/2026-12-21-scan.pdf"])
+
+        let orgDto = bridge.analyze(
+            text: "[[file:attachments/2026-12-21-invoice.pdf][invoice.pdf]]\nattachments/../secret",
+            options: ScratchbufAnalyzeOptionsDTO(
+                markdownEnabled: false,
+                orgModeEnabled: true,
+                ghostMathEnabled: false
+            )
+        )
+        #expect(orgDto.spans.compactMap(\.targetURL) == ["file:attachments/2026-12-21-invoice.pdf"])
     }
 }

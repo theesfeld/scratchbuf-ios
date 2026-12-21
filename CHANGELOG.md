@@ -3,6 +3,26 @@
 All notable changes to `scratchbuf-ios` are documented here.  
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [1.2.0] - 2026-12-21
+
+### Added
+- **Zero-Dependency Packed Binary Rust FFI (`SBW1`):** Replaced JSON serialization across the Rust/Swift boundary with a versioned binary wire format (`scratchbuf_analyze_bin` / `scratchbuf_free_buffer`) and removed `serde`/`serde_json` completely from `Core/scratchbuf-core`.
+- **App Group + Darwin Notification IPC & Share Extension Attachments:** Upgraded cross-process IPC to App Group (`group.com.theesfeld.scratchbuf`) per-UUID coordinated files with Darwin notifications and Keychain fallback; Share Sheet now stages photos, PDFs, and files for immediate drain into `attachments/` with mode-aware plain-text links.
+- **Unified Markdown & Org-Mode Heading Folding + Jumper:** Added `#` Markdown heading folding alongside `*` Org-Mode headings with lazy `foldedSummary` badges, unified `Collapse All` / `Expand All`, and a quick heading jumper.
+- **Daily-Driver Editor Comforts:** Non-intrusive checkbox taps (no caret jump or keyboard popup) with automatic Org `[done/total]` / `[pct%]` progress cookie syncing, selection-wrap smart pairs (`*`, `_`, `` ` ``, `~`, `[`, `(`, `"`), smart backspace for list/quote/indent prefixes, Markdown `> ` blockquote auto-continue/exit, `Tab` after `=` in-place math stamping, and bottom overscroll padding.
+- **Live Sync, Archives & Quick Capture Polish:** Live `NSFilePresenter` auto-pull for linked Files/iCloud Drive sync targets, last-synced relative timestamp in Settings, manual `+` archive snapshots, `.searchable` and `Append to *scratch*` in Archives, `Insert Timestamp` (`⌘⇧D`), `Copy All`, `Paste & Append` Home Screen Quick Action, and a CoreSpotlight indexing opt-out toggle.
+- **Power App Intents & Shortcuts:** Split app-only and extension-safe intents adding `SearchScratchIntent`, `EvaluateMathIntent`, `OpenScratchIntent`, and `ArchiveAndClearScratchIntent` alongside `AppendToScratchIntent` and `ReadScratchIntent`.
+- **Hex/Bin/Oct, Civil Date Math & Checkbox Rollups:** Added `0xff`/`0b`/`0o` literals and `to hex`/`bin`/`oct` conversions, Howard Hinnant civil date arithmetic (`2026-12-31 - 2026-12-21=`, `2026-12-21 + 14d=`), `Duration` `ans` chaining, and subtree checkbox rollup counts (`doneBoxes`/`totalBoxes`).
+
+### Changed
+- **Modular TextKit 2 Editor & Performance Overhaul:** Split `ScratchEditorView.swift` into a `<600 LOC` shell plus 5 focused `Editor/` modules (`VisibleProjection`, `EditorTextTransforms`, `EditorPasteAndDropHandler`, `EditorOverlayManager`, `EditorStyler`) with incremental dirty-range/viewport styling, compact range-delta undo (`CompactUndoDeltaBox`), and 300ms debounced off-main-thread `NSDataDetector`.
+- **Split Lazy Archives & Off-MainActor Persistence:** Replaced monolithic `archives.json` with lightweight `archives_index.json` + lazy `archives/<id>.txt` body files (auto-migrated once), moved local writes onto `ScratchbufFileActor` with `.completeFileProtectionUntilFirstUserAuthentication`, quarantined corrupt `scratch.txt`/`archives_index.json` files safely, and switched CoreSpotlight to recency-first bottom-up chunking with depth-1 coalescing.
+- **Streamlined Chrome & Visual Polish:** Eliminated per-keystroke SwiftUI root invalidation via cheap edge properties, trimmed `*scratch* ▾` menu clutter, added a diagonal light/dark split swatch for the `Auto` theme, and compressed multi-page VisionKit PDF scans asynchronously without freezing the camera.
+
+### Fixed
+- **P0 Crashes, Security & Data-Integrity Regressions:** Multi-byte whitespace (`NBSP`/`U+3000`) before Org `:tags:`, `Int.max` ordered-list Return crash, `O(L)` linear unclosed-delimiter parsing, consistent 1 MiB cap rejection across all entry points, `>256B` & CRLF widget checkbox double-toggle parity, symlink rejection in `isContained`, `removingAttachmentLinks` external URL preservation without dangling `file:` prefixes, and cold-launch bootstrap/Quick Action deduplication.
+- **P1 Correctness, Security & Accessibility:** Strict URL scheme allowlist (`http`, `https`, `mailto`, `tel`, `scratchbuf-attachment` — rejecting `javascript:`, `data:`, `shortcuts://`, `scratchbuf://`, `file://`), stamped `sum = 63` aggregation barrier, `100m^2`/`100ft2` area conversions, `119.999s` duration carry (never `"1m 60s"`), `Support = 555-123-4567` phone-match guard, heading bold/italic/code font-trait merging, `.sfMono` `codeUIFont`, `fontSize` in-memory clamping (`12–28 pt`), sync `.error` retry recovery & concurrent local edit conflict protection, WCAG AA dark-mode `Restore` button contrast, and VoiceOver/Dynamic Type improvements.
+
 ## [1.1.1] - 2026-12-21
 
 ### Added

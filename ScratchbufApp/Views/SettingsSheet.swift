@@ -3,6 +3,22 @@
 
 import SwiftUI
 
+@MainActor
+private enum SettingsSyncTimestampFormatter {
+    static let relative: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter
+    }()
+
+    static func lastSyncedLabel(for date: Date, now: Date = Date()) -> String {
+        if now.timeIntervalSince(date) < 60 {
+            return "Last synced just now"
+        }
+        return "Last synced \(relative.localizedString(for: date, relativeTo: now))"
+    }
+}
+
 public struct SettingsSheet: View {
     @Bindable var store: ScratchbufStore
     @Bindable var preferences: ScratchbufPreferences
@@ -14,6 +30,8 @@ public struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var showCleanOrphansAlert = false
+    @State private var showUnlinkConfirm = false
+    @State private var orphanRefreshTask: Task<Void, Never>?
 
     private var formattedOrphanBytes: String {
         ByteCountFormatter.string(fromByteCount: store.orphanAttachmentsTotalBytes, countStyle: .file)
@@ -32,8 +50,17 @@ public struct SettingsSheet: View {
         return [GridItem(.adaptive(minimum: minWidth), spacing: 8)]
     }
 
-    private var isLightThemeSelected: Bool {
+    private var isDaylightOnlyTheme: Bool {
         preferences.themeID == .daylight
+    }
+
+    private var spotlightBinding: Binding<Bool> {
+        Binding(
+            get: { preferences.spotlightIndexingEnabled },
+            set: { newValue in
+                store.setSpotlightIndexingEnabled(newValue, preferences: preferences)
+            }
+        )
     }
 
     public var body: some View {
@@ -55,7 +82,7 @@ public struct SettingsSheet: View {
                 } header: {
                     Text("Writing")
                 } footer: {
-                    Text("Choose None (plain text), Markdown (default), or Org-Mode (* heading folding and task states). Inline '=' evaluates math, percentages, variables, durations, and units locally.")
+                    Text("Choose None (plain text), Markdown (default, # heading folding), or Org-Mode (* heading folding and task states). Inline '=' evaluates math, percentages, variables, durations, and units locally.")
                 }
 
                 // Section 2: Appearance
@@ -68,9 +95,18 @@ public struct SettingsSheet: View {
                     .padding(.vertical, 4)
                     .listRowBackground(palette.bgElevated)
 
-                    if !isLightThemeSelected {
-                        Toggle("Pure Black (OLED)", isOn: $preferences.oledBlack)
-                            .listRowBackground(palette.bgElevated)
+                    if !isDaylightOnlyTheme {
+                        Toggle(isOn: $preferences.oledBlack) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Pure Black (OLED)")
+                                if !palette.isDark {
+                                    Text("Applies in dark mode")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.fgSecondary)
+                                }
+                            }
+                        }
+                        .listRowBackground(palette.bgElevated)
                     }
 
                     Picker("Font", selection: $preferences.fontChoice) {
@@ -95,17 +131,15 @@ public struct SettingsSheet: View {
                     .listRowBackground(palette.bgElevated)
                 }
 
-                // Section 3: Feedback & Sync
+                // Section 3: iCloud / Files Sync
                 Section {
-                    Toggle("Haptics", isOn: $preferences.hapticsEnabled)
-                        .listRowBackground(palette.bgElevated)
-
                     Toggle("iCloud / Files Sync", isOn: $preferences.icloudSyncEnabled)
                         .listRowBackground(palette.bgElevated)
 
                     if preferences.icloudSyncEnabled {
                         if store.syncState.bookmarkDataBase64 == nil {
                             Button {
+                                haptics.subtleTap()
                                 onLinkSyncFolder()
                             } label: {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -119,6 +153,7 @@ public struct SettingsSheet: View {
                             .listRowBackground(palette.bgElevated)
 
                             Button {
+                                haptics.subtleTap()
                                 onLinkSyncFile()
                             } label: {
                                 Label("Link Single File…", systemImage: "doc.text")
@@ -127,6 +162,7 @@ public struct SettingsSheet: View {
                             .listRowBackground(palette.bgElevated)
                         } else if store.syncState.isFolderSync {
                             Button {
+                                haptics.subtleTap()
                                 onLinkSyncFolder()
                             } label: {
                                 LabeledContent {
@@ -140,6 +176,16 @@ public struct SettingsSheet: View {
                             }
                             .listRowBackground(palette.bgElevated)
 
+                            if let syncedAt = store.lastSyncedAt {
+                                TimelineView(.periodic(from: .now, by: 30)) { context in
+                                    Text(SettingsSyncTimestampFormatter.lastSyncedLabel(for: syncedAt, now: context.date))
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(palette.fgSecondary)
+                                }
+                                .listRowBackground(palette.bgElevated)
+                            }
+
                             if let errMsg = store.syncState.lastErrorMessage, !errMsg.isEmpty {
                                 Text(errMsg)
                                     .font(.caption)
@@ -148,27 +194,42 @@ public struct SettingsSheet: View {
                             }
 
                             Button("Sync Now") {
+                                haptics.subtleTap()
                                 store.syncWithLinkedFile(preferences: preferences)
                             }
                             .listRowBackground(palette.bgElevated)
 
                             Button("Unlink Sync Folder", role: .destructive) {
-                                store.unlinkSyncFile(preferences: preferences)
+                                haptics.subtleTap()
+                                showUnlinkConfirm = true
                             }
                             .listRowBackground(palette.bgElevated)
                         } else {
                             Button {
+                                haptics.subtleTap()
                                 onLinkSyncFile()
                             } label: {
                                 LabeledContent {
                                     Text(store.syncState.linkedFilename ?? "Choose File…")
                                         .foregroundStyle(palette.fgSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                 } label: {
                                     Label("Linked Sync File", systemImage: "icloud")
                                 }
                             }
                             .listRowBackground(palette.bgElevated)
 
+                            if let syncedAt = store.lastSyncedAt {
+                                TimelineView(.periodic(from: .now, by: 30)) { context in
+                                    Text(SettingsSyncTimestampFormatter.lastSyncedLabel(for: syncedAt, now: context.date))
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(palette.fgSecondary)
+                                }
+                                .listRowBackground(palette.bgElevated)
+                            }
+
                             if let errMsg = store.syncState.lastErrorMessage, !errMsg.isEmpty {
                                 Text(errMsg)
                                     .font(.caption)
@@ -177,11 +238,13 @@ public struct SettingsSheet: View {
                             }
 
                             Button("Sync Now") {
+                                haptics.subtleTap()
                                 store.syncWithLinkedFile(preferences: preferences)
                             }
                             .listRowBackground(palette.bgElevated)
 
                             Button {
+                                haptics.subtleTap()
                                 onLinkSyncFolder()
                             } label: {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -195,14 +258,36 @@ public struct SettingsSheet: View {
                             .listRowBackground(palette.bgElevated)
 
                             Button("Unlink Sync File", role: .destructive) {
-                                store.unlinkSyncFile(preferences: preferences)
+                                haptics.subtleTap()
+                                showUnlinkConfirm = true
                             }
                             .listRowBackground(palette.bgElevated)
                         }
                     }
+                } header: {
+                    Text("iCloud / Files Sync")
+                } footer: {
+                    Text(verbatim: "Off by default — *scratch* persists locally on this device. Enable sync to link a Sync Folder (recommended — syncs *scratch* and attachments) or a single plain-text .txt, .md, or .org file in iCloud Drive or Files.")
+                }
 
-                    if !store.orphanAttachments.isEmpty {
+                // Section 4: Feedback & Privacy
+                Section {
+                    Toggle("Haptics", isOn: $preferences.hapticsEnabled)
+                        .listRowBackground(palette.bgElevated)
+
+                    Toggle("Spotlight Indexing", isOn: spotlightBinding)
+                        .listRowBackground(palette.bgElevated)
+                } header: {
+                    Text("Feedback & Privacy")
+                } footer: {
+                    Text(verbatim: "Spotlight indexing stays strictly on-device so you can search *scratch* from the Home Screen. Turn it off anytime to immediately clear the index.")
+                }
+
+                // Section 5: Attachment Storage (conditional)
+                if !store.orphanAttachments.isEmpty {
+                    Section {
                         Button(role: .destructive) {
+                            haptics.subtleTap()
                             showCleanOrphansAlert = true
                         } label: {
                             Label(
@@ -211,14 +296,14 @@ public struct SettingsSheet: View {
                             )
                         }
                         .listRowBackground(palette.bgElevated)
+                    } header: {
+                        Text("Storage")
+                    } footer: {
+                        Text(verbatim: "Unused attachments are files no longer referenced by *scratch* or any Archive Snapshot.")
                     }
-                } header: {
-                    Text("Feedback & Sync")
-                } footer: {
-                    Text(verbatim: "iCloud / Files Sync is off by default — *scratch* persists locally on this device. Enable sync to link a plain-text .txt, .md, or .org file in iCloud Drive or Files.")
                 }
 
-                // Section 4: About & MITNC-1.0 License
+                // Section 6: About & MITNC-1.0 License
                 Section {
                     NavigationLink {
                         AboutLicenseView(palette: palette)
@@ -254,8 +339,25 @@ public struct SettingsSheet: View {
             .task {
                 store.refreshOrphanAttachments(preferences: preferences)
             }
-            .onChange(of: preferences.icloudSyncEnabled) { _, _ in
+            .onDisappear {
+                orphanRefreshTask?.cancel()
+            }
+            .onChange(of: preferences.icloudSyncEnabled) { _, enabled in
+                if enabled {
+                    if store.syncState.bookmarkDataBase64 != nil {
+                        store.updateLinkedFilePresenter(preferences: preferences)
+                        store.syncWithLinkedFile(preferences: preferences)
+                    }
+                } else {
+                    store.stopLinkedFilePresenter()
+                }
                 store.refreshOrphanAttachments(preferences: preferences)
+            }
+            .onChange(of: store.bufferRevision) { _, _ in
+                scheduleDebouncedOrphanRefresh()
+            }
+            .onChange(of: store.archiveStore.snapshots.count) { _, _ in
+                scheduleDebouncedOrphanRefresh()
             }
             .alert("Clean Unused Attachments?", isPresented: $showCleanOrphansAlert) {
                 Button("Delete Unused Files", role: .destructive) {
@@ -266,6 +368,30 @@ public struct SettingsSheet: View {
             } message: {
                 Text(verbatim: "Delete \(store.orphanAttachments.count) attachment file\(store.orphanAttachments.count == 1 ? "" : "s") (\(formattedOrphanBytes)) no longer referenced by *scratch* or Archive Snapshots?")
             }
+            .confirmationDialog(
+                store.syncState.isFolderSync ? "Unlink Sync Folder?" : "Unlink Sync File?",
+                isPresented: $showUnlinkConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(store.syncState.isFolderSync ? "Unlink Sync Folder" : "Unlink Sync File", role: .destructive) {
+                    haptics.warning()
+                    store.unlinkSyncFile(preferences: preferences)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(verbatim: store.syncState.isFolderSync
+                    ? "Stop syncing with this folder? Referenced attachments will be copied locally first so nothing is lost."
+                    : "Stop syncing with this file? Your current *scratch* buffer will remain safely on this device.")
+            }
+        }
+    }
+
+    private func scheduleDebouncedOrphanRefresh() {
+        orphanRefreshTask?.cancel()
+        orphanRefreshTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            store.refreshOrphanAttachments(preferences: preferences)
         }
     }
 
@@ -288,44 +414,81 @@ public struct SettingsSheet: View {
     }
 
     private func themeSwatchCard(_ theme: ScratchbufThemeID) -> some View {
-        let swatch = ScratchbufPalette.swatchColors(for: theme)
+        let info = ScratchbufThemeSwatchHelper.swatchInfo(for: theme)
         let isSelected = preferences.themeID == theme
+        let strokeColor = isSelected
+            ? (info.isAutoSplit ? palette.accent : info.accent)
+            : palette.borderSubtle
+
         return Button {
             haptics.subtleTap()
             preferences.themeID = theme
         } label: {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 4) {
-                    Circle().fill(swatch.accent).frame(width: 8, height: 8)
-                    Circle().fill(swatch.ghost).frame(width: 8, height: 8)
-                    Spacer()
+                    Circle()
+                        .fill(info.isAutoSplit ? info.lightAccent : info.accent)
+                        .frame(width: 8, height: 8)
+                    Circle()
+                        .fill(info.isAutoSplit ? info.lightGhost : info.ghost)
+                        .frame(width: 8, height: 8)
+                    Spacer(minLength: 2)
                     if isSelected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.caption)
-                            .foregroundStyle(swatch.accent)
+                            .foregroundStyle(info.isAutoSplit ? info.darkAccent : info.accent)
+                            .padding(info.isAutoSplit ? 1.5 : 0)
+                            .background {
+                                if info.isAutoSplit {
+                                    Circle().fill(info.darkBG)
+                                }
+                            }
                     }
                 }
+
                 Text("5+5= 10")
                     .font(.system(.caption2, design: .monospaced, weight: .semibold))
-                    .foregroundStyle(swatch.ghost)
+                    .foregroundStyle(info.isAutoSplit ? info.lightGhost : info.ghost)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
+                    .padding(.horizontal, info.isAutoSplit ? 4 : 0)
+                    .padding(.vertical, info.isAutoSplit ? 1 : 0)
+                    .background {
+                        if info.isAutoSplit {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(info.lightBG.opacity(0.92))
+                        }
+                    }
+
                 Text(theme.displayName)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(swatch.fg)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(info.isAutoSplit ? info.darkFG : info.fg)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.82)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, info.isAutoSplit ? 5 : 0)
+                    .padding(.vertical, info.isAutoSplit ? 1.5 : 0)
+                    .background {
+                        if info.isAutoSplit {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(info.darkBG.opacity(0.92))
+                        }
+                    }
             }
             .padding(9)
-            .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(swatch.bg)
-                    .overlay(
+            .frame(maxWidth: .infinity, minHeight: 66, alignment: .leading)
+            .background {
+                ZStack {
+                    if info.isAutoSplit {
+                        ScratchbufAutoSwatchSplitBackground(cornerRadius: 12, info: info)
+                    } else {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(isSelected ? swatch.accent : palette.borderSubtle, lineWidth: isSelected ? 2 : 0.75)
-                    )
-            )
+                            .fill(info.bg)
+                    }
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(strokeColor, lineWidth: isSelected ? 2 : 0.75)
+                }
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(theme.displayName) theme")
@@ -341,7 +504,7 @@ private struct AboutLicenseView: View {
     private static let authorWebsiteURLString = "https://theesfeld.net"
 
     private var versionString: String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "Version \(ver) (Build \(build))"
     }
@@ -459,7 +622,7 @@ private struct AboutLicenseView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(palette.fgSecondary)
 
-                    Text(verbatim: "100% offline. Zero network requests, zero tracking, zero ads, zero accounts, and zero third-party analytics SDKs. Your *scratch* buffer, snapshots, and preferences stay strictly on your device unless you explicitly link a Files / iCloud Drive plain-text file.")
+                    Text(verbatim: "100% offline. Zero network requests, zero tracking, zero ads, zero accounts, and zero third-party analytics SDKs. Your *scratch* buffer, snapshots, attachments, and preferences stay strictly on your device unless you explicitly link a Sync Folder or plain-text file in iCloud Drive or Files.")
                         .font(.footnote)
                         .foregroundStyle(palette.fgSecondary)
 

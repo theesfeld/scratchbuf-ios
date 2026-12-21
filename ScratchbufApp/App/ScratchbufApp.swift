@@ -3,8 +3,11 @@
 
 import CoreSpotlight
 import Observation
+import os
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#endif
 
 @MainActor
 @Observable
@@ -14,6 +17,7 @@ public final class ScratchbufQuickActionRouter {
     public enum Action: String, Sendable, Equatable {
         case jumpToBottom = "com.theesfeld.scratchbuf.shortcut.bottom"
         case find = "com.theesfeld.scratchbuf.shortcut.find"
+        case pasteAppend = "com.theesfeld.scratchbuf.quickaction.paste_append"
     }
 
     public var pendingAction: Action?
@@ -35,6 +39,7 @@ public final class ScratchbufQuickActionRouter {
     }
 }
 
+#if canImport(UIKit)
 @MainActor
 final class ScratchbufSceneDelegate: NSObject, UIWindowSceneDelegate {
     func scene(
@@ -64,20 +69,49 @@ final class ScratchbufAppDelegate: NSObject, UIApplicationDelegate {
         configurationForConnecting connectingSceneSession: UISceneSession,
         options: UIScene.ConnectionOptions
     ) -> UISceneConfiguration {
-        if let shortcutItem = options.shortcutItem {
-            _ = ScratchbufQuickActionRouter.shared.handle(shortcutType: shortcutItem.type)
-        }
+        // Cold-launch shortcutItem is dispatched exclusively in `ScratchbufSceneDelegate.scene(_:willConnectTo:options:)`
+        // to avoid duplicate execution.
         let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
         config.delegateClass = ScratchbufSceneDelegate.self
         return config
     }
 }
 
+/// Swift-6-safe wrapper around `UIApplication.beginBackgroundTask` guaranteeing single completion.
+private final class SceneBackgroundTaskBox: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<Int>(initialState: UIBackgroundTaskIdentifier.invalid.rawValue)
+
+    @MainActor
+    init(name: String) {
+        let box = self
+        let id = UIApplication.shared.beginBackgroundTask(withName: name) {
+            box.end()
+        }
+        lock.withLock { $0 = id.rawValue }
+    }
+
+    func end() {
+        let rawID = lock.withLock { current -> Int in
+            let previous = current
+            current = UIBackgroundTaskIdentifier.invalid.rawValue
+            return previous
+        }
+        guard rawID != UIBackgroundTaskIdentifier.invalid.rawValue else { return }
+        Task { @MainActor in
+            UIApplication.shared.endBackgroundTask(UIBackgroundTaskIdentifier(rawValue: rawID))
+        }
+    }
+}
+#endif
+
 @main
 struct ScratchbufApp: App {
+    #if canImport(UIKit)
     @UIApplicationDelegateAdaptor(ScratchbufAppDelegate.self) private var appDelegate
+    #endif
     @State private var preferences: ScratchbufPreferences
     @State private var store: ScratchbufStore
+    @State private var importTriggerID: Int = 0
     private let haptics: HapticsEngine
 
     init() {
@@ -96,7 +130,8 @@ struct ScratchbufApp: App {
                 store: store,
                 preferences: preferences,
                 haptics: haptics,
-                quickActionRouter: ScratchbufQuickActionRouter.shared
+                quickActionRouter: ScratchbufQuickActionRouter.shared,
+                importTriggerID: importTriggerID
             )
         }
         .commands {
@@ -113,11 +148,16 @@ struct ScratchbufApp: App {
                 }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
 
+                Button("Import File…") {
+                    importTriggerID &+= 1
+                }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+
                 Button("Export File…") {
                     store.requestExport()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(store.bufferText.isEmpty)
+                .disabled(!store.hasBufferText)
             }
 
             CommandMenu(ScratchbufBranding.appDisplayName) {
@@ -125,36 +165,51 @@ struct ScratchbufApp: App {
                     store.requestFind()
                 }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(store.bufferText.isEmpty)
+                .disabled(!store.hasBufferText)
 
                 Button("Jump to Bottom") {
                     store.requestJumpToBottom()
                 }
                 .keyboardShortcut(.downArrow, modifiers: .command)
-                .disabled(store.bufferText.isEmpty)
+                .disabled(!store.hasBufferText)
+
+                Button("Insert Timestamp") {
+                    haptics.subtleTap()
+                    store.insertTimestamp(preferences: preferences)
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
 
                 Divider()
 
-                Button("Collapse All") {
+                Button("Collapse All Headings") {
                     haptics.foldCycle()
-                    store.collapseAllOrgHeadings(preferences: preferences)
+                    store.setAllFoldVisibilities(.folded, preferences: preferences)
                 }
-                .disabled(!preferences.orgModeEnabled || !store.hasFoldableOrgHeadings)
+                .disabled(!store.hasFoldableHeadings || !store.isAnyHeadingExpanded)
 
-                Button("Expand All") {
+                Button("Expand All Headings") {
                     haptics.foldCycle()
-                    store.expandAllOrgHeadings(preferences: preferences)
+                    store.setAllFoldVisibilities(.expanded, preferences: preferences)
                 }
-                .disabled(!preferences.orgModeEnabled || store.foldState.foldedHeadings.isEmpty)
+                .disabled(!store.hasFoldableHeadings || store.foldState.foldedHeadings.isEmpty)
+
+                if preferences.icloudSyncEnabled && store.syncState.bookmarkDataBase64 != nil {
+                    Divider()
+
+                    Button("Sync Now") {
+                        haptics.subtleTap()
+                        store.syncWithLinkedFile(preferences: preferences)
+                    }
+                }
 
                 Divider()
 
-                Button("Clear Buffer", role: .destructive) {
+                Button("Clear Buffer (Auto-Archives)", role: .destructive) {
                     haptics.warning()
                     store.clearBufferWithAutoArchive(preferences: preferences)
                 }
                 .keyboardShortcut(.delete, modifiers: [.command, .shift])
-                .disabled(store.bufferText.isEmpty)
+                .disabled(!store.hasBufferText)
             }
         }
     }
@@ -165,31 +220,51 @@ private struct ScratchbufSceneContainer: View {
     @Bindable var preferences: ScratchbufPreferences
     let haptics: HapticsEngine
     let quickActionRouter: ScratchbufQuickActionRouter
+    let importTriggerID: Int
     @Environment(\.scenePhase) private var scenePhase
+
+    @State private var hasBootstrapped = false
+    @State private var hasSeenActivePhase = false
+    @State private var showQuarantineAlert = false
+
+    private var quarantineAlertMessage: String {
+        let lines = store.startupQuarantineWarnings.map { warning in
+            "• \(warning.originalFilename) → \(warning.quarantinedFilename)"
+        }
+        return "One or more corrupted data files were moved aside safely so *scratch* could recover without crashing:\n\n" + lines.joined(separator: "\n")
+    }
 
     var body: some View {
         ScratchbufRootView(
             store: store,
             preferences: preferences,
-            haptics: haptics
+            haptics: haptics,
+            importTriggerID: importTriggerID
         )
         .onAppear {
-            haptics.prepare()
-            _ = store.drainKeychainAppendQueue(preferences: preferences)
-            store.syncWithLinkedFile(preferences: preferences)
-            store.reanalyze(preferences: preferences)
-            store.publishKeychainSnapshot(preferences: preferences, reloadWidgets: false)
-            dispatchPendingQuickActionIfNeeded()
+            bootstrapIfNeeded()
+            if scenePhase == .active {
+                hasSeenActivePhase = true
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
-                _ = store.drainKeychainAppendQueue(preferences: preferences)
-                store.syncWithLinkedFile(preferences: preferences)
-                store.reanalyze(preferences: preferences)
-                dispatchPendingQuickActionIfNeeded()
-            case .inactive, .background:
-                store.flushPersistence(preferences: preferences, reloadWidgets: true)
+                if !hasBootstrapped {
+                    bootstrapIfNeeded()
+                    hasSeenActivePhase = true
+                } else if !hasSeenActivePhase {
+                    // Skip redundant first `.active` transition immediately following cold-launch `onAppear`.
+                    hasSeenActivePhase = true
+                } else {
+                    handleForegroundResume()
+                }
+            case .inactive:
+                // Avoid premature persistence flush & duplicate WidgetKit reload on transient interruptions.
+                break
+            case .background:
+                hasSeenActivePhase = true
+                handleEnterBackground()
             @unknown default:
                 break
             }
@@ -203,6 +278,63 @@ private struct ScratchbufSceneContainer: View {
         .onOpenURL { url in
             store.handleDeepLink(url, preferences: preferences)
         }
+        .alert("Recovered From Corrupt File", isPresented: $showQuarantineAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(verbatim: quarantineAlertMessage)
+        }
+    }
+
+    private func bootstrapIfNeeded() {
+        guard !hasBootstrapped else { return }
+        hasBootstrapped = true
+
+        haptics.prepare()
+        store.activateIPCListeners(preferences: preferences)
+        // `drainPendingIPCQueues` also schedules serialized `drainPendingAttachmentsAsync`
+        // and consumes any pending Quick Capture request without double-draining.
+        _ = store.drainPendingIPCQueues(preferences: preferences)
+        if ScratchbufIPCStore.consumeQuickCaptureRequested() {
+            store.triggerQuickCapture()
+        }
+        store.updateLinkedFilePresenter(preferences: preferences)
+        store.syncWithLinkedFile(preferences: preferences)
+        store.publishKeychainSnapshot(preferences: preferences, reloadWidgets: false)
+        dispatchPendingQuickActionIfNeeded()
+
+        Task { @MainActor in
+            if store.documentIO.isDefaultStorage {
+                await store.documentIO.sweepStaleTemporaryFilesOnLaunchAsync()
+            }
+        }
+
+        if !store.startupQuarantineWarnings.isEmpty {
+            showQuarantineAlert = true
+        }
+    }
+
+    private func handleForegroundResume() {
+        haptics.prepare()
+        _ = store.drainPendingIPCQueues(preferences: preferences)
+        if ScratchbufIPCStore.consumeQuickCaptureRequested() {
+            store.triggerQuickCapture()
+        }
+        store.updateLinkedFilePresenter(preferences: preferences)
+        store.syncWithLinkedFile(preferences: preferences)
+        dispatchPendingQuickActionIfNeeded()
+    }
+
+    private func handleEnterBackground() {
+        store.stopLinkedFilePresenter()
+        #if canImport(UIKit)
+        let bgBox = SceneBackgroundTaskBox(name: "scratchbuf.backgroundFlush")
+        Task { @MainActor in
+            defer { bgBox.end() }
+            await store.flushPersistenceAsync(preferences: preferences, reloadWidgets: true)
+        }
+        #else
+        store.flushPersistence(preferences: preferences, reloadWidgets: true)
+        #endif
     }
 
     private func dispatchPendingQuickActionIfNeeded() {
@@ -213,7 +345,14 @@ private struct ScratchbufSceneContainer: View {
         case .jumpToBottom:
             store.requestJumpToBottom()
         case .find:
-            store.requestFind()
+            if store.hasBufferText {
+                store.requestFind()
+            } else {
+                store.showToast("Buffer is empty")
+            }
+        case .pasteAppend:
+            haptics.subtleTap()
+            store.pasteAndAppendFromClipboard(preferences: preferences)
         }
     }
 }

@@ -11,6 +11,7 @@ import SwiftUI
 /// - `formatMode == .markdown` (mutually exclusive: `.none`, `.markdown`, or `.orgMode` — never both!)
 /// - `ghostMathEnabled == true` (default ON, polarity-adapted Amber)
 /// - `icloudSyncEnabled == false` (default OFF — local-only persistent buffer by default)
+/// - `spotlightIndexingEnabled == true` (default ON — opt-out in Settings)
 @Observable
 @MainActor
 public final class ScratchbufPreferences {
@@ -22,8 +23,6 @@ public final class ScratchbufPreferences {
     public var formatMode: ScratchbufFormatMode {
         didSet {
             defaults.set(formatMode.rawValue, forKey: Keys.formatMode)
-            defaults.set(formatMode == .markdown, forKey: Keys.markdownEnabled)
-            defaults.set(formatMode == .orgMode, forKey: Keys.orgModeEnabled)
         }
     }
 
@@ -51,7 +50,13 @@ public final class ScratchbufPreferences {
     }
     public var fontSize: Double {
         didSet {
-            let clamped = min(max(fontSize, Self.fontSizeRange.lowerBound), Self.fontSizeRange.upperBound)
+            let clamped = fontSize.isFinite
+                ? min(max(fontSize, Self.fontSizeRange.lowerBound), Self.fontSizeRange.upperBound)
+                : Self.defaultFontSize
+            if fontSize != clamped {
+                fontSize = clamped
+                return
+            }
             defaults.set(clamped, forKey: Keys.fontSize)
         }
     }
@@ -61,11 +66,14 @@ public final class ScratchbufPreferences {
     public var icloudSyncEnabled: Bool {
         didSet { defaults.set(icloudSyncEnabled, forKey: Keys.icloudSyncEnabled) }
     }
+    public var spotlightIndexingEnabled: Bool {
+        didSet { defaults.set(spotlightIndexingEnabled, forKey: Keys.spotlightIndexingEnabled) }
+    }
 
     private enum Keys {
         static let formatMode = "scratchbuf.formatMode"
-        static let markdownEnabled = "scratchbuf.markdownEnabled"
-        static let orgModeEnabled = "scratchbuf.orgModeEnabled"
+        static let legacyMarkdownEnabled = "scratchbuf.markdownEnabled"
+        static let legacyOrgModeEnabled = "scratchbuf.orgModeEnabled"
         static let ghostMathEnabled = "scratchbuf.ghostMathEnabled"
         static let themeID = "scratchbuf.themeID"
         static let oledBlack = "scratchbuf.oledBlack"
@@ -73,6 +81,7 @@ public final class ScratchbufPreferences {
         static let fontSize = "scratchbuf.fontSize"
         static let hapticsEnabled = "scratchbuf.hapticsEnabled"
         static let icloudSyncEnabled = "scratchbuf.icloudSyncEnabled"
+        static let spotlightIndexingEnabled = "scratchbuf.spotlight_indexing_enabled"
     }
 
     public init(defaults: UserDefaults = .standard) {
@@ -80,8 +89,9 @@ public final class ScratchbufPreferences {
         if let savedMode = defaults.string(forKey: Keys.formatMode).flatMap(ScratchbufFormatMode.init(rawValue:)) {
             self.formatMode = savedMode
         } else {
-            let legacyOrg = defaults.object(forKey: Keys.orgModeEnabled) as? Bool ?? false
-            let legacyMd = defaults.object(forKey: Keys.markdownEnabled) as? Bool ?? true
+            // Read-only one-time migration from pre-v1.1 boolean keys.
+            let legacyOrg = defaults.object(forKey: Keys.legacyOrgModeEnabled) as? Bool ?? false
+            let legacyMd = defaults.object(forKey: Keys.legacyMarkdownEnabled) as? Bool ?? true
             if legacyOrg {
                 self.formatMode = .orgMode
             } else if legacyMd {
@@ -95,9 +105,12 @@ public final class ScratchbufPreferences {
         self.oledBlack = defaults.object(forKey: Keys.oledBlack) as? Bool ?? false
         self.fontChoice = ScratchbufFontChoice.fromPersistedRawValue(defaults.string(forKey: Keys.fontChoice))
         let savedSize = defaults.double(forKey: Keys.fontSize)
-        self.fontSize = Self.fontSizeRange.contains(savedSize) ? savedSize : Self.defaultFontSize
+        self.fontSize = (savedSize.isFinite && Self.fontSizeRange.contains(savedSize))
+            ? savedSize
+            : Self.defaultFontSize
         self.hapticsEnabled = defaults.object(forKey: Keys.hapticsEnabled) as? Bool ?? true
         self.icloudSyncEnabled = defaults.object(forKey: Keys.icloudSyncEnabled) as? Bool ?? false
+        self.spotlightIndexingEnabled = defaults.object(forKey: Keys.spotlightIndexingEnabled) as? Bool ?? true
     }
 
     public func resolvedPalette(

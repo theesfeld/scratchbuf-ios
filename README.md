@@ -40,11 +40,11 @@ everything stays local on your device by default (zero accounts, zero tracking, 
 
 ## what it does
 
-- **one persistent buffer**: saves automatically as you type, restores your cursor and scroll spot, and keeps archive snapshots if you ever clear it.
-- **inline `=` math**: type `5+5=`, `200 + 15%=`, `rent + 240=`, or `60 mph to km/h=` right inside your notes to get a live ghost answer after `=`. tap it or hit return to keep it.
-- **formatting modes**: pick `None`, `Markdown` (default), or `Org-Mode` (heading folding + `TODO`/`DONE` cycling) in settings — mutually exclusive so `*` org headings never fight markdown italics.
-- **clean pasting & plain text I/O**: one-tap plain-text paste above the keyboard, share-sheet `"Append to *scratch*"`, `.org`/`.md`/`.txt` import & export, and optional iCloud/Files sync (off by default).
-- **widgets & shortcuts**: home/lock screen preview widgets, control center quick-open, dynamic island quick-pin, and Siri shortcuts.
+- **one persistent buffer**: saves automatically off the main thread, restores your cursor and scroll spot, and keeps searchable archive snapshots (automatic safety net plus manual checkpoints).
+- **inline `=` math**: type `5+5=`, `200 + 15%=`, `0xff to bin=`, `2026-12-31 - 2026-12-21=`, `1h 30m + 45m=`, or `60 mph to km/h=` right inside your notes to get a live ghost answer after `=`. tap it, press `Tab`, or hit `Return` to keep it.
+- **formatting & folding**: pick `None`, `Markdown` (default), or `Org-Mode` (`TODO`/`DONE` cycling + auto-synced progress cookies) in settings — mutually exclusive, with unified `#` / `*` heading folding and a quick heading jumper.
+- **clean pasting, attachments & live sync**: one-tap plain-text paste, share-sheet `"Append to *scratch*"` for text, links, photos, and PDFs, `.org`/`.md`/`.txt` import & export, and optional live two-way iCloud/Files file or folder sync (off by default).
+- **widgets, spotlight & shortcuts**: interactive checkbox Home/Lock Screen widgets, opt-out CoreSpotlight search, Control Center quick-capture, and Siri Shortcuts (append, read, search, math, archive & clear).
 
 ## building locally
 

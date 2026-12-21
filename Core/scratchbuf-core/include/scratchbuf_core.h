@@ -11,37 +11,39 @@
 extern "C" {
 #endif
 
+/** Option bitflags for `scratchbuf_analyze_bin`. */
+#define SCRATCHBUF_OPT_MARKDOWN 1u
+#define SCRATCHBUF_OPT_ORG      2u
+#define SCRATCHBUF_OPT_MATH     4u
+
+/** Packed binary wire header magic ("SBW1" LE) and format version. */
+#define SCRATCHBUF_WIRE_MAGIC   0x31574253u
+#define SCRATCHBUF_WIRE_VERSION 1u
+
 /**
  * Analyze a length-delimited UTF-8 scratch buffer and return a heap-allocated
- * JSON string describing inline '=' math ghosts, Markdown/Org styling spans,
- * Org heading fold trees, interactive checkboxes, and buffer statistics.
+ * flat packed little-endian binary wire buffer (`SBW1`) describing inline '='
+ * math ghosts, Markdown/Org styling spans, unified heading fold trees,
+ * interactive checkboxes (with subtree rollup counts), and buffer statistics.
  *
  * Embedded NUL bytes in `text_ptr[0..text_len]` are handled safely.
- * Passing NULL or 0 for `options_ptr`/`options_len` uses canonical defaults
- * (Markdown ON, Org-Mode OFF, Ghost Math ON).
+ * Pass `options_flags` as a bitwise OR of `SCRATCHBUF_OPT_*` flags.
+ * `*out_len` receives the exact byte length of the returned buffer.
  *
- * Caller MUST free the returned pointer with `scratchbuf_free_string`.
+ * Caller MUST free the returned pointer with `scratchbuf_free_buffer(ptr, *out_len)`.
  */
-char *scratchbuf_analyze_utf8(
+uint8_t *scratchbuf_analyze_bin(
     const uint8_t *text_ptr,
     size_t text_len,
-    const uint8_t *options_ptr,
-    size_t options_len
+    uint32_t options_flags,
+    size_t *out_len
 );
 
 /**
- * Backwards-compatible NUL-terminated C-string wrapper around
- * `scratchbuf_analyze_utf8`.
- *
- * Caller MUST free the returned pointer with `scratchbuf_free_string`.
+ * Free a binary buffer returned by `scratchbuf_analyze_bin`.
+ * Safe to call with NULL or `len == 0`.
  */
-char *scratchbuf_analyze_json(const char *text_utf8, const char *options_json);
-
-/**
- * Free a string returned by `scratchbuf_analyze_utf8` or
- * `scratchbuf_analyze_json`. Safe to call with NULL.
- */
-void scratchbuf_free_string(char *ptr);
+void scratchbuf_free_buffer(uint8_t *ptr, size_t len);
 
 #ifdef __cplusplus
 }

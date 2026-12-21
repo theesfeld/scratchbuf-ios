@@ -3,14 +3,14 @@
 
 import CoreSpotlight
 import Foundation
-import os
 import UniformTypeIdentifiers
 
 /// CoreSpotlight indexer for `*scratch*` logical buffer sections.
 ///
-/// Splits plain-text buffer content into bounded section chunks with exact UTF-16
-/// start offsets so opening a Spotlight result scrolls directly to the matching
-/// section without spamming Spotlight with per-line noise.
+/// Splits plain-text buffer content into bounded, recency-first section chunks
+/// with exact UTF-16 start offsets so opening a Spotlight result scrolls directly
+/// to the matching section. Indexing uses a depth-1 coalescing latest-value slot
+/// with a 3-second debounce so rapid typing never pins multiple 1 MB copies.
 public enum ScratchbufSpotlightIndex: Sendable {
     public static let domainIdentifier = "com.theesfeld.scratchbuf.buffer"
     public static let itemIDPrefix = "scratchbuf.utf16."
@@ -20,8 +20,6 @@ public enum ScratchbufSpotlightIndex: Sendable {
     private static let maxSnippetLength = 350
     private static let paragraphBreakLineThreshold = 6
     private static let paragraphBreakCharThreshold = 400
-
-    private static let generationLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
     /// A logical section of the buffer indexed as one CoreSpotlight item.
     public struct SectionChunk: Sendable, Equatable {
@@ -39,25 +37,32 @@ public enum ScratchbufSpotlightIndex: Sendable {
     /// Splits `text` on `\n` into logical section chunks with exact UTF-16 start offsets.
     ///
     /// Starts a new chunk on:
-    /// - Markdown `#` / `##` / `###` (up to `######`) headings
-    /// - Org `*` / `**` / `***` (up to 6 stars at column 0) headings
+    /// - Markdown `#`..`######` headings
+    /// - Org `*`..`******` headings (at column 0, excluding `* [ ]` checkboxes)
     /// - Blank-line paragraph breaks once the active chunk reaches at least 6 lines or 400 characters
     ///
-    /// Caps output at `maxChunks` (default 20).
+    /// **Recency-first**: when the buffer has more than `maxChunks` (default 20) sections,
+    /// retains the `maxChunks` **bottom-most (newest)** sections in document order so newly
+    /// appended notes are never dropped from Spotlight.
     public static func buildChunks(from text: String, maxChunks: Int = 20) -> [SectionChunk] {
         guard maxChunks > 0 else { return [] }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
 
         let lines = splitLinesWithUTF16Offsets(text)
-        var chunks: [SectionChunk] = []
-        chunks.reserveCapacity(min(maxChunks, 20))
 
+        struct RawSection {
+            let startOffset: Int
+            let headingTitle: String?
+            let trimmedLines: [String]
+        }
+
+        var sections: [RawSection] = []
         var currentStartOffset: Int?
         var currentHeadingTitle: String?
         var currentLines: [String] = []
         var currentCharCount = 0
 
-        func flushCurrentChunk() {
+        func flushCurrentSection() {
             guard let startOffset = currentStartOffset, !currentLines.isEmpty else {
                 currentStartOffset = nil
                 currentHeadingTitle = nil
@@ -65,32 +70,13 @@ public enum ScratchbufSpotlightIndex: Sendable {
                 currentCharCount = 0
                 return
             }
-
-            let title: String
-            let snippetSource: String
-            if let headingTitle = currentHeadingTitle {
-                title = truncate(headingTitle, maxLength: maxTitleLength)
-                let bodyLines = currentLines.dropFirst()
-                if bodyLines.isEmpty {
-                    snippetSource = headingTitle
-                } else {
-                    snippetSource = bodyLines.joined(separator: "\n")
-                }
-            } else {
-                let firstLine = currentLines[0]
-                title = truncate(genericTitlePrefix + firstLine, maxLength: maxTitleLength)
-                snippetSource = currentLines.joined(separator: "\n")
-            }
-
-            let snippet = truncate(snippetSource, maxLength: maxSnippetLength)
-            chunks.append(
-                SectionChunk(
-                    utf16Offset: startOffset,
-                    title: title,
-                    snippet: snippet
+            sections.append(
+                RawSection(
+                    startOffset: startOffset,
+                    headingTitle: currentHeadingTitle,
+                    trimmedLines: currentLines
                 )
             )
-
             currentStartOffset = nil
             currentHeadingTitle = nil
             currentLines.removeAll(keepingCapacity: true)
@@ -98,25 +84,18 @@ public enum ScratchbufSpotlightIndex: Sendable {
         }
 
         for line in lines {
-            if chunks.count >= maxChunks {
-                break
-            }
-
             let trimmed = line.text.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
                 if !currentLines.isEmpty,
                    currentLines.count >= paragraphBreakLineThreshold || currentCharCount >= paragraphBreakCharThreshold {
-                    flushCurrentChunk()
+                    flushCurrentSection()
                 }
                 continue
             }
 
             if let headingTitle = parseHeadingTitle(from: line.text) {
                 if !currentLines.isEmpty {
-                    flushCurrentChunk()
-                    if chunks.count >= maxChunks {
-                        break
-                    }
+                    flushCurrentSection()
                 }
                 currentStartOffset = line.utf16Offset
                 currentHeadingTitle = headingTitle
@@ -132,33 +111,70 @@ public enum ScratchbufSpotlightIndex: Sendable {
             currentCharCount += trimmed.count
         }
 
-        if chunks.count < maxChunks {
-            flushCurrentChunk()
+        flushCurrentSection()
+
+        // Recency-first: keep the bottom-most `maxChunks` sections in document order.
+        let recentSections = sections.suffix(maxChunks)
+        var chunks: [SectionChunk] = []
+        chunks.reserveCapacity(recentSections.count)
+
+        for section in recentSections {
+            let title: String
+            let snippetSource: String
+            if let headingTitle = section.headingTitle {
+                title = truncate(headingTitle, maxLength: maxTitleLength)
+                let bodyLines = section.trimmedLines.dropFirst()
+                snippetSource = bodyLines.isEmpty ? headingTitle : bodyLines.joined(separator: "\n")
+            } else {
+                let firstLine = section.trimmedLines[0]
+                title = truncate(genericTitlePrefix + firstLine, maxLength: maxTitleLength)
+                snippetSource = section.trimmedLines.joined(separator: "\n")
+            }
+
+            chunks.append(
+                SectionChunk(
+                    utf16Offset: section.startOffset,
+                    title: title,
+                    snippet: truncate(snippetSource, maxLength: maxSnippetLength)
+                )
+            )
         }
 
         return chunks
     }
 
-    /// Reindexes the buffer in CoreSpotlight off the main actor.
+    /// Stable content fingerprint over materialized chunks so unchanged indexes skip CoreSpotlight IPC.
+    public static func chunkFingerprint(_ chunks: [SectionChunk]) -> String {
+        var combined = ""
+        combined.reserveCapacity(chunks.count * 64)
+        for chunk in chunks {
+            combined.append("\(chunk.utf16Offset)|\(chunk.title)|\(chunk.snippet)\n")
+        }
+        return ScratchbufCodec.fnv1a64Hex(combined)
+    }
+
+    /// Schedules a debounced (3s) or immediate CoreSpotlight reindex using a depth-1 latest-value slot.
     ///
-    /// If `bufferText` is empty or whitespace-only, clears the Spotlight domain so
-    /// deleted/cleared buffer content never lingers in search results.
-    public static func reindex(bufferText: String) {
-        let generation = nextGeneration()
-        Task.detached(priority: .utility) {
-            await SpotlightIndexQueue.shared.enqueue {
-                await performReindex(bufferText: bufferText, generation: generation)
-            }
+    /// No-op when `enabled == false`. If `bufferText` is empty or whitespace-only, clears the
+    /// Spotlight domain so cleared buffer content never lingers in search results.
+    public static func reindex(
+        bufferText: String,
+        enabled: Bool = true,
+        immediate: Bool = false
+    ) {
+        guard enabled else { return }
+        Task(priority: .utility) {
+            await SpotlightIndexCoordinator.shared.scheduleReindex(
+                bufferText: bufferText,
+                immediate: immediate
+            )
         }
     }
 
-    /// Removes all `*scratch*` searchable items from CoreSpotlight off the main actor.
+    /// Cancels any pending debounced reindex and immediately clears all `*scratch*` CoreSpotlight items.
     public static func clearIndex() {
-        let generation = nextGeneration()
-        Task.detached(priority: .utility) {
-            await SpotlightIndexQueue.shared.enqueue {
-                await performClear(generation: generation)
-            }
+        Task(priority: .utility) {
+            await SpotlightIndexCoordinator.shared.scheduleClear()
         }
     }
 
@@ -174,62 +190,6 @@ public enum ScratchbufSpotlightIndex: Sendable {
             return nil
         }
         return offset
-    }
-
-    // MARK: - Private Indexing Helpers
-
-    private static func nextGeneration() -> UInt64 {
-        generationLock.withLock { value in
-            value &+= 1
-            return value
-        }
-    }
-
-    private static func isCurrentGeneration(_ generation: UInt64) -> Bool {
-        generationLock.withLock { $0 == generation }
-    }
-
-    private static func performReindex(bufferText: String, generation: UInt64) async {
-        guard isCurrentGeneration(generation) else { return }
-        guard CSSearchableIndex.isIndexingAvailable() else { return }
-
-        if bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try? await CSSearchableIndex.default().deleteSearchableItems(
-                withDomainIdentifiers: [domainIdentifier]
-            )
-            return
-        }
-
-        let chunks = buildChunks(from: bufferText)
-        try? await CSSearchableIndex.default().deleteSearchableItems(
-            withDomainIdentifiers: [domainIdentifier]
-        )
-
-        guard isCurrentGeneration(generation), !chunks.isEmpty else { return }
-
-        let items: [CSSearchableItem] = chunks.map { chunk in
-            let attributeSet = CSSearchableItemAttributeSet(contentType: .plainText)
-            attributeSet.title = chunk.title
-            attributeSet.contentDescription = chunk.snippet
-            attributeSet.keywords = ["scratch", "notes"]
-            let item = CSSearchableItem(
-                uniqueIdentifier: "\(itemIDPrefix)\(chunk.utf16Offset)",
-                domainIdentifier: domainIdentifier,
-                attributeSet: attributeSet
-            )
-            item.expirationDate = .distantFuture
-            return item
-        }
-
-        try? await CSSearchableIndex.default().indexSearchableItems(items)
-    }
-
-    private static func performClear(generation: UInt64) async {
-        guard isCurrentGeneration(generation) else { return }
-        guard CSSearchableIndex.isIndexingAvailable() else { return }
-        try? await CSSearchableIndex.default().deleteSearchableItems(
-            withDomainIdentifiers: [domainIdentifier]
-        )
     }
 
     // MARK: - Pure Text Parsing Helpers
@@ -269,11 +229,9 @@ public enum ScratchbufSpotlightIndex: Sendable {
     }
 
     private static func parseHeadingTitle(from rawLine: String) -> String? {
-        // Markdown ATX heading: 0-3 leading spaces, 1-6 '#', then space/tab, then non-empty text.
         if let mdTitle = parseMarkdownHeading(rawLine) {
             return mdTitle
         }
-        // Org-mode heading: column-0 1-6 '*', then space/tab, then non-empty non-checkbox text.
         if let orgTitle = parseOrgHeading(rawLine) {
             return orgTitle
         }
@@ -313,7 +271,6 @@ public enum ScratchbufSpotlightIndex: Sendable {
         let remainder = rawLine[rawLine.index(after: index)...]
             .trimmingCharacters(in: .whitespaces)
         guard !remainder.isEmpty else { return nil }
-        // Avoid splitting Markdown `* [ ] ` / `* [x] ` checklist bullets as Org headings.
         if stars == 1,
            remainder.hasPrefix("[ ]") || remainder.hasPrefix("[x]") || remainder.hasPrefix("[X]") || remainder.hasPrefix("[-]") {
             return nil
@@ -329,18 +286,123 @@ public enum ScratchbufSpotlightIndex: Sendable {
     }
 }
 
-/// Serializes Spotlight index updates so a `clearIndex()` call cannot be overwritten
-/// by an earlier in-flight `reindex(bufferText:)` operation.
-private actor SpotlightIndexQueue {
-    static let shared = SpotlightIndexQueue()
-    private var previousTask: Task<Void, Never>?
+// MARK: - Depth-1 Coalescing Spotlight Coordinator
 
-    func enqueue(_ operation: @escaping @Sendable () async -> Void) {
-        let prior = previousTask
-        let next = Task.detached(priority: .utility) {
-            await prior?.value
-            await operation()
+/// Serializes Spotlight index updates with a depth-1 latest-value slot and 3-second debounce
+/// so rapid typing never chains tasks or pins multiple copies of a 1 MB buffer in RAM.
+private actor SpotlightIndexCoordinator {
+    static let shared = SpotlightIndexCoordinator()
+
+    private static let debounceDuration: Duration = .seconds(3)
+    private static let clearedFingerprint = "__EMPTY__"
+
+    private enum PendingRequest: Sendable {
+        case reindex(String)
+        case clear
+    }
+
+    private var pendingRequest: PendingRequest?
+    private var debounceTask: Task<Void, Never>?
+    private var isDraining: Bool = false
+    private var lastIndexedFingerprint: String?
+
+    func scheduleReindex(bufferText: String, immediate: Bool) {
+        pendingRequest = .reindex(bufferText)
+        debounceTask?.cancel()
+        debounceTask = nil
+
+        if immediate {
+            startDrainIfNeeded()
+        } else {
+            debounceTask = Task {
+                try? await Task.sleep(for: Self.debounceDuration)
+                guard !Task.isCancelled else { return }
+                await self.onDebounceElapsed()
+            }
         }
-        previousTask = next
+    }
+
+    func scheduleClear() {
+        pendingRequest = .clear
+        debounceTask?.cancel()
+        debounceTask = nil
+        startDrainIfNeeded()
+    }
+
+    private func onDebounceElapsed() {
+        debounceTask = nil
+        startDrainIfNeeded()
+    }
+
+    private func startDrainIfNeeded() {
+        guard !isDraining else { return }
+        isDraining = true
+        Task(priority: .utility) {
+            await self.drainLoop()
+        }
+    }
+
+    private func drainLoop() async {
+        defer { isDraining = false }
+        while let request = pendingRequest {
+            pendingRequest = nil
+            switch request {
+            case .clear:
+                await performClear()
+            case .reindex(let text):
+                await performReindex(bufferText: text)
+            }
+        }
+    }
+
+    private func performClear() async {
+        guard CSSearchableIndex.isIndexingAvailable() else { return }
+        guard lastIndexedFingerprint != Self.clearedFingerprint else { return }
+        try? await CSSearchableIndex.default().deleteSearchableItems(
+            withDomainIdentifiers: [ScratchbufSpotlightIndex.domainIdentifier]
+        )
+        lastIndexedFingerprint = Self.clearedFingerprint
+    }
+
+    private func performReindex(bufferText: String) async {
+        guard CSSearchableIndex.isIndexingAvailable() else { return }
+
+        if bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await performClear()
+            return
+        }
+
+        let chunks = ScratchbufSpotlightIndex.buildChunks(from: bufferText)
+        if chunks.isEmpty {
+            await performClear()
+            return
+        }
+
+        let fingerprint = ScratchbufSpotlightIndex.chunkFingerprint(chunks)
+        guard fingerprint != lastIndexedFingerprint else { return }
+
+        try? await CSSearchableIndex.default().deleteSearchableItems(
+            withDomainIdentifiers: [ScratchbufSpotlightIndex.domainIdentifier]
+        )
+
+        // If a newer request arrived while deleting, let the loop process it immediately.
+        guard pendingRequest == nil else { return }
+
+        let items: [CSSearchableItem] = chunks.map { chunk in
+            let attributeSet = CSSearchableItemAttributeSet(contentType: .plainText)
+            attributeSet.title = chunk.title
+            attributeSet.contentDescription = chunk.snippet
+            attributeSet.keywords = ["scratch", "notes"]
+            let item = CSSearchableItem(
+                uniqueIdentifier: "\(ScratchbufSpotlightIndex.itemIDPrefix)\(chunk.utf16Offset)",
+                domainIdentifier: ScratchbufSpotlightIndex.domainIdentifier,
+                attributeSet: attributeSet
+            )
+            item.expirationDate = .distantFuture
+            return item
+        }
+
+        try? await CSSearchableIndex.default().indexSearchableItems(items)
+        lastIndexedFingerprint = fingerprint
     }
 }

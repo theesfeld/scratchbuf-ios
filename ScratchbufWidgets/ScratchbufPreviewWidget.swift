@@ -38,17 +38,21 @@ struct ScratchbufPreviewProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (ScratchbufPreviewEntry) -> Void) {
-        completion(loadEntry())
+        let entry = loadEntry()
+        if context.isPreview && entry.items.isEmpty {
+            completion(placeholder(in: context))
+        } else {
+            completion(entry)
+        }
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<ScratchbufPreviewEntry>) -> Void) {
         let entry = loadEntry()
-        let next = Calendar.current.date(byAdding: .minute, value: 30, to: Date()) ?? Date().addingTimeInterval(1800)
-        completion(Timeline(entries: [entry], policy: .after(next)))
+        completion(Timeline(entries: [entry], policy: .never))
     }
 
     private func loadEntry() -> ScratchbufPreviewEntry {
-        let composed = ScratchbufKeychainStore.composedPreviewItems()
+        let composed = ScratchbufIPCStore.composedPreviewItems()
         return ScratchbufPreviewEntry(
             date: Date(),
             items: composed.items,
@@ -66,6 +70,16 @@ private struct ScratchbufPreviewWidgetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.showsWidgetContainerBackground) private var showsContainerBackground
+    @Environment(\.widgetRenderingMode) private var widgetRenderingMode
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+
+    @ScaledMetric(relativeTo: .title2) private var circularGlyphSize: CGFloat = 24
+    @ScaledMetric(relativeTo: .caption2) private var accessoryLineSize: CGFloat = 11
+    @ScaledMetric(relativeTo: .caption) private var headerSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .caption) private var headerSizeXL: CGFloat = 13
+    @ScaledMetric(relativeTo: .caption) private var smallLineSize: CGFloat = 11.5
+    @ScaledMetric(relativeTo: .caption) private var regularLineSize: CGFloat = 12.5
+    @ScaledMetric(relativeTo: .caption) private var checkboxIconSize: CGFloat = 12
 
     private var palette: ScratchbufWidgetPalette {
         ScratchbufWidgetPalette.resolve(
@@ -76,16 +90,20 @@ private struct ScratchbufPreviewWidgetView: View {
         )
     }
 
+    private var usesCustomPalette: Bool {
+        showsContainerBackground && widgetRenderingMode == .fullColor && !isLuminanceReduced
+    }
+
     private var effectivePrimaryColor: Color {
-        showsContainerBackground ? palette.fg : .primary
+        usesCustomPalette ? palette.fg : .primary
     }
 
     private var effectiveMutedColor: Color {
-        showsContainerBackground ? palette.muted : .secondary
+        usesCustomPalette ? palette.muted : .secondary
     }
 
     private var effectiveAccentColor: Color {
-        showsContainerBackground ? palette.accent : .primary
+        usesCustomPalette ? palette.accent : .primary
     }
 
     private var isAccessoryFamily: Bool {
@@ -114,7 +132,6 @@ private struct ScratchbufPreviewWidgetView: View {
         case .systemSmall: return 4
         case .systemMedium: return 5
         case .systemLarge: return 12
-        case .accessoryRectangular: return 2
         default: return 3
         }
     }
@@ -130,38 +147,44 @@ private struct ScratchbufPreviewWidgetView: View {
                 ZStack {
                     AccessoryWidgetBackground()
                     Text("*")
-                        .font(.system(size: 24, weight: .bold, design: .monospaced))
+                        .font(.system(size: circularGlyphSize, weight: .bold, design: .monospaced))
+                        .widgetAccentable()
                 }
-                .dynamicTypeSize(.xSmall ... .large)
 
             case .accessoryInline:
-                Label(entry.lines.last ?? "*scratch*", systemImage: "asterisk")
-                    .dynamicTypeSize(.xSmall ... .large)
+                if let lastLine = entry.lines.last {
+                    Label(lastLine, systemImage: "asterisk")
+                        .privacySensitive()
+                } else {
+                    Label("*scratch*", systemImage: "asterisk")
+                }
 
             case .accessoryRectangular:
                 VStack(alignment: .leading, spacing: 2) {
                     Text("*scratch*")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .font(.system(size: accessoryLineSize, weight: .bold, design: .monospaced))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                         .widgetAccentable()
-                    if entry.lines.isEmpty {
-                        Text("Tap to jot a note…")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else {
-                        ForEach(Array(entry.lines.suffix(2).enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(size: 11, design: .monospaced))
-                                .monospacedDigit()
+                    Group {
+                        if entry.lines.isEmpty {
+                            Text("Tap to jot a note…")
+                                .font(.system(size: accessoryLineSize, design: .monospaced))
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
-                                .truncationMode(.tail)
+                        } else {
+                            ForEach(Array(entry.lines.suffix(2).enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: accessoryLineSize, design: .monospaced))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
                         }
                     }
+                    .privacySensitive()
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .dynamicTypeSize(.xSmall ... .large)
 
             default:
                 homeScreenBody
@@ -169,7 +192,7 @@ private struct ScratchbufPreviewWidgetView: View {
         }
         .widgetURL(URL(string: "scratchbuf://open"))
         .containerBackground(for: .widget) {
-            if isAccessoryFamily || !showsContainerBackground {
+            if isAccessoryFamily || !usesCustomPalette {
                 Color.clear
             } else {
                 palette.bg
@@ -180,7 +203,7 @@ private struct ScratchbufPreviewWidgetView: View {
     private var homeScreenBody: some View {
         VStack(alignment: .leading, spacing: isExtraLargePortrait ? 8 : 6) {
             Text("*scratch*")
-                .font(.system(size: isExtraLargePortrait ? 13 : 12, weight: .bold, design: .monospaced))
+                .font(.system(size: isExtraLargePortrait ? headerSizeXL : headerSize, weight: .bold, design: .monospaced))
                 .foregroundStyle(effectiveAccentColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
@@ -189,7 +212,7 @@ private struct ScratchbufPreviewWidgetView: View {
             if entry.items.isEmpty {
                 Spacer(minLength: 0)
                 Text("Tap to open *scratch*…")
-                    .font(.system(size: isExtraLargePortrait ? 13 : 12, design: .monospaced))
+                    .font(.system(size: isExtraLargePortrait ? headerSizeXL : headerSize, design: .monospaced))
                     .foregroundStyle(effectiveMutedColor)
                 Spacer(minLength: 0)
             } else {
@@ -198,21 +221,23 @@ private struct ScratchbufPreviewWidgetView: View {
                         if supportsInteractiveCheckboxes, let checked = item.checkboxState {
                             checkboxRow(for: item, checked: checked)
                         } else {
+                            let isHeading = isHeadingLine(item.text)
                             Text(item.text)
-                                .font(.system(size: family == .systemSmall ? 11.5 : 12.5, design: .monospaced))
+                                .font(.system(size: family == .systemSmall ? smallLineSize : regularLineSize, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundStyle(lineColor(for: item.text))
+                                .foregroundStyle(isHeading ? effectiveAccentColor : effectivePrimaryColor)
+                                .widgetAccentable(isHeading)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
                     }
                 }
+                .privacySensitive()
                 Spacer(minLength: 0)
             }
         }
         .padding(.vertical, isExtraLargePortrait ? 2 : 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .dynamicTypeSize(.xSmall ... .accessibility1)
     }
 
     @ViewBuilder
@@ -227,11 +252,11 @@ private struct ScratchbufPreviewWidgetView: View {
         ) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: checked ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: checkboxIconSize, weight: .medium))
                     .foregroundStyle(checked ? effectiveAccentColor : effectiveMutedColor)
                     .widgetAccentable()
                 Text(taskText.isEmpty ? " " : taskText)
-                    .font(.system(size: 12.5, design: .monospaced))
+                    .font(.system(size: regularLineSize, design: .monospaced))
                     .monospacedDigit()
                     .strikethrough(checked)
                     .foregroundStyle(checked ? effectiveMutedColor : effectivePrimaryColor)
@@ -246,12 +271,9 @@ private struct ScratchbufPreviewWidgetView: View {
         .accessibilityValue(checked ? "Checked" : "Unchecked")
     }
 
-    private func lineColor(for line: String) -> Color {
+    private func isHeadingLine(_ line: String) -> Bool {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.hasPrefix("#") || trimmed.hasPrefix("*") {
-            return effectiveAccentColor
-        }
-        return effectivePrimaryColor
+        return trimmed.hasPrefix("#") || trimmed.hasPrefix("*")
     }
 }
 

@@ -22,6 +22,17 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>AppIdentifierPrefix</key>
 	<string>$(DEVELOPMENT_TEAM).</string>
+	<key>INAlternativeAppNames</key>
+	<array>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>scratch</string>
+		</dict>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>scratch buffer</string>
+		</dict>
+	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
@@ -48,6 +59,14 @@
 			<key>UIApplicationShortcutItemIconSymbolName</key>
 			<string>magnifyingglass</string>
 		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.theesfeld.scratchbuf.quickaction.paste_append</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Paste &amp; Append</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>doc.on.clipboard</string>
+		</dict>
 	</array>
 	<key>UIAppFonts</key>
 	<array>
@@ -59,7 +78,7 @@
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
-		<true/>
+		<false/>
 		<key>UISceneConfigurations</key>
 		<dict/>
 	</dict>
@@ -112,7 +131,6 @@
 			<array>
 				<string>public.plain-text</string>
 				<string>net.daringfireball.markdown</string>
-				<string>public.text</string>
 			</array>
 		</dict>
 	</array>
@@ -137,7 +155,6 @@
 				<key>public.mime-type</key>
 				<array>
 					<string>text/org</string>
-					<string>text/plain</string>
 				</array>
 			</dict>
 		</dict>

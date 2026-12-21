@@ -3,42 +3,58 @@
 
 //! Pure-Rust C-FFI entry points for `scratchbuf-core`.
 //!
-//! All domain parsing, math evaluation, Markdown styling, and Org-mode folding
-//! live inside `crate::engine` under `#![forbid(unsafe_code)]`.
+//! All domain parsing, math evaluation, Markdown styling, Org-mode folding,
+//! and binary wire encoding live inside `crate::engine` under `#![forbid(unsafe_code)]`.
 
 pub mod engine;
 
-use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 use std::slice;
 
 use engine::types::{AnalyzeError, AnalyzeOptions, AnalyzeResponse, BufferStats};
+use engine::wire;
 
-/// Convert a serialized JSON string into a heap-allocated C string.
-/// `serde_json` always escapes `\0` as `\u0000`, so no linear pre-scan is needed.
-fn into_raw_c_string(payload: String) -> *mut c_char {
-    CString::new(payload).map_or(ptr::null_mut(), CString::into_raw)
-}
-
-/// Analyze a length-delimited UTF-8 scratch buffer and return JSON describing
-/// inline math ghosts, Markdown/Org spans, Org heading fold ranges, checkboxes,
-/// and buffer stats.
-///
-/// Embedded NUL bytes within `text_ptr[0..text_len]` are handled safely.
+/// Encode `response` into the flat `#[repr(C)]` packed binary format and return
+/// a heap-allocated byte pointer while storing its exact byte length in `out_len`.
 ///
 /// # Safety
+/// - `out_len` must be a valid, non-null, writable pointer to `usize`.
+// SAFETY: Private FFI helper; callers verify `out_len` is non-null and writable before calling.
+unsafe fn into_raw_wire_buffer(response: &AnalyzeResponse, out_len: *mut usize) -> *mut u8 {
+    let encoded: Box<[u8]> = wire::encode(response).into_boxed_slice();
+    let len = encoded.len();
+    // SAFETY: Caller verified `out_len` is non-null and writable.
+    unsafe {
+        *out_len = len;
+    }
+    Box::into_raw(encoded).cast::<u8>()
+}
+
+/// Analyze a length-delimited UTF-8 scratch buffer and return a heap-allocated
+/// packed binary wire buffer (`SBW1`) describing inline math ghosts, Markdown/Org
+/// spans, unified heading fold trees, checkboxes, and buffer statistics.
+///
+/// Embedded NUL bytes within `text_ptr[0..text_len]` are handled safely.
+/// Option bitflags: `OPT_MARKDOWN = 1`, `OPT_ORG = 2`, `OPT_MATH = 4`.
+///
+/// # Safety
+/// - `out_len` must be non-null and valid for writes of `usize`.
 /// - When `text_len > 0`, `text_ptr` must be valid for reads of `text_len` bytes.
-/// - When `options_len > 0`, `options_ptr` must be valid for reads of `options_len` bytes.
-/// - The returned pointer must be freed exactly once with `scratchbuf_free_string`.
+/// - The returned pointer must be freed exactly once with
+///   `scratchbuf_free_buffer(ptr, *out_len)`.
 // SAFETY: Exported C ABI symbol name is unique to `scratchbuf-core`.
 #[unsafe(no_mangle)]
 // SAFETY: C ABI entry validates pointer nullability and UTF-8 before calling safe Rust.
-pub unsafe extern "C" fn scratchbuf_analyze_utf8(
+pub unsafe extern "C" fn scratchbuf_analyze_bin(
     text_ptr: *const u8,
     text_len: usize,
-    options_ptr: *const u8,
-    options_len: usize,
-) -> *mut c_char {
+    options_flags: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if out_len.is_null() {
+        return ptr::null_mut();
+    }
+
     let text_bytes: &[u8] = if text_ptr.is_null() {
         if text_len == 0 {
             &[]
@@ -47,7 +63,8 @@ pub unsafe extern "C" fn scratchbuf_analyze_utf8(
                 AnalyzeError::new("null_input", "Input text pointer was NULL"),
                 BufferStats::default(),
             );
-            return into_raw_c_string(resp.to_json_string());
+            // SAFETY: `out_len` was checked non-null above.
+            return unsafe { into_raw_wire_buffer(&resp, out_len) };
         }
     } else {
         // SAFETY: Caller guarantees `text_ptr` is readable for `text_len` bytes.
@@ -59,145 +76,87 @@ pub unsafe extern "C" fn scratchbuf_analyze_utf8(
             AnalyzeError::new("invalid_utf8", "Input text was not valid UTF-8"),
             BufferStats::default(),
         );
-        return into_raw_c_string(resp.to_json_string());
+        // SAFETY: `out_len` was checked non-null above.
+        return unsafe { into_raw_wire_buffer(&resp, out_len) };
     };
 
-    let options = if options_ptr.is_null() || options_len == 0 {
-        AnalyzeOptions::default()
-    } else {
-        // SAFETY: Caller guarantees `options_ptr` is readable for `options_len` bytes.
-        let opt_bytes = unsafe { slice::from_raw_parts(options_ptr, options_len) };
-        if let Some(parsed) = std::str::from_utf8(opt_bytes)
-            .ok()
-            .and_then(|s| serde_json::from_str::<AnalyzeOptions>(s).ok())
-        {
-            parsed
-        } else {
-            let resp = AnalyzeResponse::with_error(
-                AnalyzeError::new("invalid_options", "Malformed options JSON"),
-                BufferStats::default(),
-            );
-            return into_raw_c_string(resp.to_json_string());
-        }
-    };
-
+    let options = AnalyzeOptions::from_flags(options_flags);
     let response = engine::analyze(text, &options);
-    into_raw_c_string(response.to_json_string())
+    // SAFETY: `out_len` was checked non-null above.
+    unsafe { into_raw_wire_buffer(&response, out_len) }
 }
 
-/// Backwards-compatible NUL-terminated C-string wrapper around `scratchbuf_analyze_utf8`.
+/// Free a packed binary wire buffer returned by `scratchbuf_analyze_bin`.
 ///
 /// # Safety
-/// - `text_utf8` must be either `NULL` or a valid NUL-terminated UTF-8 C string.
-/// - `options_json` must be either `NULL` or a valid NUL-terminated UTF-8 C string.
-/// - The returned pointer must be freed exactly once with `scratchbuf_free_string`.
+/// - `ptr` must be `NULL` or a pointer returned by `scratchbuf_analyze_bin` that
+///   has not yet been freed, paired with its exact `*out_len`.
 // SAFETY: Exported C ABI symbol name is unique to `scratchbuf-core`.
 #[unsafe(no_mangle)]
-// SAFETY: C ABI entry validates pointer nullability before delegating to `scratchbuf_analyze_utf8`.
-pub unsafe extern "C" fn scratchbuf_analyze_json(
-    text_utf8: *const c_char,
-    options_json: *const c_char,
-) -> *mut c_char {
-    if text_utf8.is_null() {
-        let resp = AnalyzeResponse::with_error(
-            AnalyzeError::new("null_input", "Input text pointer was NULL"),
-            BufferStats::default(),
-        );
-        return into_raw_c_string(resp.to_json_string());
-    }
-
-    // SAFETY: Caller guarantees `text_utf8` is a valid NUL-terminated C string.
-    let text_bytes = unsafe { CStr::from_ptr(text_utf8) }.to_bytes();
-
-    let (opt_ptr, opt_len) = if options_json.is_null() {
-        (ptr::null(), 0)
-    } else {
-        // SAFETY: Caller guarantees `options_json` is a valid NUL-terminated C string.
-        let opt_bytes = unsafe { CStr::from_ptr(options_json) }.to_bytes();
-        (opt_bytes.as_ptr(), opt_bytes.len())
-    };
-
-    // SAFETY: Both slices are valid for their exact lengths for the duration of this call.
-    unsafe { scratchbuf_analyze_utf8(text_bytes.as_ptr(), text_bytes.len(), opt_ptr, opt_len) }
-}
-
-/// Free a C string previously returned by `scratchbuf_analyze_utf8` or `scratchbuf_analyze_json`.
-///
-/// # Safety
-/// - `ptr` must be `NULL` or a pointer returned by `scratchbuf_analyze_utf8` /
-///   `scratchbuf_analyze_json` that has not yet been freed.
-// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-core`.
-#[unsafe(no_mangle)]
-// SAFETY: Deallocates only pointers originally returned by `CString::into_raw`.
-pub unsafe extern "C" fn scratchbuf_free_string(ptr: *mut c_char) {
-    if ptr.is_null() {
+// SAFETY: Reconstructs and drops only the exact `Box<[u8]>` returned by `into_raw_wire_buffer`.
+pub unsafe extern "C" fn scratchbuf_free_buffer(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
         return;
     }
-    // SAFETY: `ptr` originated from `CString::into_raw()` in `into_raw_c_string`.
-    let _ = unsafe { CString::from_raw(ptr) };
+    // SAFETY: `ptr` and `len` originated from `Box::<[u8]>::into_raw` in `into_raw_wire_buffer`.
+    let _ = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len)) };
 }
 
 #[cfg(test)]
 mod ffi_tests {
     use super::*;
+    use engine::types::{OPT_MARKDOWN, OPT_MATH, OPT_ORG};
 
     #[test]
-    fn length_delimited_ffi_handles_embedded_nul_and_empty_null_ptr() {
+    fn packed_binary_ffi_handles_embedded_nul_empty_null_and_errors() {
         let input = "5+5=\0\n2+3=";
-        let opts = b"{}";
-        // SAFETY: Valid slices passed with exact lengths; pointer freed once below.
-        let raw = unsafe {
-            scratchbuf_analyze_utf8(input.as_ptr(), input.len(), opts.as_ptr(), opts.len())
-        };
+        let mut out_len: usize = 0;
+        let flags = OPT_MARKDOWN | OPT_MATH;
+        // SAFETY: Valid slice and writable `out_len`; buffer freed once below.
+        let raw = unsafe { scratchbuf_analyze_bin(input.as_ptr(), input.len(), flags, &raw mut out_len) };
         assert!(!raw.is_null());
-        // SAFETY: `raw` is a valid NUL-terminated JSON C string returned by `scratchbuf_analyze_utf8`.
-        let json_str = unsafe { CStr::from_ptr(raw) }
-            .to_str()
-            .expect("valid utf8 json")
-            .to_string();
-        // SAFETY: Freed exactly once.
-        unsafe { scratchbuf_free_string(raw) };
+        assert!(out_len >= 68);
+        // SAFETY: `raw` is valid for `out_len` bytes until `scratchbuf_free_buffer`.
+        let wire_bytes = unsafe { slice::from_raw_parts(raw, out_len) }.to_vec();
+        // SAFETY: Freed exactly once with exact length.
+        unsafe { scratchbuf_free_buffer(raw, out_len) };
 
-        let parsed: AnalyzeResponse = serde_json::from_str(&json_str).expect("valid response json");
+        let parsed = wire::decode(&wire_bytes).expect("valid wire buffer");
         assert!(parsed.error.is_none());
         assert_eq!(parsed.stats.utf16_len, input.encode_utf16().count() as u32);
         assert_eq!(parsed.ghosts.len(), 1);
         assert_eq!(parsed.ghosts[0].formatted_result, "5");
 
-        // Empty buffer with NULL pointer and length 0 succeeds cleanly (Swift empty Data/String)
-        // SAFETY: `text_len == 0` and `options_len == 0` are valid empty inputs.
-        let empty_raw = unsafe { scratchbuf_analyze_utf8(ptr::null(), 0, ptr::null(), 0) };
+        // Empty buffer with NULL pointer and len 0 succeeds cleanly.
+        let mut empty_len: usize = 0;
+        // SAFETY: `text_len == 0` with NULL ptr is valid.
+        let empty_raw = unsafe { scratchbuf_analyze_bin(ptr::null(), 0, flags, &raw mut empty_len) };
         assert!(!empty_raw.is_null());
-        // SAFETY: Valid C string returned by `scratchbuf_analyze_utf8`.
-        let empty_json = unsafe { CStr::from_ptr(empty_raw) }
-            .to_str()
-            .expect("valid utf8 json")
-            .to_string();
-        // SAFETY: Freed exactly once.
-        unsafe { scratchbuf_free_string(empty_raw) };
-        let empty_parsed: AnalyzeResponse =
-            serde_json::from_str(&empty_json).expect("valid empty response");
+        // SAFETY: Valid slice for `empty_len`.
+        let empty_bytes = unsafe { slice::from_raw_parts(empty_raw, empty_len) }.to_vec();
+        // SAFETY: Freed once.
+        unsafe { scratchbuf_free_buffer(empty_raw, empty_len) };
+        let empty_parsed = wire::decode(&empty_bytes).expect("valid empty wire");
         assert!(empty_parsed.error.is_none());
         assert_eq!(empty_parsed.stats.utf16_len, 0);
-    }
 
-    #[test]
-    fn legacy_c_string_wrapper_delegates_cleanly() {
-        let text = CString::new("60mph to km/h=").expect("cstring");
-        // SAFETY: Valid NUL-terminated C string; NULL options uses defaults.
-        let raw = unsafe { scratchbuf_analyze_json(text.as_ptr(), ptr::null()) };
-        assert!(!raw.is_null());
-        // SAFETY: Valid C string returned by `scratchbuf_analyze_json`.
-        let json_str = unsafe { CStr::from_ptr(raw) }
-            .to_str()
-            .expect("valid utf8 json")
-            .to_string();
-        // SAFETY: Freed exactly once.
-        unsafe { scratchbuf_free_string(raw) };
+        // Non-zero length with NULL pointer returns structured `null_input` error.
+        let mut err_len: usize = 0;
+        // SAFETY: Null text pointer with non-zero length is safely rejected without dereferencing.
+        let err_raw = unsafe { scratchbuf_analyze_bin(ptr::null(), 5, OPT_ORG, &raw mut err_len) };
+        assert!(!err_raw.is_null());
+        // SAFETY: Valid slice for `err_len`.
+        let err_bytes = unsafe { slice::from_raw_parts(err_raw, err_len) }.to_vec();
+        // SAFETY: Freed once.
+        unsafe { scratchbuf_free_buffer(err_raw, err_len) };
+        let err_parsed = wire::decode(&err_bytes).expect("valid error wire");
+        assert_eq!(
+            err_parsed.error.as_ref().map(|e| e.code.as_str()),
+            Some("null_input")
+        );
 
-        let parsed: AnalyzeResponse = serde_json::from_str(&json_str).expect("valid json");
-        assert!(parsed.error.is_none());
-        assert_eq!(parsed.ghosts.len(), 1);
-        assert_eq!(parsed.ghosts[0].formatted_result, "96.56 km/h");
+        // NULL out_len returns NULL safely.
+        // SAFETY: Null `out_len` is checked before writing.
+        assert!(unsafe { scratchbuf_analyze_bin(ptr::null(), 0, 0, ptr::null_mut()) }.is_null());
     }
 }

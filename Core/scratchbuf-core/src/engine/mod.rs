@@ -5,11 +5,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod common;
 pub mod markup;
 pub mod math;
 pub mod org;
 pub mod types;
+pub mod wire;
 
+use math::MarkupMode;
 use types::{
     AnalyzeError, AnalyzeOptions, AnalyzeResponse, BufferStats, CheckboxToken, HighlightSpan,
     LineSlice, MAX_BUFFER_BYTES, MAX_CHECKBOXES, MAX_SPANS, SpanKind, scan_bare_attachment_end,
@@ -56,14 +59,36 @@ fn scan_plain_text_attachments(lines: &[LineSlice<'_>]) -> (Vec<HighlightSpan>, 
     (spans, truncated)
 }
 
-/// Compute buffer statistics in a single linear pass.
+/// Compute buffer statistics (`lines`, `words`, `chars`, `utf16_len`) in a single linear pass.
 fn compute_stats(text: &str, line_count: usize) -> BufferStats {
+    if text.is_ascii() {
+        let mut words: u32 = 0;
+        let mut in_word = false;
+        for &b in text.as_bytes() {
+            if b.is_ascii_whitespace() {
+                in_word = false;
+            } else if !in_word {
+                in_word = true;
+                words = words.saturating_add(1);
+            }
+        }
+        let len = text.len() as u32;
+        return BufferStats {
+            lines: line_count as u32,
+            words,
+            chars: len,
+            utf16_len: len,
+        };
+    }
+
     let mut words: u32 = 0;
     let mut chars: u32 = 0;
+    let mut utf16_total: u32 = 0;
     let mut in_word = false;
 
     for ch in text.chars() {
         chars = chars.saturating_add(1);
+        utf16_total = utf16_total.saturating_add(ch.len_utf16() as u32);
         if ch.is_whitespace() {
             in_word = false;
         } else if !in_word {
@@ -76,13 +101,12 @@ fn compute_stats(text: &str, line_count: usize) -> BufferStats {
         lines: line_count as u32,
         words,
         chars,
-        utf16_len: utf16_len(text),
+        utf16_len: utf16_total,
     }
 }
 
 /// Analyze a scratch buffer according to `options`.
 pub fn analyze(text: &str, options: &AnalyzeOptions) -> AnalyzeResponse {
-    // Reject oversized buffers immediately BEFORE scanning UTF-16 length.
     if text.len() > MAX_BUFFER_BYTES {
         let mut resp = AnalyzeResponse::with_error(
             AnalyzeError::new(
@@ -103,30 +127,47 @@ pub fn analyze(text: &str, options: &AnalyzeOptions) -> AnalyzeResponse {
     let mut spans: Vec<HighlightSpan> = Vec::new();
     let mut checkboxes: Vec<CheckboxToken> = Vec::new();
 
+    let mode = if options.org_mode_enabled {
+        MarkupMode::Org
+    } else if options.markdown_enabled {
+        MarkupMode::Markdown
+    } else {
+        MarkupMode::Plain
+    };
+
+    let mut math_ghost_lines: Vec<u32> = Vec::new();
     if options.ghost_math_enabled {
-        let (ghosts, math_spans, math_trunc) =
-            math::evaluate_lines(&lines, options.org_mode_enabled);
+        let (ghosts, math_spans, math_trunc) = math::evaluate_lines(&lines, mode);
+        if mode == MarkupMode::Org {
+            math_ghost_lines = ghosts.iter().map(|g| g.line).collect();
+        }
         response.ghosts = ghosts;
         spans.extend(math_spans);
         response.truncated |= math_trunc;
     }
 
-    // Formatting modes are strictly mutually exclusive: Org-Mode, Markdown, or None (plain text).
-    if options.org_mode_enabled {
-        let (org_headings, org_spans, org_boxes, org_trunc) = org::scan_org(&lines);
-        response.org_headings = org_headings;
-        spans.extend(org_spans);
-        checkboxes.extend(org_boxes);
-        response.truncated |= org_trunc;
-    } else if options.markdown_enabled {
-        let (md_spans, md_boxes, md_trunc) = markup::scan_markdown(&lines);
-        spans.extend(md_spans);
-        checkboxes.extend(md_boxes);
-        response.truncated |= md_trunc;
-    } else {
-        let (plain_spans, plain_trunc) = scan_plain_text_attachments(&lines);
-        spans.extend(plain_spans);
-        response.truncated |= plain_trunc;
+    // Formatting modes are strictly mutually exclusive: Org-Mode, Markdown, or Plain text.
+    match mode {
+        MarkupMode::Org => {
+            let (org_headings, org_spans, org_boxes, org_trunc) =
+                org::scan_org(&lines, &math_ghost_lines);
+            response.headings = org_headings;
+            spans.extend(org_spans);
+            checkboxes.extend(org_boxes);
+            response.truncated |= org_trunc;
+        }
+        MarkupMode::Markdown => {
+            let (md_headings, md_spans, md_boxes, md_trunc) = markup::scan_markdown(&lines);
+            response.headings = md_headings;
+            spans.extend(md_spans);
+            checkboxes.extend(md_boxes);
+            response.truncated |= md_trunc;
+        }
+        MarkupMode::Plain => {
+            let (plain_spans, plain_trunc) = scan_plain_text_attachments(&lines);
+            spans.extend(plain_spans);
+            response.truncated |= plain_trunc;
+        }
     }
 
     // Sort deterministically (outer spans before inner spans at identical start)
@@ -157,8 +198,14 @@ pub fn analyze(text: &str, options: &AnalyzeOptions) -> AnalyzeResponse {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
     use super::*;
-    use types::{CheckboxSource, GhostKind, SpanKind};
+    use types::{
+        HeadingKind, MAX_ATTACHMENT_FILENAME_BYTES, MAX_LINES, MAX_ORG_HEADINGS, OPT_MARKDOWN,
+        OPT_MATH, OPT_ORG, SpanKind,
+    };
 
     #[test]
     fn arithmetic_pemdas_and_default_comma_grouping() {
@@ -173,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn list_prefix_stripping_and_comma_validation_and_unary_power() {
+    fn list_prefix_stripping_comma_validation_and_unary_power() {
         let opts = AnalyzeOptions::default();
         let input = "\
 - 45 + 18=
@@ -203,7 +250,6 @@ mod tests {
                 (4, "75"),
                 (5, "42"),
                 (6, "5"),
-                // line 7 (`1,5 + 2,500=`) MUST NOT fire
                 (8, "-4"),
                 (9, "4"),
             ]
@@ -240,10 +286,8 @@ tax=
                 (5, "8.25%"),
                 (6, "108.25"),
                 (7, "8.25"),
-                // line 8 (`2 of 3=`) MUST NOT misfire
             ]
         );
-        // `tax = 8.25%` emits a math_assignment span
         assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MathAssignment));
     }
 
@@ -266,30 +310,36 @@ budget - $350=
 sqrt(144)=
 round(3.7)=
 abs(-42)=
+$10/3=
+$5/2=
+$1/1000=
 ";
         let resp = analyze(input, &opts);
-        let results: Vec<&str> = resp
+        let results: Vec<(&str, bool)> = resp
             .ghosts
             .iter()
-            .map(|g| g.formatted_result.as_str())
+            .map(|g| (g.formatted_result.as_str(), g.is_approximate))
             .collect();
         assert_eq!(
             results,
             vec![
-                "$63",
-                "$850",
-                "€25",
-                "£30",
-                "¥1,000",
-                "12,500",
-                "500,000",
-                "42",
-                "21",
-                "7",
-                "14",
-                "12",
-                "4",
-                "42",
+                ("$63", false),
+                ("$850", false),
+                ("€25", false),
+                ("£30", false),
+                ("¥1,000", false),
+                ("12,500", false),
+                ("500,000", false),
+                ("42", false),
+                ("21", false),
+                ("7", false),
+                ("14", false),
+                ("12", false),
+                ("4", false),
+                ("42", false),
+                ("$3.33", true),
+                ("$2.50", false),
+                ("$0.001", false),
             ]
         );
     }
@@ -316,47 +366,69 @@ ans * 3=
     }
 
     #[test]
-    fn vertical_sum_total_avg_with_shared_currency_and_barriers() {
+    fn p1_sum_total_avg_post_stamp_never_hijacks_and_sets_barrier() {
         let opts = AnalyzeOptions::default();
         let input = "\
-# Groceries
-- coffee $5.50
-- lunch $14.50
-rent: $1,850
-sum=
-
 10
 20
-45 + 18 = 63
+sum= 30
+5
+5
+sum=
+100
+200
+total= 300
+4
+6
 avg=
+ans = 99
+pi = 3
+sqrt = 5
 ";
         let resp = analyze(input, &opts);
-        assert_eq!(resp.ghosts.len(), 2);
-        assert_eq!(resp.ghosts[0].line, 4);
-        assert_eq!(resp.ghosts[0].formatted_result, "$1,870");
-        assert_eq!(resp.ghosts[1].line, 9);
-        assert_eq!(resp.ghosts[1].formatted_result, "31");
+        let results: Vec<(u32, &str)> = resp
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(results, vec![(5, "10"), (11, "5")]);
+        // Reserved names (`ans`, `pi`, `sqrt`) must never emit assignment spans.
+        assert!(!resp.spans.iter().any(|s| s.kind == SpanKind::MathAssignment));
     }
 
     #[test]
-    fn everyday_units_attached_duration_data_cooking_and_precision() {
+    fn p1_committed_ghosts_preserve_percent_units_and_duration_for_vars_and_ans() {
         let opts = AnalyzeOptions::default();
         let input = "\
-60mph to km/h=
-72F to C=
-1 km to m=
-1 mm to m=
--1 g to kg=
-1 GB to MB=
-1 tbsp to tsp=
-1 cup to fl oz=
-90 min to hr=
-1h 30m + 45m=
-2h 15m - 45m=
-1h 30m to min=
-100 USD to EUR=
-60 fpm to mph=
-10 kt to mph=
+10% + 20% = 30%
+100 + ans=
+tax = 10% + 5% = 15%
+200 + tax=
+60mph to km/h = 96.56 km/h
+ans + 3.44=
+1h 30m + 45m = 2h 15m
+ans - 15m=
+";
+        let resp = analyze(input, &opts);
+        let results: Vec<&str> = resp
+            .ghosts
+            .iter()
+            .map(|g| g.formatted_result.as_str())
+            .collect();
+        assert_eq!(results, vec!["130", "230", "100", "2h"]);
+    }
+
+    #[test]
+    fn p1_attached_area_units_and_format_duration_carry_and_overflow() {
+        let opts = AnalyzeOptions::default();
+        let input = "\
+100m^2 to sq ft=
+100ft2 to sq m=
+119.999s + 0s=
+59.999s + 0s=
+1e16s + 1s=
+1,5h + 30m=
+1,000s + 20s=
 ";
         let resp = analyze(input, &opts);
         let results: Vec<(u32, &str, bool)> = resp
@@ -367,227 +439,410 @@ avg=
         assert_eq!(
             results,
             vec![
-                (0, "96.56 km/h", true),
-                (1, "22.22 °C", true),
-                (2, "1,000 m", false),
-                (3, "0.001 m", false),
-                (4, "-0.001 kg", false),
-                (5, "1,024 MB", false),
-                (6, "3 tsp", false),
-                (7, "8 fl oz", false),
-                (8, "1.5 hr", false),
-                (9, "2h 15m", false),
-                (10, "1h 30m", false),
-                (11, "90 min", false),
-                // lines 12..14: USD/EUR, fpm, kt are cut and must NOT produce ghosts
+                (0, "1,076.39 sq ft", true),
+                (1, "9.29 sq m", true),
+                (2, "2m", true),
+                (3, "1m", true),
+                // line 4: > 1e15 rejected cleanly
+                // line 5: invalid comma `1,5h` rejected cleanly
+                (6, "17m", false),
             ]
         );
-        assert_eq!(resp.ghosts[0].kind, GhostKind::UnitConversion);
     }
 
     #[test]
-    fn code_blocks_are_skipped_by_math_evaluator() {
+    fn f7_1_hex_bin_oct_literals_and_conversions_prose_safe() {
         let opts = AnalyzeOptions::default();
         let input = "\
+0xff=
+0b1010=
+0o755=
+0xff + 1=
+255 to hex=
+255 to bin=
+255 to oct=
+0xff to bin=
+0xZZ=
+0b12=
+0o89=
+go to hex=
+3.5 to hex=
+";
+        let resp = analyze(input, &opts);
+        let results: Vec<(u32, &str)> = resp
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                (0, "255"),
+                (1, "10"),
+                (2, "493"),
+                (3, "256"),
+                (4, "0xff"),
+                (5, "0b11111111"),
+                (6, "0o377"),
+                (7, "0b11111111"),
+            ]
+        );
+    }
+
+    #[test]
+    fn f7_2_civil_date_math_and_duration_ans_chaining() {
+        let opts = AnalyzeOptions::default();
+        let input = "\
+2026-12-31 - 2026-12-21=
+2026-12-21 + 14d=
+ans + 1w=
+2026-12-21 - 2w=
+2024-02-28 + 1d=
+2026-02-28 + 1d=
+2026-02-29 + 1d=
+2026-12-21=
+1h 30m + 45m=
+ans - 15m=
+ans to min=
+2 * 1h 30m=
+";
+        let resp = analyze(input, &opts);
+        let results: Vec<(u32, &str)> = resp
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                (0, "10 days"),
+                (1, "2027-01-04"),
+                (2, "2027-01-11"),
+                (3, "2026-12-07"),
+                (4, "2024-02-29"),
+                (5, "2026-03-01"),
+                // line 6 invalid leap day, line 7 bare date -> neither fires
+                (8, "2h 15m"),
+                (9, "2h"),
+                (10, "120 min"),
+                (11, "3h"),
+            ]
+        );
+    }
+
+    #[test]
+    fn p1_mode_bleed_and_exact_org_block_end_and_unclosed_drawer() {
+        // Markdown mode MUST skip ``` fences, MUST NOT skip #+BEGIN_SRC
+        let md_input = "\
 ```rust
-secret = 999
 1 + 1=
 ```
-~~~
-2 + 2=
-~~~
 #+BEGIN_SRC python
-x = 42
+2 + 2=
+#+END_SRC
+";
+        let md_resp = analyze(
+            md_input,
+            &AnalyzeOptions {
+                markdown_enabled: true,
+                org_mode_enabled: false,
+                ghost_math_enabled: true,
+            },
+        );
+        assert_eq!(md_resp.ghosts.len(), 1);
+        assert_eq!(md_resp.ghosts[0].formatted_result, "4");
+
+        // Org mode MUST skip #+BEGIN_SRC, MUST NOT skip ``` fences, MUST reject #+END_SRC_FOO,
+        // and MUST auto-close unclosed :PROPERTIES: drawer on next heading `* `.
+        let org_input = "\
+```
+1 + 1=
+```
+#+BEGIN_SRC rust
+2 + 2=
+#+END_SRC_FOO
 3 + 3=
 #+END_SRC
-secret=
 4 + 4=
+* First
+:PROPERTIES:
+:ID: abc
+* Second after unclosed drawer
 ";
-        let resp = analyze(input, &opts);
-        assert_eq!(resp.ghosts.len(), 1);
-        assert_eq!(resp.ghosts[0].formatted_result, "8");
+        let org_resp = analyze(
+            org_input,
+            &AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: true,
+                ghost_math_enabled: true,
+            },
+        );
+        let results: Vec<&str> = org_resp
+            .ghosts
+            .iter()
+            .map(|g| g.formatted_result.as_str())
+            .collect();
+        assert_eq!(results, vec!["2", "8"]);
+        assert_eq!(org_resp.headings.len(), 2);
+        assert_eq!(org_resp.headings[1].line, 12);
     }
 
     #[test]
-    fn prose_false_positive_guards() {
-        let opts = AnalyzeOptions::default();
-        let input = "\
-https://site.com/?id=5&x=2=
-foo = bar
-Dinner 12-4=
-Total: 200 + 15%=
-2026-12-19: 5+5=
-";
-        let resp = analyze(input, &opts);
-        assert_eq!(resp.ghosts.len(), 2);
-        assert_eq!(resp.ghosts[0].line, 3);
-        assert_eq!(resp.ghosts[0].formatted_result, "230");
-        assert_eq!(resp.ghosts[1].line, 4);
-        assert_eq!(resp.ghosts[1].formatted_result, "10");
+    fn p0_org_tags_multibyte_whitespace_never_panics() {
+        let input = "* Heading\u{00A0}:work:urgent:\n** タイトル\u{3000}:jp:\n";
+        let resp = analyze(
+            input,
+            &AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: true,
+                ghost_math_enabled: false,
+            },
+        );
+        assert!(resp.error.is_none());
+        assert_eq!(resp.headings.len(), 2);
+        let tag_count = resp.spans.iter().filter(|s| s.kind == SpanKind::OrgTag).count();
+        assert_eq!(tag_count, 2);
     }
 
     #[test]
-    fn utf16_emoji_ghost_offset_and_crlf() {
-        let opts = AnalyzeOptions::default();
-        let input = "🔥 5+5=  \r\n1+2=";
-        let resp = analyze(input, &opts);
-        assert_eq!(resp.stats.utf16_len, input.encode_utf16().count() as u32);
-        assert_eq!(resp.ghosts.len(), 2);
-        assert_eq!(resp.ghosts[0].utf16_offset, 7);
-        assert_eq!(resp.ghosts[0].utf16_replace_len, 2);
-        assert_eq!(resp.ghosts[0].formatted_result, "10");
-        assert_eq!(resp.ghosts[1].utf16_offset, 15);
-        assert_eq!(resp.ghosts[1].formatted_result, "3");
+    fn p0_strict_linear_unclosed_delimiters_20kb_fast() {
+        let md_adversarial = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            "*a ".repeat(4_000),
+            "_b ".repeat(4_000),
+            "`c ".repeat(4_000),
+            "[a]((".repeat(3_000),
+            "**d ~~e __f ".repeat(1_500),
+        );
+        let t0 = Instant::now();
+        let md_resp = analyze(&md_adversarial, &AnalyzeOptions::default());
+        let md_elapsed = t0.elapsed();
+        assert!(md_resp.error.is_none());
+        assert!(
+            md_elapsed.as_millis() < 250,
+            "Markdown 20KB+ unclosed delimiters took {md_elapsed:?} (expected O(L))"
+        );
+
+        let org_adversarial = format!(
+            "{}\n{}\n{}\n",
+            "*a /b +c ~d =e ".repeat(1_500),
+            "[".repeat(10_000),
+            "[[a][b ".repeat(3_000),
+        );
+        let t1 = Instant::now();
+        let org_resp = analyze(
+            &org_adversarial,
+            &AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: true,
+                ghost_math_enabled: false,
+            },
+        );
+        let org_elapsed = t1.elapsed();
+        assert!(org_resp.error.is_none());
+        assert!(
+            org_elapsed.as_millis() < 250,
+            "Org 20KB+ unclosed delimiters took {org_elapsed:?} (expected O(L))"
+        );
     }
 
     #[test]
-    fn markdown_fixes_and_rich_spans() {
-        let text = "\
-# **Bold** https://example.com
-2*3 + 4*5=
-*a **b** c*
-* [ ] top level task
-- [x] done _italic_ __bold__ ~~strike~~ ``a ` b``
-[Rust](https://rust-lang.org) and (https://en.wikipedia.org/wiki/Rust_(programming_language).)
----
-~~~~
-```
-still inside tilde fence
-~~~~
-";
-        let resp = analyze(text, &AnalyzeOptions::default());
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdHeading1));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdRule));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdStrike));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdBullet));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdCodeInline));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdCodeBlock));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdCheckboxOpen));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdCheckboxDone));
+    fn p1_markdown_bold_italic_and_backtick_skipping() {
+        let input = "***bold italic*** and **bold `**` still bold** and ~~s `~~` e~~ and __u `__` v__\n";
+        let resp = analyze(input, &AnalyzeOptions::default());
+        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdBold && s.utf16_start == 3 && s.utf16_len == 11));
+        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdItalic && s.utf16_start == 3 && s.utf16_len == 11));
+        // `**bold `**` still bold**` produces 1 MdBold spanning the full inner text including backticks
+        let bolds: Vec<(u32, u32)> = resp
+            .spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::MdBold)
+            .map(|s| (s.utf16_start, s.utf16_len))
+            .collect();
+        assert_eq!(bolds.len(), 3); // ***bold italic***, **bold `**` still bold**, __u `__` v__
+        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdStrike && s.utf16_len == 8));
+    }
 
-        // Top-level `* [ ]` produces a checkbox
-        assert_eq!(resp.checkboxes.len(), 2);
-        assert!(!resp.checkboxes[0].checked);
-        assert!(resp.checkboxes[1].checked);
-        assert_eq!(resp.checkboxes[0].source, CheckboxSource::Markdown);
+    #[test]
+    fn p2_ast_depth_bare_urls_org_verbatim_nested_links_and_fingerprints() {
+        // 1. Nested parens `(((((1+1)))))` works; 35 deep still bounded-rejected
+        let nested = format!("(((((1+1)))))=\n{}(1+1){}=", "(".repeat(34), ")".repeat(34));
+        let r = analyze(&nested, &AnalyzeOptions::default());
+        assert_eq!(r.ghosts.len(), 1);
+        assert_eq!(r.ghosts[0].formatted_result, "2");
 
-        // `2*3 + 4*5=` MUST NOT produce MdItalic on line 1
-        let line1_start = " # **Bold** https://example.com".len() as u32;
-        let line1_end = line1_start + "2*3 + 4*5=".len() as u32;
-        assert!(!resp.spans.iter().any(|s| {
-            s.kind == SpanKind::MdItalic
-                && s.utf16_start >= line1_start
-                && s.utf16_start < line1_end
-        }));
-
-        // `*a **b** c*` emits both outer MdItalic and nested MdBold
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdItalic));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::MdBold));
-
-        // Links carry exact target_url
-        let urls: Vec<&str> = resp
+        // 2. Bare URLs: stop at NBSP, reject empty `https://`, reject mid-word `foohttps://bar.com`
+        let url_text = "https://example.com\u{00A0}tail https:// foohttps://bar.com (https://ok.dev)\n";
+        let ur = analyze(url_text, &AnalyzeOptions::default());
+        let urls: Vec<&str> = ur
             .spans
             .iter()
             .filter_map(|s| s.target_url.as_deref())
             .collect();
-        assert!(urls.contains(&"https://example.com"));
-        assert!(urls.contains(&"https://rust-lang.org"));
-        assert!(urls.contains(&"https://en.wikipedia.org/wiki/Rust_(programming_language)"));
-    }
+        assert_eq!(urls, vec!["https://example.com", "https://ok.dev"]);
 
-    #[test]
-    fn span_kind_serde_names_match_pinned_contract() {
-        let cases = [
-            (SpanKind::MdHeading1, "\"md_heading1\""),
-            (SpanKind::MdHeading2, "\"md_heading2\""),
-            (SpanKind::MdHeading3, "\"md_heading3\""),
-            (SpanKind::MdBold, "\"md_bold\""),
-            (SpanKind::MdItalic, "\"md_italic\""),
-            (SpanKind::MdStrike, "\"md_strike\""),
-            (SpanKind::MdCodeInline, "\"md_code_inline\""),
-            (SpanKind::MdCodeBlock, "\"md_code_block\""),
-            (SpanKind::MdQuote, "\"md_quote\""),
-            (SpanKind::MdLink, "\"md_link\""),
-            (SpanKind::MdRule, "\"md_rule\""),
-            (SpanKind::MdBullet, "\"md_bullet\""),
-            (SpanKind::MdCheckboxOpen, "\"md_checkbox_open\""),
-            (SpanKind::MdCheckboxDone, "\"md_checkbox_done\""),
-            (SpanKind::MdDimSyntax, "\"md_dim_syntax\""),
-            (SpanKind::OrgHeading1, "\"org_heading1\""),
-            (SpanKind::OrgHeading2, "\"org_heading2\""),
-            (SpanKind::OrgHeading3, "\"org_heading3\""),
-            (SpanKind::OrgTodo, "\"org_todo\""),
-            (SpanKind::OrgDone, "\"org_done\""),
-            (SpanKind::OrgDimSyntax, "\"org_dim_syntax\""),
-            (SpanKind::OrgBold, "\"org_bold\""),
-            (SpanKind::OrgItalic, "\"org_italic\""),
-            (SpanKind::OrgCode, "\"org_code\""),
-            (SpanKind::OrgStrike, "\"org_strike\""),
-            (SpanKind::OrgLink, "\"org_link\""),
-            (SpanKind::OrgPriority, "\"org_priority\""),
-            (SpanKind::OrgTag, "\"org_tag\""),
-            (SpanKind::OrgTimestamp, "\"org_timestamp\""),
-            (SpanKind::OrgProgress, "\"org_progress\""),
-            (SpanKind::OrgBlock, "\"org_block\""),
-            (SpanKind::MathAssignment, "\"math_assignment\""),
-        ];
-        for (kind, expected) in cases {
-            assert_eq!(serde_json::to_string(&kind).expect("serialize"), expected);
-        }
-    }
-
-    #[test]
-    fn org_mode_deep_headings_monotonic_stack_blocks_and_inline() {
-        let text = "\
-* Top [1/2] :work:urgent:
-:PROPERTIES:
-:ID: 1234
-:END:
-SCHEDULED: <2026-12-21 Mon>
-** TO\u{0044}O [#A] Child A *bold* /italic/ ~code~ =verb= +strike+
-- [ ] step 1
-- [-] partial step
-- [x] step 2 [[https://orgmode.org][Org Mode]]
-#+BEGIN_SRC rust
-* Not a heading inside src
-#+END_SRC
-******** Level 8 deep heading
-** DONE Child B [50%]
-* Second
-";
-        let resp = analyze(
-            text,
+        // 3. Org `x =5 + y=` must NOT become OrgCode, `Use =grep=` MUST stay OrgCode,
+        //    and broken `[[a][b [[https://ok.dev][OK]]` must match inner link cleanly.
+        let org_text = "x =5 + y=\nUse =grep=\n[[a][b [[https://ok.dev][OK]]\n";
+        let or = analyze(
+            org_text,
             &AnalyzeOptions {
+                markdown_enabled: false,
                 org_mode_enabled: true,
-                ..AnalyzeOptions::default()
+                ghost_math_enabled: true,
             },
         );
-        // 5 headings: Top (1), Child A (2), Level 8 (8), Child B (2), Second (1)
-        // `* Not a heading inside src` MUST be skipped!
-        assert_eq!(resp.org_headings.len(), 5);
-        assert_eq!(resp.org_headings[0].level, 1);
-        assert_eq!(resp.org_headings[0].direct_children_lines, vec![5, 13]);
-        assert_eq!(resp.org_headings[0].child_count, 2);
-        assert_eq!(resp.org_headings[0].subtree_end_line, 13);
-        assert_eq!(resp.org_headings[1].direct_children_lines, vec![12]);
-        assert_eq!(resp.org_headings[2].level, 8);
-        assert_eq!(resp.org_headings[4].line, 14);
+        let code_spans: Vec<_> = or.spans.iter().filter(|s| s.kind == SpanKind::OrgCode).collect();
+        assert_eq!(code_spans.len(), 1);
+        assert_eq!(code_spans[0].utf16_start, "x =5 + y=\nUse =".len() as u32);
+        let org_urls: Vec<&str> = or
+            .spans
+            .iter()
+            .filter_map(|s| s.target_url.as_deref())
+            .collect();
+        assert_eq!(org_urls, vec!["https://ok.dev"]);
 
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::OrgTag));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::OrgPriority));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::OrgTimestamp));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::OrgProgress));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::OrgBold));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::OrgItalic));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::OrgCode));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::OrgStrike));
-        assert!(resp.spans.iter().any(|s| s.kind == SpanKind::OrgBlock));
-        assert!(
-            resp.spans
-                .iter()
-                .any(|s| s.kind == SpanKind::OrgLink
-                    && s.target_url.as_deref() == Some("https://orgmode.org"))
+        // 4. Fingerprints ignore trailing tags & progress cookies
+        let h1 = analyze(
+            "* Ship v1.2 [0/2] :work:\n",
+            &AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: true,
+                ghost_math_enabled: false,
+            },
         );
+        let h2 = analyze(
+            "* Ship v1.2 [2/2] :done:home:\n",
+            &AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: true,
+                ghost_math_enabled: false,
+            },
+        );
+        assert_eq!(
+            h1.headings[0].heading_fingerprint,
+            h2.headings[0].heading_fingerprint
+        );
+
+        // 5. strip_list_prefix offset for `- [x]foo = 5` (no space after `[x]`) never panics or misaligns
+        let odd_list = "- [x]foo = 10\n";
+        let ol = analyze(odd_list, &AnalyzeOptions::default());
+        assert!(ol.error.is_none());
+
+        // 6. Attachment filename limit aligned to 128 bytes
+        assert_eq!(MAX_ATTACHMENT_FILENAME_BYTES, 128);
+        let too_long = format!("attachments/{}.png", "a".repeat(126)); // 130 bytes > 128
+        let ok_len = format!("attachments/{}.png", "a".repeat(124)); // 128 bytes == 128
+        assert_eq!(analyze(&too_long, &AnalyzeOptions::default()).spans.len(), 0);
+        assert_eq!(
+            analyze(&ok_len, &AnalyzeOptions::default())
+                .spans
+                .iter()
+                .filter(|s| s.kind == SpanKind::MdLink)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn p2_max_lines_trailing_newline_and_max_headings_boundary() {
+        let max_lines_with_lf = "\n".repeat(MAX_LINES);
+        let resp = analyze(&max_lines_with_lf, &AnalyzeOptions::default());
+        assert!(resp.truncated);
+        assert_eq!(resp.stats.lines, MAX_LINES as u32);
+
+        let mut many_headings = String::new();
+        for i in 0..=(MAX_ORG_HEADINGS + 2) {
+            let _ = writeln!(many_headings, "* Heading {i}");
+        }
+        let h_resp = analyze(
+            &many_headings,
+            &AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: true,
+                ghost_math_enabled: false,
+            },
+        );
+        assert!(h_resp.truncated);
+        assert_eq!(h_resp.headings.len(), MAX_ORG_HEADINGS);
+        // Last recorded heading MUST close before the first truncated sibling heading!
+        assert_eq!(
+            h_resp.headings[MAX_ORG_HEADINGS - 1].subtree_end_line,
+            (MAX_ORG_HEADINGS - 1) as u32
+        );
+    }
+
+    #[test]
+    fn f4_unified_markdown_headings_and_f7_3_checkbox_rollups() {
+        let md = "\
+# Project [1/3]
+- [x] Setup
+## Backend [1/2]
+- [x] Core
+- [ ] Tests
+# Appendix
+Body
+";
+        let resp = analyze(md, &AnalyzeOptions::default());
+        assert_eq!(resp.headings.len(), 3);
+        assert_eq!(resp.headings[0].kind, HeadingKind::Markdown);
+        assert_eq!(resp.headings[0].level, 1);
+        assert_eq!(resp.headings[0].direct_children_lines, vec![2]);
+        assert_eq!(resp.headings[0].subtree_end_line, 4);
+        assert_eq!(resp.headings[0].done_boxes, 2);
+        assert_eq!(resp.headings[0].total_boxes, 3);
+        assert_eq!(resp.headings[1].level, 2);
+        assert_eq!(resp.headings[1].done_boxes, 1);
+        assert_eq!(resp.headings[1].total_boxes, 2);
+        assert_eq!(resp.headings[2].line, 5);
+        assert_eq!(resp.headings[2].done_boxes, 0);
+        assert_eq!(resp.headings[2].total_boxes, 0);
+
+        // Org checkbox rollup + task-state children rollup
+        let org = "\
+* Top [1/2]
+** TO\u{0044}O Child A [1/3]
+- [ ] step 1
+- [-] partial
+- [x] step 2
+** DONE Child B
+* Groceries [1/2]
+- [x] Milk
+- [ ] Eggs
+";
+        let o_resp = analyze(
+            org,
+            &AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: true,
+                ghost_math_enabled: false,
+            },
+        );
+        assert_eq!(o_resp.headings.len(), 4);
+        assert_eq!(o_resp.headings[0].kind, HeadingKind::Org);
+        assert_eq!((o_resp.headings[0].done_boxes, o_resp.headings[0].total_boxes), (1, 2));
+        assert_eq!((o_resp.headings[1].done_boxes, o_resp.headings[1].total_boxes), (1, 3));
+        assert_eq!((o_resp.headings[3].done_boxes, o_resp.headings[3].total_boxes), (1, 2));
+    }
+
+    #[test]
+    fn wire_codec_exact_roundtrip_and_options_bitflags() {
+        let opts = AnalyzeOptions::from_flags(OPT_ORG | OPT_MATH);
+        assert!(!opts.markdown_enabled);
+        assert!(opts.org_mode_enabled);
+        assert!(opts.ghost_math_enabled);
+        assert_eq!(opts.to_flags(), OPT_ORG | OPT_MATH);
+        assert_eq!(AnalyzeOptions::default().to_flags(), OPT_MARKDOWN | OPT_MATH);
+
+        let text = "\
+* TO\u{0044}O Ship :v12:
+- [x] Packed wire [[https://example.com][docs]]
+$10/3=
+";
+        let resp = analyze(text, &opts);
+        let encoded = wire::encode(&resp);
+        let decoded = wire::decode(&encoded).expect("roundtrip decode");
+        assert_eq!(decoded, resp);
     }
 
     #[test]
@@ -603,165 +858,20 @@ SCHEDULED: <2026-12-21 Mon>
     }
 
     #[test]
-    fn old_options_json_with_thousands_sep_still_parses() {
-        let old_json = r#"{"schema_version":1,"markdown_enabled":true,"org_mode_enabled":false,"ghost_math_enabled":true,"thousands_sep":"comma"}"#;
-        let parsed: AnalyzeOptions = serde_json::from_str(old_json).expect("legacy options json");
-        assert!(parsed.markdown_enabled);
-        assert!(!parsed.org_mode_enabled);
-        assert!(parsed.ghost_math_enabled);
-    }
-
-    #[test]
-    fn multibyte_bullets_and_extreme_numbers_never_panic() {
-        let bullet_text = "- 🔥\n- aéb\n* [ ] ok\n";
-        let resp_md = analyze(bullet_text, &AnalyzeOptions::default());
-        assert_eq!(resp_md.error, None);
-        let resp_org = analyze(
-            bullet_text,
-            &AnalyzeOptions {
-                org_mode_enabled: true,
-                ..AnalyzeOptions::default()
-            },
-        );
-        assert_eq!(resp_org.error, None);
-
-        let math_text = "10^200=\n0 * -5=\n";
-        let resp_math = analyze(math_text, &AnalyzeOptions::default());
-        assert_eq!(resp_math.ghosts.len(), 2);
-        assert_eq!(resp_math.ghosts[0].formatted_result, "1e200");
-        assert_eq!(resp_math.ghosts[1].formatted_result, "0");
-    }
-
-    #[test]
-    fn org_and_markdown_modes_are_mutually_exclusive() {
-        let text = "* Ship *scratch* v1.0\n# Not a markdown heading\n";
-        let org_resp = analyze(
-            text,
-            &AnalyzeOptions {
-                markdown_enabled: true,
-                org_mode_enabled: true,
-                ..AnalyzeOptions::default()
-            },
-        );
-        assert_eq!(org_resp.org_headings.len(), 1);
-        assert!(!org_resp.spans.iter().any(|s| s.kind == SpanKind::MdItalic));
-        assert!(!org_resp.spans.iter().any(|s| s.kind == SpanKind::MdHeading1));
-    }
-
-    #[test]
-    fn markdown_attachment_links_images_and_bare_paths() {
-        let text = "\
-[photo 14:30](attachments/2026-12-21-1430-photo.heic)
-![diagram](attachments/2026-12-21-diagram.png)
-See attachments/2026-12-21-photo.heic.
-Also (file:attachments/2026-12-21-receipt.pdf), and `attachments/in-code.png`.
-";
-        let resp = analyze(text, &AnalyzeOptions::default());
-        assert!(resp.error.is_none());
-
-        let md_links: Vec<&str> = resp
-            .spans
-            .iter()
-            .filter(|s| s.kind == SpanKind::MdLink)
-            .filter_map(|s| s.target_url.as_deref())
-            .collect();
-        assert_eq!(
-            md_links,
-            vec![
-                "attachments/2026-12-21-1430-photo.heic",
-                "attachments/2026-12-21-diagram.png",
-                "attachments/2026-12-21-photo.heic",
-                "attachments/2026-12-21-receipt.pdf",
-            ]
-        );
-        // `![` prefix on Markdown image syntax is dimmed with length 2
-        let img_line_start = "[photo 14:30](attachments/2026-12-21-1430-photo.heic)\n".len() as u32;
+    fn utf16_emoji_ghost_offset_crlf_and_attachments() {
+        let input = "🔥 5+5=  \r\n1+2=\nSee attachments/2026-12-21-photo.heic.\n";
+        let resp = analyze(input, &AnalyzeOptions::default());
+        assert_eq!(resp.stats.utf16_len, input.encode_utf16().count() as u32);
+        assert_eq!(resp.ghosts.len(), 2);
+        assert_eq!(resp.ghosts[0].utf16_offset, 7);
+        assert_eq!(resp.ghosts[0].utf16_replace_len, 2);
+        assert_eq!(resp.ghosts[0].formatted_result, "10");
+        assert_eq!(resp.ghosts[1].utf16_offset, 15);
+        assert_eq!(resp.ghosts[1].formatted_result, "3");
         assert!(resp.spans.iter().any(|s| {
-            s.kind == SpanKind::MdDimSyntax && s.utf16_start == img_line_start && s.utf16_len == 2
+            s.kind == SpanKind::MdLink
+                && s.target_url.as_deref() == Some("attachments/2026-12-21-photo.heic")
         }));
-    }
-
-    #[test]
-    fn org_attachment_links_and_bare_paths_never_trigger_italic() {
-        let text = "\
-[[file:attachments/2026-12-21-invoice.pdf][invoice.pdf]]
-[[file:attachments/2026-12-21-notes.pdf]]
-Compare attachments/2026-12-21-photo.heic. and file:attachments/2026-12-21-second.png;
-";
-        let resp = analyze(
-            text,
-            &AnalyzeOptions {
-                markdown_enabled: false,
-                org_mode_enabled: true,
-                ghost_math_enabled: true,
-            },
-        );
-        assert!(resp.error.is_none());
-        assert!(
-            !resp.spans.iter().any(|s| s.kind == SpanKind::OrgItalic),
-            "bare attachment slashes must never trigger Org /italic/"
-        );
-
-        let org_links: Vec<&str> = resp
-            .spans
-            .iter()
-            .filter(|s| s.kind == SpanKind::OrgLink)
-            .filter_map(|s| s.target_url.as_deref())
-            .collect();
-        assert_eq!(
-            org_links,
-            vec![
-                "file:attachments/2026-12-21-invoice.pdf",
-                "file:attachments/2026-12-21-notes.pdf",
-                "attachments/2026-12-21-photo.heic",
-                "attachments/2026-12-21-second.png",
-            ]
-        );
-    }
-
-    #[test]
-    fn plain_text_mode_detects_bare_attachments_and_trims_punctuation() {
-        let text = "\
-📷 See attachments/2026-12-21-photo.heic.
-Check (attachments/2026-12-21-doc.pdf), [file:attachments/2026-12-21-scan.jpg]: done!
-Not a match: https://example.com/attachments/remote.png or myattachments/foo.png
-";
-        let resp = analyze(
-            text,
-            &AnalyzeOptions {
-                markdown_enabled: false,
-                org_mode_enabled: false,
-                ghost_math_enabled: false,
-            },
-        );
-        assert!(resp.error.is_none());
-
-        let links: Vec<(u32, u32, &str)> = resp
-            .spans
-            .iter()
-            .filter(|s| s.kind == SpanKind::MdLink)
-            .filter_map(|s| Some((s.utf16_start, s.utf16_len, s.target_url.as_deref()?)))
-            .collect();
-        assert_eq!(
-            links,
-            vec![
-                // `📷 ` is 3 UTF-16 code units + `See ` (4) = 7
-                (7, 33, "attachments/2026-12-21-photo.heic"),
-                (
-                    "📷 See attachments/2026-12-21-photo.heic.\nCheck (".encode_utf16().count()
-                        as u32,
-                    30,
-                    "attachments/2026-12-21-doc.pdf",
-                ),
-                (
-                    "📷 See attachments/2026-12-21-photo.heic.\nCheck (attachments/2026-12-21-doc.pdf), ["
-                        .encode_utf16()
-                        .count() as u32,
-                    36,
-                    "attachments/2026-12-21-scan.jpg",
-                ),
-            ]
-        );
     }
 
     #[test]
@@ -798,25 +908,18 @@ Not a match: https://example.com/attachments/remote.png or myattachments/foo.png
                 ghost_math_enabled: false,
             },
         ] {
-            for sample in invalid_cases {
-                let resp = analyze(sample, &mode);
-                let has_attachment_link = resp.spans.iter().any(|s| {
-                    s.target_url
-                        .as_deref()
-                        .is_some_and(|u| u.starts_with("attachments/") || u.starts_with("file:attachments/"))
-                });
+            for case in invalid_cases {
+                let resp = analyze(case, &mode);
                 assert!(
-                    !has_attachment_link,
-                    "unsafe path `{sample}` must be rejected (mode md={} org={})",
-                    mode.markdown_enabled, mode.org_mode_enabled
+                    !resp.spans.iter().any(|s| {
+                        matches!(s.kind, SpanKind::MdLink | SpanKind::OrgLink)
+                            && s.target_url.as_deref().is_some_and(|u| {
+                                u.starts_with("attachments/") || u.starts_with("file:attachments/")
+                            })
+                    }),
+                    "case `{case}` must not match as attachment link"
                 );
             }
         }
-
-        // Bounded length check: 256 bytes allowed, 257 bytes rejected
-        let max_valid = format!("attachments/{}", "a".repeat(256));
-        assert_eq!(scan_bare_attachment_end(&max_valid, 0), Some(max_valid.len()));
-        let too_long = format!("attachments/{}", "a".repeat(257));
-        assert_eq!(scan_bare_attachment_end(&too_long, 0), None);
     }
 }

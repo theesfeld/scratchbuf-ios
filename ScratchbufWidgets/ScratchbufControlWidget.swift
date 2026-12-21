@@ -7,7 +7,7 @@ import WidgetKit
 
 /// iOS 26 Control Center, Lock Screen, and Action Button control for instant `*scratch*` open.
 struct ScratchbufControlWidget: ControlWidget {
-    static let kind = "com.theesfeld.scratchbuf.control.open"
+    static let kind = ScratchbufBranding.controlWidgetKind
 
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind) {

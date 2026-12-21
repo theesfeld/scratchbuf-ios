@@ -1,54 +1,63 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
+import PhotosUI
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
-import QuickLook
-import PhotosUI
 #if canImport(UIKit)
 import UIKit
 #endif
 
-/// Minimal, zero-tab root view for `*scratch*` on iPhone & iPadOS 26.
+/// Minimal, zero-tab root view for `*scratch*` on iPhone & iPadOS 26+.
+///
+/// Performance contract: `body` never reads `store.bufferText` or `store.analysis`
+/// directly — all chrome state flows through cheap edge properties on `ScratchbufStore`
+/// isolated inside `TopChromeBar` and `ToastBannerView`.
 public struct ScratchbufRootView: View {
     @Bindable var store: ScratchbufStore
     @Bindable var preferences: ScratchbufPreferences
     let haptics: HapticsEngine
+    var importTriggerID: Int = 0
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var showSettingsSheet = false
-    @State private var showArchivesSheet = false
+    @State private var activeSheet: ActiveRootSheet?
+    @State private var queuedSheet: ActiveRootSheet?
     @State private var showFileImporter = false
     @State private var activeFileImporter: ActiveFileImporterKind = .importText
-    @State private var pendingSettingsFileImporter: ActiveFileImporterKind?
+    @State private var pendingFileImporterKind: ActiveFileImporterKind?
+    @State private var shouldReopenSettingsOnLinkCancel = false
     @State private var showPhotosPicker = false
-    @State private var showDocumentScanner = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showFileExporter = false
     @State private var exportFormat: ScratchbufExportFormat = .md
     @State private var exportDocument = ScratchbufExportDocument(content: "")
+    @State private var presentedQuickLookURL: URL?
+    @State private var pendingQuickLookURL: URL?
+    @State private var stagingStatusMessage: String?
+    @State private var showImportConfirmation = false
+
+    public init(
+        store: ScratchbufStore,
+        preferences: ScratchbufPreferences,
+        haptics: HapticsEngine,
+        importTriggerID: Int = 0
+    ) {
+        self.store = store
+        self.preferences = preferences
+        self.haptics = haptics
+        self.importTriggerID = importTriggerID
+    }
 
     private var palette: ScratchbufPalette {
-        ScratchbufPalette.resolve(
-            theme: preferences.themeID,
+        preferences.resolvedPalette(
             colorScheme: systemColorScheme,
-            contrast: systemContrast,
-            oledBlack: preferences.oledBlack
+            contrast: systemContrast
         )
-    }
-
-    private var isAnyOrgHeadingExpanded: Bool {
-        store.analysis.orgHeadings.contains {
-            $0.subtreeUtf16Len > 0 && store.foldVisibility(for: $0) == .expanded
-        }
-    }
-
-    private var isSyncActive: Bool {
-        preferences.icloudSyncEnabled
-            && (store.syncState.status == .active || store.syncState.status == .conflictResolved)
     }
 
     public var body: some View {
@@ -67,23 +76,46 @@ public struct ScratchbufRootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             #endif
 
-            // Floating single-layer Liquid Glass chrome bar (text scrolls cleanly underneath)
+            // Floating single-layer Liquid Glass chrome bar (isolated subviews prevent editor invalidation)
             VStack(spacing: 8) {
-                topChromeBar
+                TopChromeBar(
+                    store: store,
+                    preferences: preferences,
+                    haptics: haptics,
+                    palette: palette,
+                    onOpenHeadingJumper: { presentOrQueueSheet(.headingJumper) },
+                    onOpenPhotosPicker: { showPhotosPicker = true },
+                    onOpenAttachFiles: { requestFileImporter(.attachFiles, fromSettings: false) },
+                    onOpenDocumentScanner: { presentOrQueueSheet(.documentScanner) },
+                    onShareBuffer: { presentLazyBufferShare() },
+                    onExportFile: { presentDefaultExport() },
+                    onImportFile: { requestFileImporter(.importText, fromSettings: false) },
+                    onOpenArchives: { presentOrQueueSheet(.archives) },
+                    onOpenSettings: { presentOrQueueSheet(.settings) }
+                )
 
-                if let toast = store.toast {
-                    toastOverlay(toast)
-                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                if let busyMessage = stagingStatusMessage {
+                    StagingStatusPill(message: busyMessage, palette: palette)
+                        .transition(.opacity)
                 }
+
+                ToastBannerView(
+                    store: store,
+                    preferences: preferences,
+                    haptics: haptics,
+                    palette: palette,
+                    reduceMotion: reduceMotion
+                )
             }
-            .animation(reduceMotion ? .easeInOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.86), value: store.toast?.id)
+            .animation(reduceMotion ? .easeInOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.86), value: stagingStatusMessage)
         }
         .preferredColorScheme(preferences.preferredColorScheme)
         .tint(palette.accent)
-        .onChange(of: preferences.formatMode) { _, mode in
-            if mode != .orgMode {
-                store.foldState.foldedHeadings.removeAll()
-            }
+        .onChange(of: dynamicTypeSize) { _, _ in
+            // Forces clean SwiftUI layout propagation when Dynamic Type changes live.
+        }
+        .onChange(of: preferences.formatMode) { _, _ in
+            store.foldState.foldedHeadings.removeAll()
             store.reanalyze(preferences: preferences)
             store.publishKeychainSnapshot(preferences: preferences)
         }
@@ -97,102 +129,66 @@ public struct ScratchbufRootView: View {
             store.publishKeychainSnapshot(preferences: preferences)
         }
         .onChange(of: store.settingsTriggerID) { _, _ in
-            showSettingsSheet = true
+            presentOrQueueSheet(.settings)
         }
         .onChange(of: store.archivesTriggerID) { _, _ in
-            showArchivesSheet = true
+            presentOrQueueSheet(.archives)
         }
         .onChange(of: store.exportTriggerID) { _, _ in
             presentDefaultExport()
         }
-        .sheet(
-            isPresented: $showSettingsSheet,
-            onDismiss: {
-                if let pendingKind = pendingSettingsFileImporter {
-                    pendingSettingsFileImporter = nil
-                    presentFileImporter(pendingKind)
-                }
+        .onChange(of: importTriggerID) { _, _ in
+            requestFileImporter(.importText, fromSettings: false)
+        }
+        .onChange(of: store.quickCaptureTriggerID) { _, _ in
+            queuedSheet = nil
+            pendingFileImporterKind = nil
+            pendingQuickLookURL = nil
+            activeSheet = nil
+            presentedQuickLookURL = nil
+        }
+        .onChange(of: store.pendingImportText) { _, newText in
+            // Dismiss any competing modal sheet first; `handleActiveSheetDismissed` presents
+            // the confirmation dialog cleanly after UIKit finishes dismissing the sheet.
+            guard newText != nil else {
+                showImportConfirmation = false
+                return
             }
-        ) {
-            SettingsSheet(
-                store: store,
-                preferences: preferences,
-                haptics: haptics,
-                palette: palette,
-                onLinkSyncFolder: {
-                    pendingSettingsFileImporter = .linkSyncFolder
-                    showSettingsSheet = false
-                },
-                onLinkSyncFile: {
-                    pendingSettingsFileImporter = .linkSyncFile
-                    showSettingsSheet = false
+            if activeSheet == nil {
+                showImportConfirmation = true
+            } else {
+                queuedSheet = nil
+                activeSheet = nil
+            }
+        }
+        .onChange(of: store.previewAttachmentURL) { _, newURL in
+            guard let url = newURL else {
+                pendingQuickLookURL = nil
+                if presentedQuickLookURL != nil {
+                    presentedQuickLookURL = nil
                 }
-            )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-            .presentationBackground(palette.bgCanvas)
-            .scratchbufTrailingSheet()
+                return
+            }
+            if activeSheet == nil {
+                presentedQuickLookURL = url
+            } else {
+                pendingQuickLookURL = url
+                activeSheet = nil
+            }
         }
-        .sheet(isPresented: $showArchivesSheet) {
-            ArchivesSheet(store: store, preferences: preferences, haptics: haptics, palette: palette)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-                .presentationBackground(palette.bgCanvas)
-                .scratchbufTrailingSheet()
+        .onChange(of: store.shareAttachmentURL) { _, newURL in
+            guard let url = newURL else { return }
+            presentOrQueueSheet(.shareAttachment(url))
         }
-        .quickLookPreview($store.previewAttachmentURL)
-        .onChange(of: store.previewAttachmentURL) { _, newVal in
-            if newVal == nil {
+        .sheet(item: $activeSheet, onDismiss: handleActiveSheetDismissed) { sheet in
+            sheetContent(for: sheet)
+        }
+        .quickLookPreview($presentedQuickLookURL)
+        .onChange(of: presentedQuickLookURL) { _, newVal in
+            if newVal == nil && pendingQuickLookURL == nil {
                 store.dismissAttachmentPreview()
             }
         }
-        #if canImport(UIKit)
-        .sheet(
-            isPresented: Binding(
-                get: { store.shareAttachmentURL != nil },
-                set: { isPresented in
-                    if !isPresented {
-                        store.dismissAttachmentShare()
-                    }
-                }
-            ),
-            onDismiss: {
-                store.dismissAttachmentShare()
-            }
-        ) {
-            if let shareURL = store.shareAttachmentURL {
-                AttachmentActivityShareView(url: shareURL) { [store = self.store] in
-                    store.dismissAttachmentShare()
-                }
-                .ignoresSafeArea()
-            }
-        }
-        .sheet(isPresented: $showDocumentScanner) {
-            DocumentScannerView(
-                onScanCompleted: { pdfURL in
-                    showDocumentScanner = false
-                    Task { @MainActor in
-                        defer { try? FileManager.default.removeItem(at: pdfURL) }
-                        _ = await store.attachFromStagedFile(
-                            url: pdfURL,
-                            suggestedName: "scan.pdf",
-                            preferredExtension: "pdf",
-                            preferences: preferences,
-                            insertViaPendingSnippet: true
-                        )
-                    }
-                },
-                onCancel: {
-                    showDocumentScanner = false
-                },
-                onError: { message in
-                    showDocumentScanner = false
-                    store.showToast(message, isError: true)
-                }
-            )
-            .ignoresSafeArea()
-        }
-        #endif
         .photosPicker(
             isPresented: $showPhotosPicker,
             selection: $selectedPhotoItems,
@@ -220,8 +216,14 @@ public struct ScratchbufRootView: View {
             contentType: exportFormat.contentType,
             defaultFilename: exportFormat.defaultFilename
         ) { result in
-            if case .success = result {
+            switch result {
+            case .success:
                 store.showToast("Exported \(exportFormat.defaultFilename)")
+            case .failure(let error):
+                let nsError = error as NSError
+                if !(nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError) {
+                    store.showToast(error.localizedDescription, isError: true)
+                }
             }
         }
         .alert(
@@ -246,8 +248,14 @@ public struct ScratchbufRootView: View {
         .confirmationDialog(
             "Import \(store.pendingImportFilename ?? "File")",
             isPresented: Binding(
-                get: { store.pendingImportText != nil },
-                set: { if !$0 { store.pendingImportText = nil; store.pendingImportFilename = nil } }
+                get: { showImportConfirmation && store.pendingImportText != nil },
+                set: { isPresented in
+                    showImportConfirmation = isPresented
+                    if !isPresented {
+                        store.pendingImportText = nil
+                        store.pendingImportFilename = nil
+                    }
+                }
             ),
             titleVisibility: .visible
         ) {
@@ -295,20 +303,181 @@ public struct ScratchbufRootView: View {
         }
     }
 
-    private func presentFileImporter(_ kind: ActiveFileImporterKind) {
-        activeFileImporter = kind
-        showFileImporter = true
+    // MARK: - Sheet Coordination (Zero Competing Presentation Drops)
+
+    @ViewBuilder
+    private func sheetContent(for sheet: ActiveRootSheet) -> some View {
+        switch sheet {
+        case .settings:
+            SettingsSheet(
+                store: store,
+                preferences: preferences,
+                haptics: haptics,
+                palette: palette,
+                onLinkSyncFolder: {
+                    requestFileImporter(.linkSyncFolder, fromSettings: true)
+                },
+                onLinkSyncFile: {
+                    requestFileImporter(.linkSyncFile, fromSettings: true)
+                }
+            )
+            .presentationDetents([.large])
+            .presentationBackground(palette.bgCanvas)
+            .scratchbufTrailingSheet()
+
+        case .archives:
+            ArchivesSheet(store: store, preferences: preferences, haptics: haptics, palette: palette)
+                .presentationDetents([.large])
+                .presentationBackground(palette.bgCanvas)
+                .scratchbufTrailingSheet()
+
+        case .headingJumper:
+            HeadingJumperSheet(
+                store: store,
+                preferences: preferences,
+                haptics: haptics,
+                palette: palette
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(palette.bgCanvas)
+            .scratchbufTrailingSheet()
+
+        case .documentScanner:
+            #if canImport(UIKit)
+            DocumentScannerView(
+                onScanCompleted: { [store = self.store, preferences = self.preferences] pdfURL in
+                    Task { @MainActor in
+                        defer {
+                            try? FileManager.default.removeItem(at: pdfURL)
+                            stagingStatusMessage = nil
+                        }
+                        _ = await store.attachFromStagedFile(
+                            url: pdfURL,
+                            suggestedName: "scan.pdf",
+                            preferredExtension: "pdf",
+                            preferences: preferences,
+                            insertViaPendingSnippet: true
+                        )
+                    }
+                },
+                onCancel: {
+                    activeSheet = nil
+                },
+                onError: { [store = self.store] message in
+                    stagingStatusMessage = nil
+                    if activeSheet == .documentScanner {
+                        activeSheet = nil
+                    }
+                    store.showToast(message, isError: true)
+                },
+                onScanStarted: { pageCount in
+                    activeSheet = nil
+                    let noun = pageCount == 1 ? "page" : "pages"
+                    stagingStatusMessage = "Creating PDF from \(pageCount) scanned \(noun)…"
+                }
+            )
+            .ignoresSafeArea()
+            #endif
+
+        case .shareBuffer(let text):
+            #if canImport(UIKit)
+            ActivityShareView(items: [text]) {
+                activeSheet = nil
+            }
+            .ignoresSafeArea()
+            #endif
+
+        case .shareAttachment(let shareURL):
+            #if canImport(UIKit)
+            ActivityShareView(items: [shareURL]) { [store = self.store] in
+                activeSheet = nil
+                store.dismissAttachmentShare()
+            }
+            .ignoresSafeArea()
+            #endif
+        }
     }
 
+    private func presentOrQueueSheet(_ sheet: ActiveRootSheet) {
+        if activeSheet == nil {
+            activeSheet = sheet
+        } else if activeSheet != sheet {
+            queuedSheet = sheet
+            activeSheet = nil
+        }
+    }
+
+    private func handleActiveSheetDismissed() {
+        if let quickLookURL = pendingQuickLookURL {
+            pendingQuickLookURL = nil
+            presentedQuickLookURL = quickLookURL
+            return
+        }
+        if let pendingImporter = pendingFileImporterKind {
+            pendingFileImporterKind = nil
+            activeFileImporter = pendingImporter
+            showFileImporter = true
+            return
+        }
+        if let next = queuedSheet {
+            queuedSheet = nil
+            activeSheet = next
+            return
+        }
+        if store.pendingImportText != nil {
+            showImportConfirmation = true
+        }
+        if store.shareAttachmentURL != nil {
+            store.dismissAttachmentShare()
+        }
+    }
+
+    private func requestFileImporter(_ kind: ActiveFileImporterKind, fromSettings: Bool) {
+        shouldReopenSettingsOnLinkCancel = fromSettings && (kind == .linkSyncFolder || kind == .linkSyncFile)
+        if activeSheet != nil {
+            pendingFileImporterKind = kind
+            activeSheet = nil
+        } else {
+            activeFileImporter = kind
+            showFileImporter = true
+        }
+    }
+
+    private func presentLazyBufferShare() {
+        let text = store.bufferText
+        guard !text.isEmpty else { return }
+        presentOrQueueSheet(.shareBuffer(text))
+    }
+
+    private func presentDefaultExport() {
+        let text = store.bufferText
+        guard !text.isEmpty else { return }
+        exportFormat = store.exportDefaultFormat(for: preferences)
+        exportDocument = ScratchbufExportDocument(content: text)
+        showFileExporter = true
+    }
+
+    // MARK: - File Importer & Photo / Attachment Staging
+
     private func handleFileImporterResult(_ result: Result<[URL], Error>, kind: ActiveFileImporterKind) {
+        let reopenOnCancel = shouldReopenSettingsOnLinkCancel
+        shouldReopenSettingsOnLinkCancel = false
+
         switch result {
         case .failure(let error):
             let nsError = error as NSError
-            if !(nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError) {
+            let isCancelled = (nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError)
+            if isCancelled {
+                handleLinkPickerCancellationIfNeeded(kind: kind, reopenSettings: reopenOnCancel)
+            } else {
                 store.showToast(error.localizedDescription, isError: true)
             }
         case .success(let urls):
-            guard !urls.isEmpty else { return }
+            guard !urls.isEmpty else {
+                handleLinkPickerCancellationIfNeeded(kind: kind, reopenSettings: reopenOnCancel)
+                return
+            }
             switch kind {
             case .importText:
                 if let url = urls.first {
@@ -330,19 +499,42 @@ public struct ScratchbufRootView: View {
         }
     }
 
+    private func handleLinkPickerCancellationIfNeeded(kind: ActiveFileImporterKind, reopenSettings: Bool) {
+        guard kind == .linkSyncFolder || kind == .linkSyncFile else { return }
+        if store.syncState.bookmarkDataBase64 == nil {
+            preferences.icloudSyncEnabled = false
+        }
+        if reopenSettings {
+            presentOrQueueSheet(.settings)
+        }
+    }
+
     private func importPickedPhotos(_ items: [PhotosPickerItem]) async {
+        stagingStatusMessage = items.count == 1 ? "Attaching media…" : "Attaching \(items.count) items…"
+        defer { stagingStatusMessage = nil }
+
         var insertedLinks: [String] = []
+        var imageCount = 0
+        var videoCount = 0
+        var failedCount = 0
+        var lastErrorMessage: String?
 
         for item in items {
             let fallbackExt = item.supportedContentTypes
                 .first(where: { $0.preferredFilenameExtension != nil })?
                 .preferredFilenameExtension
+            let itemLooksLikeVideo = item.supportedContentTypes.contains {
+                $0.conforms(to: .movie) || $0.conforms(to: .video)
+            }
             do {
                 guard let staged = try await item.loadTransferable(type: StagedPhotoTransferable.self) else {
+                    failedCount += 1
+                    lastErrorMessage = "Could not load selected media."
                     continue
                 }
                 defer { try? FileManager.default.removeItem(at: staged.stagedURL) }
                 let ext = staged.fileExtension.isEmpty ? fallbackExt : staged.fileExtension
+                let isVideo = itemLooksLikeVideo || Self.isVideoExtension(ext)
                 if let link = await store.attachFromStagedFile(
                     url: staged.stagedURL,
                     suggestedName: nil,
@@ -351,22 +543,54 @@ public struct ScratchbufRootView: View {
                     insertViaPendingSnippet: items.count == 1
                 ) {
                     insertedLinks.append(link)
+                    if isVideo {
+                        videoCount += 1
+                    } else {
+                        imageCount += 1
+                    }
+                } else {
+                    failedCount += 1
                 }
             } catch {
-                store.showToast(error.localizedDescription, isError: true)
+                failedCount += 1
+                lastErrorMessage = error.localizedDescription
             }
         }
 
-        if items.count > 1, !insertedLinks.isEmpty {
-            store.queuePendingInsertSnippet(insertedLinks.joined(separator: "\n"))
-            if insertedLinks.count > 1 {
-                store.showToast("Attached \(insertedLinks.count) photos")
+        if items.count == 1 {
+            if insertedLinks.isEmpty, let msg = lastErrorMessage {
+                store.showToast(msg, isError: true)
             }
+            return
+        }
+
+        if !insertedLinks.isEmpty {
+            store.queuePendingInsertSnippet(insertedLinks.joined(separator: "\n"))
+            let mediaNoun: String
+            if videoCount > 0 && imageCount == 0 {
+                mediaNoun = insertedLinks.count == 1 ? "video" : "videos"
+            } else if imageCount > 0 && videoCount == 0 {
+                mediaNoun = insertedLinks.count == 1 ? "photo" : "photos"
+            } else {
+                mediaNoun = insertedLinks.count == 1 ? "item" : "media items"
+            }
+            if failedCount > 0 {
+                store.showToast("Attached \(insertedLinks.count) \(mediaNoun) (\(failedCount) failed)", isError: false)
+            } else {
+                store.showToast("Attached \(insertedLinks.count) \(mediaNoun)")
+            }
+        } else {
+            store.showToast(lastErrorMessage ?? "Could not attach selected items.", isError: true)
         }
     }
 
     private func importPickedAttachmentFiles(_ urls: [URL]) async {
+        stagingStatusMessage = urls.count == 1 ? "Attaching file…" : "Attaching \(urls.count) files…"
+        defer { stagingStatusMessage = nil }
+
         var insertedLinks: [String] = []
+        var failedCount = 0
+        var lastErrorMessage: String?
 
         for url in urls {
             do {
@@ -381,30 +605,114 @@ public struct ScratchbufRootView: View {
                     insertViaPendingSnippet: urls.count == 1
                 ) {
                     insertedLinks.append(link)
+                } else {
+                    failedCount += 1
                 }
             } catch {
-                store.showToast(error.localizedDescription, isError: true)
+                failedCount += 1
+                lastErrorMessage = error.localizedDescription
             }
         }
 
-        if urls.count > 1, !insertedLinks.isEmpty {
+        if urls.count == 1 {
+            if insertedLinks.isEmpty, let msg = lastErrorMessage {
+                store.showToast(msg, isError: true)
+            }
+            return
+        }
+
+        if !insertedLinks.isEmpty {
             store.queuePendingInsertSnippet(insertedLinks.joined(separator: "\n"))
-            if insertedLinks.count > 1 {
-                store.showToast("Attached \(insertedLinks.count) files")
+            let fileNoun = insertedLinks.count == 1 ? "file" : "files"
+            if failedCount > 0 {
+                store.showToast("Attached \(insertedLinks.count) \(fileNoun) (\(failedCount) failed)", isError: false)
+            } else {
+                store.showToast("Attached \(insertedLinks.count) \(fileNoun)")
             }
+        } else {
+            store.showToast(lastErrorMessage ?? "Could not attach selected files.", isError: true)
         }
     }
 
-    private func presentDefaultExport() {
-        guard !store.bufferText.isEmpty else { return }
-        exportFormat = store.exportDefaultFormat(for: preferences)
-        exportDocument = ScratchbufExportDocument(content: store.bufferText)
-        showFileExporter = true
+    private static func isVideoExtension(_ ext: String?) -> Bool {
+        guard let ext = ext?.lowercased(), !ext.isEmpty else { return false }
+        return ["mov", "mp4", "m4v", "avi", "mkv", "webm", "3gp"].contains(ext)
     }
 
-    // MARK: - Single Unobtrusive Top Bar (`*scratch* ▾` + conditional Org Collapse/Expand)
+    @MainActor
+    private func handleHardwareShortcut(_ action: String) {
+        switch action {
+        case "paste_append":
+            haptics.subtleTap()
+            store.pasteAndAppendFromClipboard(preferences: preferences)
+        default:
+            break
+        }
+    }
+}
 
-    private var topChromeBar: some View {
+// MARK: - Isolated Top Chrome Bar (Zero Editor Re-Renders on Menu/Stats Changes)
+
+@MainActor
+private enum MenuSyncFormatter {
+    static let relative: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter
+    }()
+
+    static func syncedSuffix(for date: Date, now: Date = Date()) -> String {
+        if now.timeIntervalSince(date) < 60 {
+            return " · Synced just now"
+        }
+        return " · Synced \(relative.localizedString(for: date, relativeTo: now))"
+    }
+}
+
+private struct TopChromeBar: View {
+    @Bindable var store: ScratchbufStore
+    @Bindable var preferences: ScratchbufPreferences
+    let haptics: HapticsEngine
+    let palette: ScratchbufPalette
+
+    let onOpenHeadingJumper: @MainActor () -> Void
+    let onOpenPhotosPicker: @MainActor () -> Void
+    let onOpenAttachFiles: @MainActor () -> Void
+    let onOpenDocumentScanner: @MainActor () -> Void
+    let onShareBuffer: @MainActor () -> Void
+    let onExportFile: @MainActor () -> Void
+    let onImportFile: @MainActor () -> Void
+    let onOpenArchives: @MainActor () -> Void
+    let onOpenSettings: @MainActor () -> Void
+
+    private var isSyncActive: Bool {
+        preferences.icloudSyncEnabled
+            && (store.syncState.status == .active || store.syncState.status == .conflictResolved)
+    }
+
+    private var hasSyncError: Bool {
+        preferences.icloudSyncEnabled
+            && (store.syncState.status == .error || store.syncState.status == .bookmarkStale)
+    }
+
+    private var syncAccessibilityValue: String {
+        if isSyncActive {
+            return "Synced"
+        }
+        if hasSyncError {
+            return "Sync error"
+        }
+        return "Local only"
+    }
+
+    private var menuStatsHeader: String {
+        if isSyncActive, let syncedAt = store.lastSyncedAt {
+            return store.bufferStatsSummary + MenuSyncFormatter.syncedSuffix(for: syncedAt)
+        }
+        return store.bufferStatsSummary
+    }
+
+    var body: some View {
         GlassEffectContainer(spacing: 12) {
             HStack(spacing: 12) {
                 Menu {
@@ -415,7 +723,7 @@ public struct ScratchbufRootView: View {
                         } label: {
                             Label("Find in Buffer…", systemImage: "magnifyingglass")
                         }
-                        .disabled(store.bufferText.isEmpty)
+                        .disabled(!store.hasBufferText)
 
                         Button {
                             haptics.subtleTap()
@@ -423,92 +731,113 @@ public struct ScratchbufRootView: View {
                         } label: {
                             Label("Jump to Bottom", systemImage: "arrow.down.to.line")
                         }
-                        .disabled(store.bufferText.isEmpty)
+                        .disabled(!store.hasBufferText)
 
-                        PasteButton(payloadType: String.self) { [store = self.store, preferences = self.preferences, haptics = self.haptics] strings in
-                            let joined = strings.joined(separator: "\n")
-                            Task { @MainActor in
-                                haptics.subtleTap()
-                                store.appendPastedText(joined, preferences: preferences)
-                            }
-                        }
-                        .accessibilityLabel("Paste & Append to Bottom")
-                    }
-
-                    Section {
-                        Button {
-                            haptics.subtleTap()
-                            showPhotosPicker = true
-                        } label: {
-                            Label("Attach Photo…", systemImage: "photo")
-                        }
-
-                        Button {
-                            haptics.subtleTap()
-                            presentFileImporter(.attachFiles)
-                        } label: {
-                            Label("Attach File…", systemImage: "paperclip")
-                        }
-
-                        #if canImport(UIKit)
-                        if DocumentScannerView.isSupported {
+                        if !store.headingsForJump.isEmpty {
                             Button {
                                 haptics.subtleTap()
-                                showDocumentScanner = true
+                                onOpenHeadingJumper()
                             } label: {
-                                Label("Scan Document…", systemImage: "doc.viewfinder")
+                                Label("Jump to Heading…", systemImage: "list.bullet.indent")
                             }
                         }
-                        #endif
+
+                        Button {
+                            haptics.subtleTap()
+                            store.insertTimestamp(preferences: preferences)
+                        } label: {
+                            Label("Insert Timestamp", systemImage: "clock")
+                        }
+
+                        Button {
+                            haptics.subtleTap()
+                            store.pasteAndAppendFromClipboard(preferences: preferences)
+                        } label: {
+                            Label("Paste & Append", systemImage: "doc.on.clipboard")
+                        }
+                    } header: {
+                        Text(verbatim: menuStatsHeader)
                     }
 
                     Section {
-                        ShareLink(item: store.bufferText) {
+                        Menu {
+                            Button {
+                                haptics.subtleTap()
+                                onOpenPhotosPicker()
+                            } label: {
+                                Label("Attach Photo…", systemImage: "photo")
+                            }
+
+                            Button {
+                                haptics.subtleTap()
+                                onOpenAttachFiles()
+                            } label: {
+                                Label("Attach File…", systemImage: "doc")
+                            }
+
+                            #if canImport(UIKit)
+                            if DocumentScannerView.isSupported {
+                                Button {
+                                    haptics.subtleTap()
+                                    onOpenDocumentScanner()
+                                } label: {
+                                    Label("Scan Document…", systemImage: "doc.viewfinder")
+                                }
+                            }
+                            #endif
+                        } label: {
+                            Label("Attach", systemImage: "paperclip")
+                        }
+
+                        Button {
+                            haptics.subtleTap()
+                            store.copyAllToPasteboard()
+                        } label: {
+                            Label("Copy All", systemImage: "doc.on.doc")
+                        }
+                        .disabled(!store.hasBufferText)
+
+                        Button {
+                            haptics.subtleTap()
+                            onShareBuffer()
+                        } label: {
                             Label("Share…", systemImage: "square.and.arrow.up")
                         }
-                        .disabled(store.bufferText.isEmpty)
+                        .disabled(!store.hasBufferText)
 
-                        Button {
-                            presentDefaultExport()
-                        } label: {
-                            Label("Export File…", systemImage: "doc.badge.arrow.up")
-                        }
-                        .disabled(store.bufferText.isEmpty)
+                        Menu {
+                            Button {
+                                haptics.subtleTap()
+                                onExportFile()
+                            } label: {
+                                Label("Export File…", systemImage: "doc.badge.arrow.up")
+                            }
+                            .disabled(!store.hasBufferText)
 
-                        Button {
-                            presentFileImporter(.importText)
-                        } label: {
-                            Label("Import File…", systemImage: "square.and.arrow.down")
-                        }
-                    }
-
-                    if (preferences.orgModeEnabled && !store.analysis.orgHeadings.isEmpty) || isSyncActive {
-                        Section {
-                            if preferences.orgModeEnabled && !store.analysis.orgHeadings.isEmpty {
-                                Button {
-                                    haptics.foldCycle()
-                                    store.toggleCollapseExpandAll(preferences: preferences)
-                                } label: {
-                                    Label(
-                                        isAnyOrgHeadingExpanded ? "Collapse All" : "Expand All",
-                                        systemImage: isAnyOrgHeadingExpanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical"
-                                    )
-                                }
+                            Button {
+                                haptics.subtleTap()
+                                onImportFile()
+                            } label: {
+                                Label("Import File…", systemImage: "square.and.arrow.down")
                             }
 
                             if isSyncActive {
+                                Divider()
                                 Button {
+                                    haptics.subtleTap()
                                     store.syncWithLinkedFile(preferences: preferences)
                                 } label: {
                                     Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
                                 }
                             }
+                        } label: {
+                            Label("Import & Export", systemImage: "arrow.up.arrow.down.square")
                         }
                     }
 
                     Section {
                         Button {
-                            showArchivesSheet = true
+                            onOpenArchives()
                         } label: {
                             Label("Archive Snapshots (\(store.archiveStore.snapshots.count))", systemImage: "archivebox")
                         }
@@ -519,12 +848,10 @@ public struct ScratchbufRootView: View {
                         } label: {
                             Label("Clear Buffer", systemImage: "trash")
                         }
-                        .disabled(store.bufferText.isEmpty)
-                    }
+                        .disabled(!store.hasBufferText)
 
-                    Section {
                         Button {
-                            showSettingsSheet = true
+                            onOpenSettings()
                         } label: {
                             Label("Settings", systemImage: "slider.horizontal.3")
                         }
@@ -537,14 +864,16 @@ public struct ScratchbufRootView: View {
                         Image(systemName: "chevron.down")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(palette.fgSecondary)
-                        if preferences.icloudSyncEnabled && store.syncState.status == .active {
+                        if isSyncActive {
                             Circle()
                                 .fill(palette.checkboxDone)
                                 .frame(width: 6, height: 6)
-                        } else if preferences.icloudSyncEnabled && store.syncState.status == .error {
+                                .accessibilityHidden(true)
+                        } else if hasSyncError {
                             Circle()
                                 .fill(palette.danger)
                                 .frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
                         }
                     }
                     .padding(.horizontal, 14)
@@ -553,22 +882,23 @@ public struct ScratchbufRootView: View {
                 }
                 .scratchbufGlassSurface(palette: palette)
                 .accessibilityLabel("Scratch buffer menu")
+                .accessibilityValue(syncAccessibilityValue)
 
                 Spacer(minLength: 0)
 
-                if preferences.orgModeEnabled && !store.analysis.orgHeadings.isEmpty {
+                if store.hasFoldableHeadings {
                     Button {
                         haptics.foldCycle()
                         store.toggleCollapseExpandAll(preferences: preferences)
                     } label: {
-                        Image(systemName: "arrow.up.and.down.text.horizontal")
+                        Image(systemName: store.isAnyHeadingExpanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(palette.fgPrimary)
                             .frame(width: 44, height: 44)
                             .contentShape(Capsule())
                     }
                     .scratchbufGlassSurface(palette: palette)
-                    .accessibilityLabel("Collapse or expand all Org headings")
+                    .accessibilityLabel(store.isAnyHeadingExpanded ? "Collapse all headings" : "Expand all headings")
                 }
             }
         }
@@ -576,71 +906,281 @@ public struct ScratchbufRootView: View {
         .padding(.top, 6)
         .padding(.bottom, 4)
     }
+}
 
-    private func toastOverlay(_ toast: ScratchbufToastMessage) -> some View {
-        GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                Text(verbatim: toast.text)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(toast.isError ? palette.danger : palette.fgPrimary)
-                    .lineLimit(2)
-                    .padding(.leading, 16)
-                    .padding(.vertical, 10)
-                    .padding(.trailing, toast.canUndo ? 4 : 16)
+// MARK: - Isolated Toast & Busy Status Overlays
 
-                if toast.canUndo {
-                    Button {
-                        haptics.subtleTap()
-                        store.undoLastClear(preferences: preferences)
-                    } label: {
-                        Text("Undo")
-                            .font(.footnote.weight(.bold))
-                            .foregroundStyle(palette.accent)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 4)
-                }
-            }
-            .scratchbufGlassSurface(palette: palette, interactive: toast.canUndo)
-            .padding(.horizontal, 20)
-            .contentShape(Capsule())
-            .onTapGesture {
-                if !toast.canUndo {
-                    store.dismissToast()
-                }
-            }
+private struct StagingStatusPill: View {
+    let message: String
+    let palette: ScratchbufPalette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(palette.accent)
+            Text(verbatim: message)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(palette.fgPrimary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-    }
-
-    @MainActor
-    private func handleHardwareShortcut(_ action: String) {
-        switch action {
-        case "settings":
-            showSettingsSheet = true
-        case "archives":
-            showArchivesSheet = true
-        case "clear":
-            haptics.warning()
-            store.clearBufferWithAutoArchive(preferences: preferences)
-        case "paste_append":
-            haptics.subtleTap()
-            store.pasteAndAppendFromClipboard(preferences: preferences)
-        case "export":
-            presentDefaultExport()
-        case "find":
-            store.requestFind()
-        case "jump_bottom":
-            store.requestJumpToBottom()
-        default:
-            break
-        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .scratchbufGlassSurface(palette: palette, interactive: false)
+        .padding(.horizontal, 20)
+        .accessibilityElement(children: .combine)
     }
 }
 
-// MARK: - Unified File Importer Kind, Photo Transferable & Attachment Share Sheet
+private struct ToastBannerView: View {
+    @Bindable var store: ScratchbufStore
+    @Bindable var preferences: ScratchbufPreferences
+    let haptics: HapticsEngine
+    let palette: ScratchbufPalette
+    let reduceMotion: Bool
+
+    @State private var retainedVoiceOverErrorToast: ScratchbufToastMessage?
+    @State private var voiceOverDismissTask: Task<Void, Never>?
+
+    private var displayedToast: ScratchbufToastMessage? {
+        store.toast ?? retainedVoiceOverErrorToast
+    }
+
+    var body: some View {
+        Group {
+            if let toast = displayedToast {
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(verbatim: toast.text)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(toast.isError ? palette.danger : palette.fgPrimary)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 16)
+                            .padding(.vertical, 10)
+                            .padding(.trailing, 4)
+
+                        if toast.canUndo {
+                            Button {
+                                haptics.subtleTap()
+                                dismissAllToasts()
+                                store.undoLastClear(preferences: preferences)
+                            } label: {
+                                Text("Undo")
+                                    .font(.footnote.weight(.bold))
+                                    .foregroundStyle(palette.accent)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 4)
+                        } else {
+                            Button {
+                                dismissAllToasts()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(palette.fgSecondary)
+                                    .frame(width: 36, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 6)
+                            .accessibilityLabel("Dismiss notification")
+                        }
+                    }
+                    .scratchbufGlassSurface(palette: palette, cornerRadius: 20, interactive: true)
+                    .padding(.horizontal, 20)
+                    .accessibilityAction(named: "Dismiss") {
+                        dismissAllToasts()
+                    }
+                }
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? .easeInOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.86), value: displayedToast?.id)
+        .onChange(of: store.toast) { _, newToast in
+            voiceOverDismissTask?.cancel()
+            guard let newToast else { return }
+            #if canImport(UIKit)
+            let extendForVoiceOver = newToast.isError && UIAccessibility.isVoiceOverRunning
+            #else
+            let extendForVoiceOver = false
+            #endif
+            if extendForVoiceOver {
+                retainedVoiceOverErrorToast = newToast
+                voiceOverDismissTask = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(9))
+                    guard !Task.isCancelled else { return }
+                    if retainedVoiceOverErrorToast?.id == newToast.id {
+                        retainedVoiceOverErrorToast = nil
+                    }
+                }
+            } else {
+                retainedVoiceOverErrorToast = nil
+            }
+        }
+        .onDisappear {
+            voiceOverDismissTask?.cancel()
+        }
+    }
+
+    private func dismissAllToasts() {
+        voiceOverDismissTask?.cancel()
+        retainedVoiceOverErrorToast = nil
+        store.dismissToast()
+    }
+}
+
+// MARK: - F4 Lightweight Heading Jumper Sheet
+
+private struct HeadingJumperSheet: View {
+    @Bindable var store: ScratchbufStore
+    @Bindable var preferences: ScratchbufPreferences
+    let haptics: HapticsEngine
+    let palette: ScratchbufPalette
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    private struct HeadingRowItem: Identifiable {
+        let heading: ScratchbufOrgHeadingDTO
+        let title: String
+        var id: String { heading.id }
+    }
+
+    private var rows: [HeadingRowItem] {
+        let nsText = store.bufferText as NSString
+        let totalLen = nsText.length
+        let allRows = store.headingsForJump.map { heading -> HeadingRowItem in
+            let start = min(max(0, heading.titleUtf16Start), totalLen)
+            let lineEnd = min(max(start, heading.lineUtf16Start + heading.lineUtf16Len), totalLen)
+            var extracted = nsText
+                .substring(with: NSRange(location: start, length: max(0, lineEnd - start)))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if extracted.isEmpty {
+                let rawStart = min(max(0, heading.lineUtf16Start), totalLen)
+                extracted = nsText
+                    .substring(with: NSRange(location: rawStart, length: max(0, lineEnd - rawStart)))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return HeadingRowItem(
+                heading: heading,
+                title: extracted.isEmpty ? "Line \(heading.line + 1)" : extracted
+            )
+        }
+
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return allRows }
+        return allRows.filter { $0.title.localizedCaseInsensitiveContains(trimmed) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if rows.isEmpty {
+                    ContentUnavailableView.search(text: query)
+                } else {
+                    List(rows) { row in
+                        Button {
+                            jump(to: row.heading)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(verbatim: headingBadge(for: row.heading))
+                                    .font(.system(.caption2, design: .monospaced, weight: .bold))
+                                    .foregroundStyle(palette.fgSyntaxDim)
+                                    .frame(minWidth: 22, alignment: .leading)
+
+                                Text(verbatim: row.title)
+                                    .font(.system(.subheadline, design: .monospaced, weight: row.heading.level == 1 ? .semibold : .regular))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+
+                                Spacer(minLength: 8)
+
+                                if row.heading.totalBoxes > 0 {
+                                    Text(verbatim: "[\(row.heading.doneBoxes)/\(row.heading.totalBoxes)]")
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundStyle(palette.checkboxDone)
+                                }
+
+                                if store.foldVisibility(for: row.heading) != .expanded {
+                                    Image(systemName: "chevron.right.circle")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.fgSecondary)
+                                        .accessibilityLabel("Collapsed")
+                                }
+
+                                Text(verbatim: "L\(row.heading.line + 1)")
+                                    .font(.caption2)
+                                    .monospacedDigit()
+                                    .foregroundStyle(palette.fgSecondary)
+                            }
+                            .padding(.leading, CGFloat(min(max(0, row.heading.level - 1), 5) * 14))
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(palette.bgElevated)
+                    }
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .background(palette.bgCanvas)
+            .navigationTitle("Jump to Heading")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "Filter headings")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    private func headingBadge(for heading: ScratchbufOrgHeadingDTO) -> String {
+        let marker = heading.isMarkdown ? "#" : "*"
+        return String(repeating: marker, count: min(max(1, heading.level), 4))
+    }
+
+    private func jump(to target: ScratchbufOrgHeadingDTO) {
+        haptics.subtleTap()
+        // Expand any enclosing collapsed headings before positioning the caret.
+        for candidate in store.analysis.headings where candidate.line < target.line && candidate.subtreeEndLine >= target.line {
+            if store.foldVisibility(for: candidate) != .expanded {
+                store.setFoldVisibility(.expanded, for: candidate, preferences: preferences)
+            }
+        }
+        store.requestedCursorLocation = target.lineUtf16Start
+        store.shouldScrollToRequestedCursor = true
+        dismiss()
+    }
+}
+
+// MARK: - Sheet Enum, File Importer Kind, Photo Transferable & Lazy Activity Share Sheet
+
+private enum ActiveRootSheet: Identifiable, Equatable, Sendable {
+    case settings
+    case archives
+    case headingJumper
+    case documentScanner
+    case shareBuffer(String)
+    case shareAttachment(URL)
+
+    var id: String {
+        switch self {
+        case .settings: "settings"
+        case .archives: "archives"
+        case .headingJumper: "headingJumper"
+        case .documentScanner: "documentScanner"
+        case .shareBuffer: "shareBuffer"
+        case .shareAttachment(let url): "shareAttachment:\(url.absoluteString)"
+        }
+    }
+}
 
 private enum ActiveFileImporterKind: Equatable, Sendable {
     case importText
@@ -766,24 +1306,39 @@ private func stageSecurityScopedFileForAttachment(_ sourceURL: URL) async throws
 }
 
 #if canImport(UIKit)
-private struct AttachmentActivityShareView: UIViewControllerRepresentable {
-    let url: URL
-    let onComplete: @MainActor @Sendable () -> Void
+private struct ActivityShareView: UIViewControllerRepresentable {
+    let items: [Any]
+    let onComplete: @MainActor () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onComplete: onComplete)
+    }
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
         let controller = UIActivityViewController(
-            activityItems: [url],
+            activityItems: items,
             applicationActivities: nil
         )
-        let completion = onComplete
+        let coordinator = context.coordinator
         controller.completionWithItemsHandler = { _, _, _, _ in
             Task { @MainActor in
-                completion()
+                coordinator.onComplete()
             }
         }
         return controller
     }
 
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {
+        context.coordinator.onComplete = onComplete
+    }
+
+    @MainActor
+    final class Coordinator {
+        var onComplete: @MainActor () -> Void
+
+        init(onComplete: @escaping @MainActor () -> Void) {
+            self.onComplete = onComplete
+        }
+    }
 }
 #endif

@@ -33,5 +33,14 @@ public struct ScratchbufAppShortcuts: AppShortcutsProvider {
             shortTitle: "Read *scratch*",
             systemImageName: "text.alignleft"
         )
+        AppShortcut(
+            intent: EvaluateMathIntent(),
+            phrases: [
+                "Calculate in \(.applicationName)",
+                "Evaluate math in \(.applicationName)",
+            ],
+            shortTitle: "Evaluate Math",
+            systemImageName: "function"
+        )
     }
 }

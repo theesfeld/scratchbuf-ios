@@ -4,14 +4,13 @@
 #if canImport(UIKit)
 import UIKit
 
-/// Slim 48pt adaptive keyboard accessory bar with 44pt+ HIG hit targets and compact `.iconOnly` `UIPasteControl`.
+/// Adaptive keyboard accessory bar with Dynamic Type scaling, 44pt+ HIG hit targets, and themed `.iconOnly` `UIPasteControl`.
 ///
 /// Single outer iOS 26 `.regular` glass / Reduce Transparency matte surface with plain translucent inner pills.
-/// - `UIPasteControl` uses `.iconOnly` to reclaim ~45pt on 390pt iPhones while avoiding iOS "Allow Paste" prompts.
+/// - `UIPasteControl` uses `.iconOnly` matched to theme `pillBG` to reclaim horizontal room on iPhones without paste prompts.
 /// - `=` hides cleanly when `ghostMathEnabled == false`.
 /// - Checkbox pill (`- [ ]`) appears whenever `markdownEnabled || orgModeEnabled`.
-/// - Indent pill indents whole lines (or smart-folds Org headings) and exposes Outdent via long-press menu on iPhone
-///   plus a dedicated Outdent pill on wide/iPad screens.
+/// - Indent pill indents whole lines (or smart-folds headings / stamps active math) and exposes Outdent & Fold via long-press.
 /// - Org-Mode exposes `*` heading cycle and one-tap `TODO` (`none -> TODO -> DONE -> none`) cycle pills.
 @MainActor
 public final class KeyboardAccessoryBar: UIInputView {
@@ -52,6 +51,15 @@ public final class KeyboardAccessoryBar: UIInputView {
         }
     }
 
+    private struct StyleInputs {
+        let palette: ScratchbufPalette
+        let markdownEnabled: Bool
+        let orgModeEnabled: Bool
+        let ghostMathEnabled: Bool
+        let canUndo: Bool
+        let canRedo: Bool
+    }
+
     private struct StyleCache: Equatable {
         let isMatte: Bool
         let isDark: Bool
@@ -62,10 +70,12 @@ public final class KeyboardAccessoryBar: UIInputView {
         let canUndo: Bool
         let canRedo: Bool
         let isWideLayout: Bool
+        let contentSizeCategory: UIContentSizeCategory
         let bgCanvasRGBA: UInt32
         let bgElevatedRGBA: UInt32
         let fgPrimaryRGBA: UInt32
         let ghostFGRGBA: UInt32
+        let pillBGRGBA: UInt32
     }
 
     private let callbacks: Callbacks
@@ -76,6 +86,7 @@ public final class KeyboardAccessoryBar: UIInputView {
     private let topHairline = UIView()
 
     private var pasteControl: UIPasteControl
+    private var pasteHeightConstraint: NSLayoutConstraint?
     private let equalsButton = UIButton(type: .system)
     private let tabButton = UIButton(type: .system)
     private let outdentButton = UIButton(type: .system)
@@ -87,7 +98,7 @@ public final class KeyboardAccessoryBar: UIInputView {
     private let dismissButton = UIButton(type: .system)
 
     private var lastStyleCache: StyleCache?
-    private var lastOrgModeEnabled: Bool = false
+    private var lastStyleInputs: StyleInputs?
 
     public weak var pasteTarget: (any UIPasteConfigurationSupporting)? {
         didSet {
@@ -98,16 +109,15 @@ public final class KeyboardAccessoryBar: UIInputView {
     public init(callbacks: Callbacks, pasteTarget: (any UIPasteConfigurationSupporting)? = nil) {
         self.callbacks = callbacks
         self.pasteTarget = pasteTarget
-        let pasteConfig = UIPasteControl.Configuration()
-        pasteConfig.displayMode = .iconOnly
-        pasteConfig.cornerStyle = .medium
-        pasteConfig.baseBackgroundColor = .secondarySystemFill
-        pasteConfig.baseForegroundColor = .label
-        self.pasteControl = UIPasteControl(configuration: pasteConfig)
-        self.pasteControl.target = pasteTarget
+        self.pasteControl = Self.makePasteControl(
+            backgroundColor: .secondarySystemFill,
+            foregroundColor: .label,
+            target: pasteTarget
+        )
         super.init(frame: CGRect(x: 0, y: 0, width: 390, height: 48), inputViewStyle: .keyboard)
         allowsSelfSizing = true
         setupHierarchy()
+        registerObservers()
     }
 
     @available(*, unavailable)
@@ -115,8 +125,19 @@ public final class KeyboardAccessoryBar: UIInputView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private var computedBarHeight: CGFloat {
+        let scaledTitle = UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: 14)
+        let cappedTitle = min(scaledTitle, 24)
+        let pillHeight = max(44, ceil(cappedTitle) + 28)
+        return max(48, pillHeight + 4)
+    }
+
     public override var intrinsicContentSize: CGSize {
-        CGSize(width: UIView.noIntrinsicMetric, height: 48)
+        CGSize(width: UIView.noIntrinsicMetric, height: computedBarHeight)
     }
 
     private var isWideLayout: Bool {
@@ -129,6 +150,76 @@ public final class KeyboardAccessoryBar: UIInputView {
         if outdentButton.isHidden == wide {
             outdentButton.isHidden = !wide
         }
+    }
+
+    private func registerObservers() {
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: KeyboardAccessoryBar, _) in
+            self.handleDynamicTypeChanged()
+        }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleReduceTransparencyStatusDidChange),
+            name: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil
+        )
+    }
+
+    private func handleDynamicTypeChanged() {
+        updateDynamicTypeFonts()
+        pasteHeightConstraint?.constant = max(40, computedBarHeight - 8)
+        invalidateIntrinsicContentSize()
+        setNeedsLayout()
+        reapplyLastStyleIfAvailable()
+    }
+
+    @objc private func handleReduceTransparencyStatusDidChange() {
+        reapplyLastStyleIfAvailable()
+    }
+
+    private func reapplyLastStyleIfAvailable() {
+        guard let inputs = lastStyleInputs else { return }
+        applyStyle(
+            palette: inputs.palette,
+            markdownEnabled: inputs.markdownEnabled,
+            orgModeEnabled: inputs.orgModeEnabled,
+            ghostMathEnabled: inputs.ghostMathEnabled,
+            canUndo: inputs.canUndo,
+            canRedo: inputs.canRedo
+        )
+    }
+
+    private static func makePasteControl(
+        backgroundColor: UIColor,
+        foregroundColor: UIColor,
+        target: (any UIPasteConfigurationSupporting)?
+    ) -> UIPasteControl {
+        let pasteConfig = UIPasteControl.Configuration()
+        pasteConfig.displayMode = .iconOnly
+        pasteConfig.cornerStyle = .medium
+        pasteConfig.baseBackgroundColor = backgroundColor
+        pasteConfig.baseForegroundColor = foregroundColor
+        let control = UIPasteControl(configuration: pasteConfig)
+        control.translatesAutoresizingMaskIntoConstraints = false
+        control.accessibilityLabel = "Paste text, photo, or file"
+        control.target = target
+        return control
+    }
+
+    private func rebuildPasteControl(backgroundColor: UIColor, foregroundColor: UIColor) {
+        let replacement = Self.makePasteControl(
+            backgroundColor: backgroundColor,
+            foregroundColor: foregroundColor,
+            target: pasteTarget
+        )
+        let old = pasteControl
+        leftStack.removeArrangedSubview(old)
+        old.removeFromSuperview()
+        pasteControl = replacement
+        leftStack.insertArrangedSubview(replacement, at: 0)
+        let heightConstraint = replacement.heightAnchor.constraint(equalToConstant: max(40, computedBarHeight - 8))
+        heightConstraint.isActive = true
+        replacement.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        pasteHeightConstraint = heightConstraint
     }
 
     private func setupHierarchy() {
@@ -155,9 +246,9 @@ public final class KeyboardAccessoryBar: UIInputView {
         rightStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(rightStack)
 
-        pasteControl.translatesAutoresizingMaskIntoConstraints = false
-        pasteControl.accessibilityLabel = "Paste plain text"
-        pasteControl.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        let pasteHeight = pasteControl.heightAnchor.constraint(equalToConstant: max(40, computedBarHeight - 8))
+        pasteHeight.isActive = true
+        pasteHeightConstraint = pasteHeight
         pasteControl.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
 
         configurePill(equalsButton, title: "=", symbol: nil, accessibility: "Insert equals for inline math") { [weak self] in
@@ -168,7 +259,7 @@ public final class KeyboardAccessoryBar: UIInputView {
         }
         tabButton.showsMenuAsPrimaryAction = false
         tabButton.accessibilityHint = "Long press for outdent"
-        rebuildTabContextMenu(orgModeEnabled: false)
+        rebuildTabContextMenu(foldingEnabled: false)
 
         configurePill(outdentButton, title: nil, symbol: "arrow.left.to.line", accessibility: "Outdent line") { [weak self] in
             self?.callbacks.onOutdent()
@@ -237,7 +328,51 @@ public final class KeyboardAccessoryBar: UIInputView {
         ])
     }
 
-    private func rebuildTabContextMenu(orgModeEnabled: Bool) {
+    private func updateDynamicTypeFonts() {
+        applyScaledPillTitle(to: equalsButton, title: "=", baseSize: 14)
+        applyScaledPillTitle(to: orgHeadingButton, title: "*", baseSize: 14)
+        applyScaledPillTitle(to: orgTodoButton, title: "TO" + "DO", baseSize: 12.5)
+
+        let symbolSize = min(20, UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: 13.5))
+        let pillSymbolCfg = UIImage.SymbolConfiguration(pointSize: symbolSize, weight: .semibold)
+        for (btn, name) in [
+            (tabButton, "arrow.right.to.line"),
+            (outdentButton, "arrow.left.to.line"),
+            (checkboxButton, "checkmark.square"),
+        ] {
+            if var cfg = btn.configuration {
+                cfg.image = UIImage(systemName: name, withConfiguration: pillSymbolCfg)
+                btn.configuration = cfg
+            }
+        }
+
+        let iconSize = min(21, UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: 15))
+        let iconSymbolCfg = UIImage.SymbolConfiguration(pointSize: iconSize, weight: .medium)
+        for (btn, name) in [
+            (undoButton, "arrow.uturn.backward"),
+            (redoButton, "arrow.uturn.forward"),
+            (dismissButton, "keyboard.chevron.compact.down"),
+        ] {
+            if var cfg = btn.configuration {
+                cfg.image = UIImage(systemName: name, withConfiguration: iconSymbolCfg)
+                btn.configuration = cfg
+            }
+        }
+    }
+
+    private func applyScaledPillTitle(to button: UIButton, title: String, baseSize: CGFloat) {
+        guard var cfg = button.configuration else { return }
+        let scaledFont = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
+            for: .monospacedSystemFont(ofSize: baseSize, weight: .semibold),
+            maximumPointSize: baseSize + 8
+        )
+        var attr = AttributedString(title)
+        attr.uiKit.font = scaledFont
+        cfg.attributedTitle = attr
+        button.configuration = cfg
+    }
+
+    private func rebuildTabContextMenu(foldingEnabled: Bool) {
         var actions: [UIAction] = [
             UIAction(
                 title: "Indent Line",
@@ -252,7 +387,7 @@ public final class KeyboardAccessoryBar: UIInputView {
                 self?.callbacks.onOutdent()
             },
         ]
-        if orgModeEnabled {
+        if foldingEnabled {
             actions.append(
                 UIAction(
                     title: "Cycle Heading Fold",
@@ -263,7 +398,7 @@ public final class KeyboardAccessoryBar: UIInputView {
             )
         }
         tabButton.menu = UIMenu(children: actions)
-        tabButton.accessibilityLabel = orgModeEnabled ? "Indent line or fold Org heading" : "Indent line"
+        tabButton.accessibilityLabel = foldingEnabled ? "Indent line or fold heading" : "Indent line"
     }
 
     private func configurePill(
@@ -283,16 +418,17 @@ public final class KeyboardAccessoryBar: UIInputView {
         if let title {
             let scaledFont = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
                 for: .monospacedSystemFont(ofSize: fontSize, weight: .semibold),
-                maximumPointSize: fontSize + 5
+                maximumPointSize: fontSize + 8
             )
             var attr = AttributedString(title)
             attr.uiKit.font = scaledFont
             config.attributedTitle = attr
         }
         if let symbol {
+            let symbolSize = min(20, UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: 13.5))
             config.image = UIImage(
                 systemName: symbol,
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: symbolSize, weight: .semibold)
             )
         }
         button.configuration = config
@@ -310,9 +446,10 @@ public final class KeyboardAccessoryBar: UIInputView {
     ) {
         var config = UIButton.Configuration.plain()
         config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8)
+        let iconSize = min(21, UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: 15))
         config.image = UIImage(
             systemName: symbol,
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: iconSize, weight: .medium)
         )
         button.configuration = config
         button.accessibilityLabel = accessibility
@@ -321,17 +458,34 @@ public final class KeyboardAccessoryBar: UIInputView {
         button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
     }
 
-    private static func rgbaFingerprint(_ color: UIColor) -> UInt32 {
-        var r: CGFloat = 0
-        var g: CGFloat = 0
-        var b: CGFloat = 0
-        var a: CGFloat = 0
-        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+    private static func packRGBA(r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) -> UInt32 {
         let ri = UInt32(max(0, min(255, Int(round(r * 255)))))
         let gi = UInt32(max(0, min(255, Int(round(g * 255)))))
         let bi = UInt32(max(0, min(255, Int(round(b * 255)))))
         let ai = UInt32(max(0, min(255, Int(round(a * 255)))))
         return (ri << 24) | (gi << 16) | (bi << 8) | ai
+    }
+
+    private func rgbaFingerprint(_ color: UIColor) -> UInt32 {
+        let resolved = color.resolvedColor(with: traitCollection)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        if resolved.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return Self.packRGBA(r: r, g: g, b: b, a: a)
+        }
+        var white: CGFloat = 0
+        if resolved.getWhite(&white, alpha: &a) {
+            return Self.packRGBA(r: white, g: white, b: white, a: a)
+        }
+        if let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+           let converted = resolved.cgColor.converted(to: srgb, intent: .defaultIntent, options: nil),
+           let comps = converted.components, comps.count >= 3 {
+            let alpha = comps.count >= 4 ? comps[3] : converted.alpha
+            return Self.packRGBA(r: comps[0], g: comps[1], b: comps[2], a: alpha)
+        }
+        return 0
     }
 
     public func applyStyle(
@@ -342,8 +496,21 @@ public final class KeyboardAccessoryBar: UIInputView {
         canUndo: Bool,
         canRedo: Bool
     ) {
+        lastStyleInputs = StyleInputs(
+            palette: palette,
+            markdownEnabled: markdownEnabled,
+            orgModeEnabled: orgModeEnabled,
+            ghostMathEnabled: ghostMathEnabled,
+            canUndo: canUndo,
+            canRedo: canRedo
+        )
+
         let isMatte = UIAccessibility.isReduceTransparencyEnabled || palette.isHighContrast
         let wide = isWideLayout
+        let pillBG = palette.uiBgElevated.withAlphaComponent(isMatte ? 1.0 : 0.82)
+        let pillBGRGBA = rgbaFingerprint(pillBG)
+        let fgPrimaryRGBA = rgbaFingerprint(palette.uiFgPrimary)
+
         let nextCache = StyleCache(
             isMatte: isMatte,
             isDark: palette.isDark,
@@ -354,12 +521,15 @@ public final class KeyboardAccessoryBar: UIInputView {
             canUndo: canUndo,
             canRedo: canRedo,
             isWideLayout: wide,
-            bgCanvasRGBA: Self.rgbaFingerprint(palette.uiBgCanvas),
-            bgElevatedRGBA: Self.rgbaFingerprint(palette.uiBgElevated),
-            fgPrimaryRGBA: Self.rgbaFingerprint(palette.uiFgPrimary),
-            ghostFGRGBA: Self.rgbaFingerprint(palette.uiGhostFG)
+            contentSizeCategory: traitCollection.preferredContentSizeCategory,
+            bgCanvasRGBA: rgbaFingerprint(palette.uiBgCanvas),
+            bgElevatedRGBA: rgbaFingerprint(palette.uiBgElevated),
+            fgPrimaryRGBA: fgPrimaryRGBA,
+            ghostFGRGBA: rgbaFingerprint(palette.uiGhostFG),
+            pillBGRGBA: pillBGRGBA
         )
         guard nextCache != lastStyleCache else { return }
+        let previousCache = lastStyleCache
         lastStyleCache = nextCache
 
         blurView.isHidden = isMatte
@@ -368,7 +538,7 @@ public final class KeyboardAccessoryBar: UIInputView {
             blurView.effect = UIBlurEffect(style: style)
         }
         backgroundColor = isMatte ? palette.uiBgElevated : palette.uiBgCanvas.withAlphaComponent(0.35)
-        topHairline.backgroundColor = UIColor(palette.borderSubtle)
+        topHairline.backgroundColor = palette.uiBorderSubtle
 
         equalsButton.isHidden = !ghostMathEnabled
         outdentButton.isHidden = !wide
@@ -376,12 +546,19 @@ public final class KeyboardAccessoryBar: UIInputView {
         orgTodoButton.isHidden = !orgModeEnabled
         checkboxButton.isHidden = !(markdownEnabled || orgModeEnabled)
 
-        if orgModeEnabled != lastOrgModeEnabled {
-            lastOrgModeEnabled = orgModeEnabled
-            rebuildTabContextMenu(orgModeEnabled: orgModeEnabled)
+        let prevFolding = (previousCache?.orgModeEnabled ?? false) || (previousCache?.markdownEnabled ?? false)
+        let nextFolding = orgModeEnabled || markdownEnabled
+        if previousCache == nil || prevFolding != nextFolding {
+            rebuildTabContextMenu(foldingEnabled: nextFolding)
         }
 
-        let pillBG = palette.uiBgElevated.withAlphaComponent(isMatte ? 1.0 : 0.82)
+        if previousCache == nil
+            || previousCache?.pillBGRGBA != pillBGRGBA
+            || previousCache?.fgPrimaryRGBA != fgPrimaryRGBA
+            || previousCache?.isDark != palette.isDark {
+            rebuildPasteControl(backgroundColor: pillBG, foregroundColor: palette.uiFgPrimary)
+        }
+
         for btn in [equalsButton, tabButton, outdentButton, orgHeadingButton, orgTodoButton, checkboxButton] {
             var cfg = btn.configuration ?? UIButton.Configuration.plain()
             cfg.background.backgroundColor = pillBG
@@ -395,7 +572,6 @@ public final class KeyboardAccessoryBar: UIInputView {
             btn.configuration = cfg
         }
 
-        // Match UIPasteControl to light/dark palette via system semantic colors (zero white-on-white contrast loss)
         overrideUserInterfaceStyle = palette.isDark ? .dark : .light
 
         undoButton.tintColor = palette.uiFgPrimary

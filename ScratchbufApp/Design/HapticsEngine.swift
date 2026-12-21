@@ -28,7 +28,9 @@ public final class HapticsEngine {
         guard isEnabled else { return }
         #if canImport(UIKit)
         lightImpact.prepare()
+        mediumImpact.prepare()
         selectionGen.prepare()
+        notificationGen.prepare()
         #endif
     }
 
