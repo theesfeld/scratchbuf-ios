@@ -109,7 +109,7 @@ public struct ScratchEditorView: UIViewRepresentable {
         weak var accessoryBar: KeyboardAccessoryBar?
 
         let styler = EditorStyler()
-        lazy var overlayManager = EditorOverlayManager(
+        lazy var overlayManager: EditorOverlayManager = EditorOverlayManager(
             callbacks: EditorOverlayManager.Callbacks(
                 onCommitGhost: { [weak self] ghost, rev in if let self, let tv = self.textView { self.commitGhost(ghost, expectedRevision: rev, appendNewline: false, in: tv) } },
                 onCopyGhostResult: { [weak self] ghost in
