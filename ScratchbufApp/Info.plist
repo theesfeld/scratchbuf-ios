@@ -26,18 +26,6 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>LSSupportsOpeningDocumentsInPlace</key>
-	<true/>
-	<key>UIFileSharingEnabled</key>
-	<true/>
-	<key>NSSupportsLiveActivities</key>
-	<true/>
-	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
-	<false/>
-	<key>NSUserActivityTypes</key>
-	<array>
-		<string>com.theesfeld.scratchbuf.buffer</string>
-	</array>
 	<key>UIAppFonts</key>
 	<array>
 		<string>IntelOneMono-Regular.ttf</string>

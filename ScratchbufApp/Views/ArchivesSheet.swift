@@ -22,19 +22,7 @@ public struct ArchivesSheet: View {
                     ContentUnavailableView {
                         Label("No Snapshots Yet", systemImage: "archivebox")
                     } description: {
-                        Text("Clearing or replacing *scratch* — or resolving a file sync conflict — automatically saves a lossless backup here.")
-                    } actions: {
-                        if !store.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Button("Save Snapshot Now") {
-                                haptics.subtleTap()
-                                _ = store.saveArchiveSnapshot(
-                                    content: store.bufferText,
-                                    reason: .manual,
-                                    preferences: preferences
-                                )
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
+                        Text(verbatim: "Clearing or replacing *scratch* — or resolving a file sync conflict — automatically saves a lossless backup here.")
                     }
                 } else {
                     List {
@@ -64,7 +52,7 @@ public struct ArchivesSheet: View {
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(palette.accent)
                                     }
-                                    Text(snapshot.previewExcerpt.isEmpty ? "(blank)" : snapshot.previewExcerpt)
+                                    Text(verbatim: snapshot.previewExcerpt.isEmpty ? "(blank)" : snapshot.previewExcerpt)
                                         .font(.system(.footnote, design: .monospaced))
                                         .foregroundStyle(palette.fgPrimary)
                                         .lineLimit(2)
@@ -96,20 +84,6 @@ public struct ArchivesSheet: View {
             .navigationTitle("Archive Snapshots")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        haptics.subtleTap()
-                        _ = store.saveArchiveSnapshot(
-                            content: store.bufferText,
-                            reason: .manual,
-                            preferences: preferences
-                        )
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .disabled(store.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityLabel("Save snapshot now")
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                         .fontWeight(.semibold)
@@ -140,7 +114,7 @@ private struct ArchiveDetailView: View {
 
     var body: some View {
         ScrollView {
-            Text(snapshot.content)
+            Text(verbatim: snapshot.content)
                 .font(.system(.callout, design: .monospaced))
                 .foregroundStyle(palette.fgPrimary)
                 .frame(maxWidth: .infinity, alignment: .leading)

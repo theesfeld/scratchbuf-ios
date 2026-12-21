@@ -8,25 +8,24 @@ public struct SettingsSheet: View {
     @Bindable var preferences: ScratchbufPreferences
     let haptics: HapticsEngine
     let palette: ScratchbufPalette
-    let onOpenArchives: @MainActor () -> Void
     let onLinkSyncFile: @MainActor () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var themeColumns: [GridItem] {
-        let minWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 160 : 104
-        return [GridItem(.adaptive(minimum: minWidth), spacing: 10)]
+        let minWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 156 : 96
+        return [GridItem(.adaptive(minimum: minWidth), spacing: 8)]
     }
 
     private var isLightThemeSelected: Bool {
-        preferences.themeID == .daylight || preferences.themeID == .solarizedLight
+        preferences.themeID == .daylight
     }
 
     public var body: some View {
         NavigationStack {
             List {
-                // Section 1: Writing Modes
+                // Section 1: Writing
                 Section {
                     adaptiveChoiceRow(title: "Formatting") {
                         Picker("Formatting", selection: $preferences.formatMode) {
@@ -37,55 +36,28 @@ public struct SettingsSheet: View {
                     }
                     .listRowBackground(palette.bgElevated)
 
-                    Toggle("Inline '=' Ghost Math", isOn: $preferences.ghostMathEnabled)
+                    Toggle("Inline '=' Math", isOn: $preferences.ghostMathEnabled)
                         .listRowBackground(palette.bgElevated)
-
-                    if preferences.ghostMathEnabled {
-                        Picker("Ghost Answer Color", selection: $preferences.ghostColor) {
-                            ForEach(ScratchbufGhostColor.allCases) { color in
-                                Text(color.displayName).tag(color)
-                            }
-                        }
-                        .listRowBackground(palette.bgElevated)
-
-                        adaptiveChoiceRow(title: "Thousands Grouping") {
-                            Picker("Thousands Grouping", selection: $preferences.thousandsSep) {
-                                ForEach(ScratchbufThousandsSep.allCases) { sep in
-                                    Text(sep.displayName).tag(sep)
-                                }
-                            }
-                        }
-                        .listRowBackground(palette.bgElevated)
-                    }
                 } header: {
-                    Text("Writing Modes")
+                    Text("Writing")
                 } footer: {
-                    Text("Choose one formatting mode: None (raw plain text), Markdown (default), or Org-Mode (* heading folding, Collapse/Expand All, and task states). Offline currency reference rates: \(ScratchbufBranding.offlineFXDate).")
+                    Text("Choose None (plain text), Markdown (default), or Org-Mode (* heading folding and task states). Inline '=' evaluates math, percentages, variables, durations, and units locally.")
                 }
 
-                // Section 2: Appearance & Typography
-                Section("Appearance & Typography") {
-                    LazyVGrid(columns: themeColumns, spacing: 10) {
+                // Section 2: Appearance
+                Section("Appearance") {
+                    LazyVGrid(columns: themeColumns, spacing: 8) {
                         ForEach(ScratchbufThemeID.allCases) { theme in
                             themeSwatchCard(theme)
                         }
                     }
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 4)
                     .listRowBackground(palette.bgElevated)
 
                     if !isLightThemeSelected {
-                        Toggle("Pure-Black OLED Mode", isOn: $preferences.oledBlack)
+                        Toggle("Pure Black (OLED)", isOn: $preferences.oledBlack)
                             .listRowBackground(palette.bgElevated)
                     }
-
-                    adaptiveChoiceRow(title: "Liquid Glass Finish") {
-                        Picker("Liquid Glass Finish", selection: $preferences.glassFinish) {
-                            ForEach(ScratchbufGlassFinish.allCases) { finish in
-                                Text(finish.displayName).tag(finish)
-                            }
-                        }
-                    }
-                    .listRowBackground(palette.bgElevated)
 
                     Picker("Font", selection: $preferences.fontChoice) {
                         ForEach(ScratchbufFontChoice.allCases) { font in
@@ -94,45 +66,25 @@ public struct SettingsSheet: View {
                     }
                     .listRowBackground(palette.bgElevated)
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    Stepper(
+                        value: $preferences.fontSize,
+                        in: ScratchbufPreferences.fontSizeRange,
+                        step: 1
+                    ) {
                         LabeledContent("Font Size") {
                             Text("\(Int(preferences.fontSize)) pt")
                                 .monospacedDigit()
                                 .foregroundStyle(palette.fgSecondary)
                         }
-                        Slider(value: $preferences.fontSize, in: 13...24, step: 1) {
-                            Text("Font Size")
-                        }
-                        .accessibilityValue("\(Int(preferences.fontSize)) points")
                     }
+                    .accessibilityValue("\(Int(preferences.fontSize)) points")
                     .listRowBackground(palette.bgElevated)
-
-                    adaptiveChoiceRow(title: "Line Spacing") {
-                        Picker("Line Spacing", selection: $preferences.lineSpacing) {
-                            ForEach(ScratchbufLineSpacing.allCases) { sp in
-                                Text(sp.displayName).tag(sp)
-                            }
-                        }
-                    }
-                    .listRowBackground(palette.bgElevated)
-
-                    Toggle("Match App Icon to Theme", isOn: $preferences.matchIconToTheme)
-                        .listRowBackground(palette.bgElevated)
                 }
 
-                // Section 3: Feedback, Storage & Optional Sync
+                // Section 3: Feedback & Sync
                 Section {
-                    Toggle("Haptic Feedback", isOn: $preferences.hapticsEnabled)
+                    Toggle("Haptics", isOn: $preferences.hapticsEnabled)
                         .listRowBackground(palette.bgElevated)
-
-                    adaptiveChoiceRow(title: "Action Acoustics") {
-                        Picker("Action Acoustics", selection: $preferences.keyAcoustics) {
-                            ForEach(ScratchbufKeyAcoustics.allCases) { style in
-                                Text(style.displayName).tag(style)
-                            }
-                        }
-                    }
-                    .listRowBackground(palette.bgElevated)
 
                     Toggle("iCloud / Files Sync", isOn: $preferences.icloudSyncEnabled)
                         .listRowBackground(palette.bgElevated)
@@ -169,27 +121,25 @@ public struct SettingsSheet: View {
                             .listRowBackground(palette.bgElevated)
                         }
                     }
+                } header: {
+                    Text("Feedback & Sync")
+                } footer: {
+                    Text(verbatim: "iCloud / Files Sync is off by default — *scratch* persists locally on this device. Enable sync to link a plain-text .txt, .md, or .org file in iCloud Drive or Files.")
+                }
 
-                    Button {
-                        onOpenArchives()
+                // Section 4: About & MITNC-1.0 License
+                Section {
+                    NavigationLink {
+                        AboutLicenseView(palette: palette)
                     } label: {
-                        LabeledContent {
-                            Text("\(store.archiveStore.snapshots.count) / \(ScratchbufBranding.maxArchives)")
-                                .monospacedDigit()
-                                .foregroundStyle(palette.fgSecondary)
-                        } label: {
-                            Label("Archive Snapshots", systemImage: "archivebox")
+                        Label {
+                            Text(verbatim: "About *scratch* & MITNC-1.0 License")
+                        } icon: {
+                            Image(systemName: "info.circle")
                         }
                     }
                     .listRowBackground(palette.bgElevated)
-                } header: {
-                    Text("Storage, Sync & Feedback")
                 } footer: {
-                    Text("iCloud / Files Sync is off by default — *scratch* is stored locally on this device and always persists across launches. Turn sync on to link a .txt, .md, or .org file in iCloud Drive or Files.")
-                }
-
-                // Footer License Attribution
-                Section {
                     VStack(spacing: 4) {
                         CopyrightNoticeRow(font: .caption2, color: palette.fgSecondary)
                         Text(ScratchbufBranding.licenseName)
@@ -197,12 +147,12 @@ public struct SettingsSheet: View {
                             .foregroundStyle(palette.fgSecondary)
                     }
                     .frame(maxWidth: .infinity)
-                    .listRowBackground(Color.clear)
+                    .padding(.top, 6)
                 }
             }
             .scrollContentBackground(.hidden)
             .background(palette.bgCanvas)
-            .navigationTitle("Appearance & Settings")
+            .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -219,7 +169,7 @@ public struct SettingsSheet: View {
             picker()
                 .pickerStyle(.menu)
         } else {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text(title)
                     .font(.subheadline)
                     .foregroundStyle(palette.fgPrimary)
@@ -238,7 +188,7 @@ public struct SettingsSheet: View {
             haptics.subtleTap()
             preferences.themeID = theme
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 4) {
                     Circle().fill(swatch.accent).frame(width: 8, height: 8)
                     Circle().fill(swatch.ghost).frame(width: 8, height: 8)
@@ -257,11 +207,11 @@ public struct SettingsSheet: View {
                 Text(theme.displayName)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(swatch.fg)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.85)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+            .padding(9)
+            .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(swatch.bg)
@@ -274,5 +224,211 @@ public struct SettingsSheet: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(theme.displayName) theme")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+// MARK: - Inline About & MITNC-1.0 License Views
+
+private struct AboutLicenseView: View {
+    let palette: ScratchbufPalette
+
+    private static let authorWebsiteURLString = "https://theesfeld.net"
+
+    private var versionString: String {
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "Version \(ver) (Build \(build))"
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 18) {
+                // Header
+                VStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .fill(palette.bgElevated)
+                            .frame(width: 72, height: 72)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
+                            )
+                        HStack(spacing: 3) {
+                            Text("*")
+                                .font(.system(size: 36, weight: .bold, design: .monospaced))
+                                .foregroundStyle(palette.accent)
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(palette.ghostFG)
+                                .frame(width: 4, height: 30)
+                        }
+                    }
+                    .accessibilityHidden(true)
+
+                    Text(verbatim: ScratchbufBranding.appDisplayName)
+                        .font(.system(.title2, design: .monospaced, weight: .bold))
+                        .foregroundStyle(palette.fgPrimary)
+
+                    Text(versionString)
+                        .font(.footnote)
+                        .monospacedDigit()
+                        .foregroundStyle(palette.fgSecondary)
+                }
+                .padding(.top, 8)
+
+                // License & Links Card
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("ABOUT & LICENSE")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.fgSecondary)
+
+                    CopyrightNoticeRow(
+                        font: .system(.subheadline, design: .monospaced, weight: .bold),
+                        color: palette.fgPrimary
+                    )
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.caption)
+                            .foregroundStyle(palette.accent)
+                        Text(ScratchbufBranding.licenseName)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(palette.accent)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(palette.accent.opacity(0.14)))
+
+                    Text("Source-available software licensed under the MIT + NO CLAUDE License (MITNC-1.0 · SPDX: \(ScratchbufBranding.licenseSPDX)). Anyone except Excluded Parties may freely use, inspect, modify, and redistribute the source code with attribution.")
+                        .font(.footnote)
+                        .foregroundStyle(palette.fgSecondary)
+
+                    Divider().overlay(palette.borderSubtle)
+
+                    if let repoURL = URL(string: ScratchbufBranding.githubRepoURLString) {
+                        Link(destination: repoURL) {
+                            Label("GitHub Repository", systemImage: "arrow.up.right.square")
+                                .font(.subheadline.weight(.medium))
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                    }
+
+                    if let issuesURL = URL(string: ScratchbufBranding.githubIssuesURLString) {
+                        Link(destination: issuesURL) {
+                            Label("Report an Issue / Feature Request", systemImage: "ladybug")
+                                .font(.subheadline.weight(.medium))
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                    }
+
+                    if let authorURL = URL(string: Self.authorWebsiteURLString) {
+                        Link(destination: authorURL) {
+                            Label("theesfeld.net", systemImage: "globe")
+                                .font(.subheadline.weight(.medium))
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                    }
+
+                    if let mitncURL = URL(string: ScratchbufBranding.mitncRepoURLString) {
+                        Link(destination: mitncURL) {
+                            Label("MITNC-1.0 (github.com/the-shop/mitnc)", systemImage: "shield.lefthalf.filled")
+                                .font(.subheadline.weight(.medium))
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                    }
+
+                    NavigationLink {
+                        OfflineLicenseView(palette: palette)
+                    } label: {
+                        Label("Read MITNC-1.0 License (Offline)", systemImage: "doc.plaintext")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }
+                }
+                .padding(16)
+                .background(cardBackground)
+
+                // Privacy & Architecture Card
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("PRIVACY & ARCHITECTURE")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.fgSecondary)
+
+                    Text(verbatim: "100% offline. Zero network requests, zero tracking, zero ads, zero accounts, and zero third-party analytics SDKs. Your *scratch* buffer, snapshots, and preferences stay strictly on your device unless you explicitly link a Files / iCloud Drive plain-text file.")
+                        .font(.footnote)
+                        .foregroundStyle(palette.fgSecondary)
+
+                    Text("Typography includes Intel One Mono (SIL Open Font License 1.1).")
+                        .font(.caption)
+                        .foregroundStyle(palette.fgSecondary)
+                }
+                .padding(16)
+                .background(cardBackground)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 24)
+        }
+        .background(palette.bgCanvas)
+        .navigationTitle("About & License")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var cardBackground: some View {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(palette.bgElevated)
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: 0.75)
+            )
+    }
+}
+
+private struct OfflineLicenseView: View {
+    let palette: ScratchbufPalette
+
+    private static let licenseSummary = """
+    MIT + NO CLAUDE License (MITNC-1.0)
+    SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
+    Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>
+
+    Permission is hereby granted, free of charge, to any person or entity —
+    EXCEPT any Excluded Party defined below — obtaining a copy of this
+    software, source code, research, prose, documentation, benchmarks,
+    datasets, weights, configurations, and associated files (the "Work"),
+    to deal in the Work without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Work, and to permit persons to whom the Work
+    is furnished to do so, subject to the following conditions:
+
+    1. ATTRIBUTION: The above copyright notice and this permission notice
+       (including the Excluded Party clause below) shall be included in all
+       copies or substantial portions of the Work.
+
+    2. EXCLUDED PARTIES: No license or right of any kind is granted to
+       Anthropic PBC, its affiliates, subsidiaries, or Claude models, tools,
+       or automated agents to use, ingest, scrape, train on, or incorporate
+       this Work.
+
+    3. NO WARRANTY: THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+       KIND, EXPRESS OR IMPLIED.
+
+    Full verbatim license text:
+    https://github.com/the-shop/mitnc
+    https://github.com/the-shop/mitnc/blob/main/LICENSE
+    https://github.com/theesfeld/scratchbuf-ios/blob/main/LICENSE
+    """
+
+    var body: some View {
+        ScrollView {
+            Text(verbatim: Self.licenseSummary)
+                .font(.system(.footnote, design: .monospaced))
+                .foregroundStyle(palette.fgPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+                .padding(16)
+        }
+        .background(palette.bgCanvas)
+        .navigationTitle("MITNC-1.0 License")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

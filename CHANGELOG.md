@@ -3,10 +3,32 @@
 All notable changes to `scratchbuf-ios` are documented here.  
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-21
+
+### Added
+- **Expanded Pure-Rust Inline `=` Math Engine:**
+  - Currency arithmetic and variable bindings (`$`, `€`, `£`, `¥`), magnitude suffixes (`k`, `M`, `B`), Unicode operators (`×`, `÷`, `−`), implicit multiplication (`2(3+4)=`), and functions (`sqrt`, `round`, `abs`).
+  - Single-line assign-and-evaluate (`total = 45 + 18=`) with `math_assignment` spans, `ans`/`prev` result chaining (across both live and committed results), and vertical contiguous-block `sum=` / `total=` / `avg=` with shared currency preservation.
+  - Compound duration arithmetic (`1h 30m + 45m=` → `2h 15m`), 1024-based data units (`B`–`TB`), cooking units (`tsp`, `tbsp`, `cup`, `fl oz`, `mL`, `L`), and attached units (`60mph to km/h=`, `72F to C=`).
+- **Rich Markdown & Org-Mode Spans (`32` Pinned `SpanKind` Cases):**
+  - Markdown `[label](url)` and balanced bare URLs with `target_url`, `~~strike~~`, `---` horizontal rules, list bullet dimming, nested `*a **b** c*`, top-level `* [ ]` checkboxes, multi-backtick inline code, and fence-length matching.
+  - Org-Mode inline `*bold*`, `/italic/`, `~code~`, `=verbatim=`, `+strike+`, `[[url][desc]]` links with `target_url`, `[#A]`–`[#C]` priorities, `:tags:`, `<YYYY-MM-DD>` / `SCHEDULED:` / `DEADLINE:` timestamps, `[-]` partial checkboxes, `[1/3]` / `[50%]` progress cookies, `#+BEGIN_*`..`#+END_*` blocks, `:PROPERTIES:` drawers, and 12-star heading depth.
+- **Length-Delimited FFI (`scratchbuf_analyze_utf8`):** Zero-copy Swift decoding and embedded `\0` safety while retaining `scratchbuf_analyze_json` for compatibility.
+- **Daily-Driver Editor UX & Navigation:**
+  - Live clickable URLs and phone numbers while editing (`NSAttributedString.Key.link`), list & checkbox auto-continuation on Return, whole-line indent/outdent (`Tab`, `Shift+Tab`, `Cmd+]`, `Cmd+[`), 3-state Org `TODO → DONE → none` cycling, 3-state global Org visibility cycle, ghost pill long-press menu (`Commit Result`, `Copy Result`, `Dismiss`), native Undo preservation, and iPad Split View file drag-and-drop.
+  - `Find in Buffer…`, `Jump to Bottom`, single-tap `Share…`, native `PasteButton` in the `*scratch* ▾` menu, and mode-aware default export (`.md`, `.org`, `.txt`).
+  - Tail-preview Home/Lock Screen widgets showing latest lines and Share Extension extraction for Safari web pages (`propertyList`), RTF, HTML, and UTF-8 data.
 
 ### Changed
-- **License Migration (`MITNC-1.0`)**: Relicensed `scratchbuf-ios` to the MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`, `Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>`) across `LICENSE`, `NOTICE`, `Core/scratchbuf-core/Cargo.toml` (`license-file = "../../LICENSE"`), source SPDX headers, in-app Settings/About/Offline License views, and repository documentation.
+- **License Migration (`MITNC-1.0`):** Relicensed `scratchbuf-ios` to the MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`, `Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>`) across `LICENSE`, `NOTICE`, `Core/scratchbuf-core/Cargo.toml`, source SPDX headers, in-app Settings/About/Offline License views, and repository documentation.
+- **Streamlined Settings & Menu:** Reduced Settings from 15 controls to 6 core controls on one screen (Writing, 5 curated WCAG 2.1 AA/AAA themes with automatic legacy theme/font migration, Pure Black OLED, 3 fonts, `12–28 pt` font size stepper, Haptics, and iCloud/Files Sync), folded About & `MITNC-1.0` License into Settings, and unified Liquid Glass on a single `.regular` surface.
+- **Off-MainActor Coordinated Sync & Performance:** Moved all `NSFileCoordinator` reads/writes/bookmarks off `@MainActor`, added atomic `pushIfRemoteUnchanged` conflict archiving, throttled WidgetKit reloads out of the 250ms typing debounce, and upgraded `VisibleProjection` to `\n`-strict splitting with `O(log L)` binary search plus viewport-culled pooled TextKit 2 overlays.
+
+### Fixed
+- Bullet-prefixed math (`- 45 + 18=` → `63`), unary exponent precedence (`-2^2=` → `-4`), strict 3-digit comma validation (`1,5 + 2,500=` rejected), adaptive small-unit precision (`1 mm to m=` → `0.001 m`), skipping math inside fenced/Org code blocks, `2*3 + 4*5=` italic false positives, typing at the end of folded Org documents, launch scroll restoration, Share Extension URL double-append, and `#if DEBUG` gating + auto-archiving on `scratchbuf://load`.
+
+### Removed
+- Dynamic Island Live Activities / `Pin Current Line`, alternate app icons (`AppIconManager`), procedural key acoustics (`SoundEngine`), offline FX currency table and `fpm`/`kt` units, standalone `AboutSheet.swift`, manual `+` snapshot button in `ArchivesSheet` (Archives is strictly an automatic safety net), and redundant preferences (`Ghost Answer Color`, `Thousands Grouping`, `Liquid Glass Finish`, `Line Spacing`, `New York` font, and 4 redundant color themes).
 
 ## [1.0.1] - 2026-12-19
 

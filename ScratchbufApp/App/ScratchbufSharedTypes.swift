@@ -4,8 +4,8 @@
 import CryptoKit
 import Foundation
 import Security
-#if canImport(ActivityKit)
-import ActivityKit
+#if canImport(SwiftUI)
+import SwiftUI
 #endif
 
 // MARK: - Branding & Identifiers
@@ -26,11 +26,9 @@ public enum ScratchbufBranding: Sendable {
     public static let snapshotAccount = "shared_snapshot"
     public static let pendingAppendsAccount = "pending_appends"
     public static let urlScheme = "scratchbuf"
-    public static let handoffActivityType = "com.theesfeld.scratchbuf.buffer"
     public static let maxPendingAppends = 64
     public static let maxBufferBytes = 1_048_576
     public static let maxArchives = 50
-    public static let offlineFXDate = "2026-12-19"
 }
 
 // MARK: - Canonical Timestamp & Digest Utilities
@@ -77,18 +75,14 @@ public enum ScratchbufCodec: Sendable {
     }
 }
 
-// MARK: - Shared Theme IDs (Used Across App, Widgets, Share Sheet & Live Activity)
+// MARK: - Shared Theme IDs (5 Curated Palettes Across App, Widgets & Share Sheet)
 
 public enum ScratchbufThemeID: String, CaseIterable, Identifiable, Codable, Sendable {
     case auto = "system"
     case tokyoNight = "tokyo_night"
     case daylight = "daylight"
-    case catppuccin = "catppuccin"
     case gruvbox = "gruvbox"
     case nord = "nord"
-    case dracula = "dracula"
-    case solarizedDark = "solarized_dark"
-    case solarizedLight = "solarized_light"
 
     public var id: String { rawValue }
 
@@ -97,131 +91,227 @@ public enum ScratchbufThemeID: String, CaseIterable, Identifiable, Codable, Send
         case .auto: "Auto"
         case .tokyoNight: "Tokyo Night"
         case .daylight: "Daylight Paper"
-        case .catppuccin: "Catppuccin"
         case .gruvbox: "Gruvbox"
         case .nord: "Nord"
-        case .dracula: "Dracula"
-        case .solarizedDark: "Solarized Dark"
-        case .solarizedLight: "Solarized Light"
+        }
+    }
+
+    /// Maps current and legacy persisted theme identifiers so existing users never lose preferences.
+    public static func fromPersistedRawValue(_ raw: String?) -> ScratchbufThemeID {
+        guard let raw else { return .auto }
+        if let direct = ScratchbufThemeID(rawValue: raw) {
+            return direct
+        }
+        switch raw {
+        case "catppuccin", "dracula", "solarized_dark", "solarizedDark":
+            return .tokyoNight
+        case "solarized_light", "solarizedLight":
+            return .daylight
+        case "high_contrast", "highContrast":
+            return .auto
+        default:
+            return .auto
         }
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
-        let raw = (try? container.decode(String.self)) ?? "system"
-        self = ScratchbufThemeID(rawValue: raw) ?? .auto
+        let raw = try? container.decode(String.self)
+        self = Self.fromPersistedRawValue(raw)
     }
 }
 
-// MARK: - Shared Keychain IPC DTOs (JSONphile + Metadataphile Compliant)
+// MARK: - Single Source of Truth Palette (Shared Between App & Widgets)
 
-public struct ScratchbufKeychainSnapshot: Codable, Sendable, Equatable {
+public struct ScratchbufRGB: Sendable, Equatable, Hashable {
+    public let red: Double
+    public let green: Double
+    public let blue: Double
+
+    public init(red: Double, green: Double, blue: Double) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+    }
+
+    public init(hex: UInt32) {
+        self.red = Double((hex >> 16) & 0xFF) / 255.0
+        self.green = Double((hex >> 8) & 0xFF) / 255.0
+        self.blue = Double(hex & 0xFF) / 255.0
+    }
+
+    public var tuple: (Double, Double, Double) {
+        (red, green, blue)
+    }
+
+    #if canImport(SwiftUI)
+    public var color: Color {
+        Color(red: red, green: green, blue: blue)
+    }
+    #endif
+}
+
+/// WCAG 2.1 AA/AAA verified shared palette for the 5 curated themes.
+/// Used directly by `ScratchbufPreviewWidget` and `ScratchbufPalette` as one single source of truth.
+public struct ScratchbufWidgetPalette: Sendable, Equatable {
+    public let isDark: Bool
+    public let bgRGB: ScratchbufRGB
+    public let fgRGB: ScratchbufRGB
+    public let mutedRGB: ScratchbufRGB
+    public let accentRGB: ScratchbufRGB
+    public let ghostRGB: ScratchbufRGB
+
+    #if canImport(SwiftUI)
+    public var bg: Color { bgRGB.color }
+    public var fg: Color { fgRGB.color }
+    public var muted: Color { mutedRGB.color }
+    public var accent: Color { accentRGB.color }
+    public var ghost: Color { ghostRGB.color }
+    #endif
+
+    public static func resolve(
+        theme: ScratchbufThemeID,
+        oledBlack: Bool = false,
+        isDarkSystem: Bool = true,
+        isHighContrast: Bool = false
+    ) -> ScratchbufWidgetPalette {
+        let effective: ScratchbufThemeID = switch theme {
+        case .auto: isDarkSystem ? .tokyoNight : .daylight
+        default: theme
+        }
+
+        switch effective {
+        case .daylight:
+            return ScratchbufWidgetPalette(
+                isDark: false,
+                bgRGB: ScratchbufRGB(hex: 0xFAF9F5),
+                fgRGB: ScratchbufRGB(hex: 0x1C1D22),
+                mutedRGB: ScratchbufRGB(hex: isHighContrast ? 0x1C1D22 : 0x4E5260),
+                accentRGB: ScratchbufRGB(hex: isHighContrast ? 0x153BA8 : 0x1D4ED8),
+                ghostRGB: ScratchbufRGB(hex: isHighContrast ? 0x6E3500 : 0x8A4300)
+            )
+        case .gruvbox:
+            return ScratchbufWidgetPalette(
+                isDark: true,
+                bgRGB: ScratchbufRGB(hex: oledBlack ? 0x000000 : 0x282828),
+                fgRGB: ScratchbufRGB(hex: 0xEBDBB2),
+                mutedRGB: ScratchbufRGB(hex: isHighContrast ? 0xEBDBB2 : 0xC9BA9E),
+                accentRGB: ScratchbufRGB(hex: isHighContrast ? 0xB8DDD0 : 0x9AC1B2),
+                ghostRGB: ScratchbufRGB(hex: 0xFBBF24)
+            )
+        case .nord:
+            return ScratchbufWidgetPalette(
+                isDark: true,
+                bgRGB: ScratchbufRGB(hex: oledBlack ? 0x000000 : 0x2E3440),
+                fgRGB: ScratchbufRGB(hex: 0xECEFF4),
+                mutedRGB: ScratchbufRGB(hex: isHighContrast ? 0xECEFF4 : 0xD8DEE9),
+                accentRGB: ScratchbufRGB(hex: isHighContrast ? 0xB9E6F4 : 0x98D2E3),
+                ghostRGB: ScratchbufRGB(hex: 0xFBBF24)
+            )
+        case .auto, .tokyoNight:
+            return ScratchbufWidgetPalette(
+                isDark: true,
+                bgRGB: ScratchbufRGB(hex: oledBlack ? 0x000000 : 0x16161E),
+                fgRGB: ScratchbufRGB(hex: 0xE4E8F5),
+                mutedRGB: ScratchbufRGB(hex: isHighContrast ? 0xE4E8F5 : 0xA6AEC7),
+                accentRGB: ScratchbufRGB(hex: isHighContrast ? 0xA8C5FF : 0x82AAFF),
+                ghostRGB: ScratchbufRGB(hex: 0xFBBF24)
+            )
+        }
+    }
+
+    #if canImport(SwiftUI)
+    public static func resolve(
+        theme: ScratchbufThemeID,
+        oledBlack: Bool = false,
+        colorScheme: ColorScheme,
+        contrast: ColorSchemeContrast = .standard
+    ) -> ScratchbufWidgetPalette {
+        resolve(
+            theme: theme,
+            oledBlack: oledBlack,
+            isDarkSystem: colorScheme == .dark,
+            isHighContrast: contrast == .increased
+        )
+    }
+    #endif
+}
+
+// MARK: - Shared Keychain IPC DTOs
+
+public typealias ScratchbufKeychainSnapshot = SharedBufferSnapshot
+
+public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
     public let schemaVersion: Int
-    public let snapshotID: String
     public let updatedAt: String
-    public let bufferSHA256: String
-    public let bufferRevision: Int64
-    public let topLines: [String]
-    public let pinnedLine: String?
-    public let pinnedLineIndex: Int?
-    public let pinnedAt: String?
+    public let tailLines: [String]
+    public let totalLineCount: Int
     public let themeID: ScratchbufThemeID
     public let oledBlack: Bool
-    public let totalLines: Int
-    public let totalWords: Int
-    public let totalChars: Int
-    public let isTruncated: Bool
-    public let markdownEnabled: Bool
-    public let orgModeEnabled: Bool
+    public let isEmpty: Bool
     public let lastDrainedAppendIDs: [String]
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
-        case snapshotID = "snapshot_id"
         case updatedAt = "updated_at"
-        case bufferSHA256 = "buffer_sha256"
-        case bufferRevision = "buffer_revision"
-        case topLines = "top_lines"
-        case pinnedLine = "pinned_line"
-        case pinnedLineIndex = "pinned_line_index"
-        case pinnedAt = "pinned_at"
+        case tailLines = "tail_lines"
+        case legacyTopLines = "top_lines"
+        case totalLineCount = "total_line_count"
+        case legacyTotalLines = "total_lines"
         case themeID = "theme_id"
         case oledBlack = "oled_black"
-        case totalLines = "total_lines"
-        case totalWords = "total_words"
-        case totalChars = "total_chars"
-        case isTruncated = "is_truncated"
-        case markdownEnabled = "markdown_enabled"
-        case orgModeEnabled = "org_mode_enabled"
+        case isEmpty = "is_empty"
         case lastDrainedAppendIDs = "last_drained_append_ids"
     }
 
     public init(
-        schemaVersion: Int = 1,
-        snapshotID: String = UUID().uuidString.lowercased(),
+        schemaVersion: Int = 2,
         updatedAt: String = ScratchbufCodec.rfc3339UTC(),
-        bufferSHA256: String,
-        bufferRevision: Int64,
-        topLines: [String],
-        pinnedLine: String? = nil,
-        pinnedLineIndex: Int? = nil,
-        pinnedAt: String? = nil,
+        tailLines: [String],
+        totalLineCount: Int,
         themeID: ScratchbufThemeID = .auto,
         oledBlack: Bool = false,
-        totalLines: Int,
-        totalWords: Int,
-        totalChars: Int,
-        isTruncated: Bool = false,
-        markdownEnabled: Bool = true,
-        orgModeEnabled: Bool = false,
+        isEmpty: Bool? = nil,
         lastDrainedAppendIDs: [String] = []
     ) {
         self.schemaVersion = schemaVersion
-        self.snapshotID = snapshotID
         self.updatedAt = updatedAt
-        self.bufferSHA256 = bufferSHA256
-        self.bufferRevision = bufferRevision
-        self.topLines = Array(topLines.prefix(24)).map { ScratchbufCodec.truncateUTF8($0, maxBytes: 256) }
-        let cleanedPin = pinnedLine?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let pin = cleanedPin, !pin.isEmpty {
-            self.pinnedLine = ScratchbufCodec.truncateUTF8(pin, maxBytes: 512)
-            self.pinnedLineIndex = pinnedLineIndex
-            self.pinnedAt = pinnedAt ?? updatedAt
-        } else {
-            self.pinnedLine = nil
-            self.pinnedLineIndex = nil
-            self.pinnedAt = nil
-        }
+        let clampedTail = Array(tailLines.suffix(24)).map { ScratchbufCodec.truncateUTF8($0, maxBytes: 256) }
+        self.tailLines = clampedTail
+        self.totalLineCount = max(0, totalLineCount)
         self.themeID = themeID
         self.oledBlack = oledBlack
-        self.totalLines = max(0, totalLines)
-        self.totalWords = max(0, totalWords)
-        self.totalChars = max(0, totalChars)
-        self.isTruncated = isTruncated
-        self.markdownEnabled = markdownEnabled
-        self.orgModeEnabled = orgModeEnabled
+        self.isEmpty = isEmpty ?? (clampedTail.isEmpty && totalLineCount == 0)
         self.lastDrainedAppendIDs = Array(lastDrainedAppendIDs.suffix(ScratchbufBranding.maxPendingAppends))
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 2
+        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ScratchbufCodec.rfc3339UTC()
+        let lines = try c.decodeIfPresent([String].self, forKey: .tailLines)
+            ?? c.decodeIfPresent([String].self, forKey: .legacyTopLines)
+            ?? []
+        self.tailLines = Array(lines.suffix(24)).map { ScratchbufCodec.truncateUTF8($0, maxBytes: 256) }
+        let lineCount = try c.decodeIfPresent(Int.self, forKey: .totalLineCount)
+            ?? c.decodeIfPresent(Int.self, forKey: .legacyTotalLines)
+            ?? self.tailLines.count
+        self.totalLineCount = max(0, lineCount)
+        self.themeID = try c.decodeIfPresent(ScratchbufThemeID.self, forKey: .themeID) ?? .auto
+        self.oledBlack = try c.decodeIfPresent(Bool.self, forKey: .oledBlack) ?? false
+        self.isEmpty = try c.decodeIfPresent(Bool.self, forKey: .isEmpty) ?? self.tailLines.isEmpty
+        self.lastDrainedAppendIDs = try c.decodeIfPresent([String].self, forKey: .lastDrainedAppendIDs) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(schemaVersion, forKey: .schemaVersion)
-        try c.encode(snapshotID, forKey: .snapshotID)
         try c.encode(updatedAt, forKey: .updatedAt)
-        try c.encode(bufferSHA256, forKey: .bufferSHA256)
-        try c.encode(bufferRevision, forKey: .bufferRevision)
-        try c.encode(topLines, forKey: .topLines)
-        try c.encode(pinnedLine, forKey: .pinnedLine)
-        try c.encode(pinnedLineIndex, forKey: .pinnedLineIndex)
-        try c.encode(pinnedAt, forKey: .pinnedAt)
+        try c.encode(tailLines, forKey: .tailLines)
+        try c.encode(totalLineCount, forKey: .totalLineCount)
         try c.encode(themeID, forKey: .themeID)
         try c.encode(oledBlack, forKey: .oledBlack)
-        try c.encode(totalLines, forKey: .totalLines)
-        try c.encode(totalWords, forKey: .totalWords)
-        try c.encode(totalChars, forKey: .totalChars)
-        try c.encode(isTruncated, forKey: .isTruncated)
-        try c.encode(markdownEnabled, forKey: .markdownEnabled)
-        try c.encode(orgModeEnabled, forKey: .orgModeEnabled)
+        try c.encode(isEmpty, forKey: .isEmpty)
         try c.encode(lastDrainedAppendIDs, forKey: .lastDrainedAppendIDs)
     }
 }
@@ -239,105 +329,55 @@ public enum PendingAppendSource: String, Codable, Sendable {
     }
 }
 
-public enum PendingAppendContentKind: String, Codable, Sendable {
-    case plainText = "plain_text"
-    case url = "url"
-    case urlWithText = "url_with_text"
-
-    public init(from decoder: Decoder) throws {
-        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "plain_text"
-        self = PendingAppendContentKind(rawValue: raw) ?? .plainText
-    }
-}
-
 public struct PendingAppendItem: Codable, Sendable, Equatable, Identifiable {
     public let id: String
-    public let schemaVersion: Int
-    public let createdAt: String
-    public let sourceTarget: PendingAppendSource
-    public let sourceBundleID: String
-    public let sourceAppVersion: String
-    public let contentKind: PendingAppendContentKind
     public let text: String
-    public let textSHA256: String
-    public let byteCount: Int
-    public let sourceURL: String?
-    public let sourceTitle: String?
-    public let sourceUTI: String?
-    public let truncated: Bool
+    public let source: PendingAppendSource
+    public let createdAt: String
 
     enum CodingKeys: String, CodingKey {
         case id
-        case schemaVersion = "schema_version"
-        case createdAt = "created_at"
-        case sourceTarget = "source_target"
-        case sourceBundleID = "source_bundle_id"
-        case sourceAppVersion = "source_app_version"
-        case contentKind = "content_kind"
         case text
-        case textSHA256 = "text_sha256"
-        case byteCount = "byte_count"
-        case sourceURL = "source_url"
-        case sourceTitle = "source_title"
-        case sourceUTI = "source_uti"
-        case truncated
+        case source
+        case legacySourceTarget = "source_target"
+        case createdAt = "created_at"
     }
 
     public init(
         id: String = UUID().uuidString.lowercased(),
-        createdAt: String = ScratchbufCodec.rfc3339UTC(),
-        sourceTarget: PendingAppendSource,
-        sourceBundleID: String = Bundle.main.bundleIdentifier ?? "com.theesfeld.scratchbuf",
-        sourceAppVersion: String = Self.currentVersionLabel(),
-        contentKind: PendingAppendContentKind = .plainText,
         text: String,
-        sourceURL: String? = nil,
-        sourceTitle: String? = nil,
-        sourceUTI: String? = nil
+        source: PendingAppendSource,
+        createdAt: String = ScratchbufCodec.rfc3339UTC()
     ) {
-        let rawBytes = Data(text.utf8).count
-        let clamped = ScratchbufCodec.truncateUTF8(text, maxBytes: 8_192)
         self.id = id
-        self.schemaVersion = 1
+        self.text = ScratchbufCodec.truncateUTF8(text, maxBytes: 8_192)
+        self.source = source
         self.createdAt = createdAt
-        self.sourceTarget = sourceTarget
-        self.sourceBundleID = sourceBundleID
-        self.sourceAppVersion = sourceAppVersion
-        self.contentKind = contentKind
-        self.text = clamped
-        self.textSHA256 = ScratchbufCodec.sha256Hex(clamped)
-        self.byteCount = Data(clamped.utf8).count
-        let trimmedURL = sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.sourceURL = (trimmedURL?.isEmpty == false) ? ScratchbufCodec.truncateUTF8(trimmedURL!, maxBytes: 2_048) : nil
-        let trimmedTitle = sourceTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.sourceTitle = (trimmedTitle?.isEmpty == false) ? ScratchbufCodec.truncateUTF8(trimmedTitle!, maxBytes: 256) : nil
-        let trimmedUTI = sourceUTI?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.sourceUTI = (trimmedUTI?.isEmpty == false) ? trimmedUTI : nil
-        self.truncated = rawBytes > 8_192
     }
 
-    public static func currentVersionLabel() -> String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-        return "\(ver) (\(build))"
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        let rawText = try c.decode(String.self, forKey: .text)
+        self.text = ScratchbufCodec.truncateUTF8(rawText, maxBytes: 8_192)
+        self.source = try c.decodeIfPresent(PendingAppendSource.self, forKey: .source)
+            ?? c.decodeIfPresent(PendingAppendSource.self, forKey: .legacySourceTarget)
+            ?? .unknown
+        self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ScratchbufCodec.rfc3339UTC()
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(id, forKey: .id)
-        try c.encode(schemaVersion, forKey: .schemaVersion)
-        try c.encode(createdAt, forKey: .createdAt)
-        try c.encode(sourceTarget, forKey: .sourceTarget)
-        try c.encode(sourceBundleID, forKey: .sourceBundleID)
-        try c.encode(sourceAppVersion, forKey: .sourceAppVersion)
-        try c.encode(contentKind, forKey: .contentKind)
         try c.encode(text, forKey: .text)
-        try c.encode(textSHA256, forKey: .textSHA256)
-        try c.encode(byteCount, forKey: .byteCount)
-        try c.encode(sourceURL, forKey: .sourceURL)
-        try c.encode(sourceTitle, forKey: .sourceTitle)
-        try c.encode(sourceUTI, forKey: .sourceUTI)
-        try c.encode(truncated, forKey: .truncated)
+        try c.encode(source, forKey: .source)
+        try c.encode(createdAt, forKey: .createdAt)
+    }
+
+    public static func currentVersionLabel() -> String {
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "\(ver) (\(build))"
     }
 }
 
@@ -370,6 +410,8 @@ public struct ScratchbufPendingAppendsEnvelope: Codable, Sendable, Equatable {
 // MARK: - Shared Keychain Group IPC Store
 
 public enum ScratchbufKeychainStore: Sendable {
+    private static let ipcLock = NSLock()
+
     private static var accessGroup: String? {
         guard let prefix = Bundle.main.infoDictionary?["AppIdentifierPrefix"] as? String,
               !prefix.isEmpty,
@@ -380,6 +422,7 @@ public enum ScratchbufKeychainStore: Sendable {
         return "\(prefix)\(ScratchbufBranding.sharedKeychainSuffix)"
     }
 
+    /// Match query intentionally omits `kSecAttrAccessible` so lookups never fail across accessibility migrations.
     private static func matchQuery(account: String, includeAccessGroup: Bool) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -392,6 +435,8 @@ public enum ScratchbufKeychainStore: Sendable {
         return query
     }
 
+    /// Atomic upsert: `SecItemUpdate` first, falling back to `SecItemAdd` on `errSecItemNotFound`
+    /// so readers never observe a nil gap from delete-then-add.
     private static func upsertData(_ data: Data, account: String, includeAccessGroup: Bool) -> OSStatus {
         let query = matchQuery(account: account, includeAccessGroup: includeAccessGroup)
         let attrs: [String: Any] = [
@@ -444,23 +489,7 @@ public enum ScratchbufKeychainStore: Sendable {
         return nil
     }
 
-    @discardableResult
-    public static func saveSnapshot(_ snapshot: ScratchbufKeychainSnapshot) -> Bool {
-        guard let data = try? ScratchbufCodec.makeSortedEncoder().encode(snapshot),
-              data.count <= 32_768 else {
-            return false
-        }
-        return writeData(data, account: ScratchbufBranding.snapshotAccount)
-    }
-
-    public static func loadSnapshot() -> ScratchbufKeychainSnapshot? {
-        guard let data = readData(account: ScratchbufBranding.snapshotAccount) else {
-            return nil
-        }
-        return try? JSONDecoder().decode(ScratchbufKeychainSnapshot.self, from: data)
-    }
-
-    public static func loadPendingAppends() -> ScratchbufPendingAppendsEnvelope {
+    private static func loadPendingAppendsUnlocked() -> ScratchbufPendingAppendsEnvelope {
         guard let data = readData(account: ScratchbufBranding.pendingAppendsAccount),
               let envelope = try? JSONDecoder().decode(ScratchbufPendingAppendsEnvelope.self, from: data) else {
             return ScratchbufPendingAppendsEnvelope()
@@ -469,107 +498,106 @@ public enum ScratchbufKeychainStore: Sendable {
     }
 
     @discardableResult
+    public static func saveSnapshot(_ snapshot: SharedBufferSnapshot) -> Bool {
+        guard let data = try? ScratchbufCodec.makeSortedEncoder().encode(snapshot),
+              data.count <= 32_768 else {
+            return false
+        }
+        return ipcLock.withLock {
+            writeData(data, account: ScratchbufBranding.snapshotAccount)
+        }
+    }
+
+    public static func loadSnapshot() -> SharedBufferSnapshot? {
+        guard let data = readData(account: ScratchbufBranding.snapshotAccount) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(SharedBufferSnapshot.self, from: data)
+    }
+
+    public static func loadPendingAppends() -> ScratchbufPendingAppendsEnvelope {
+        ipcLock.withLock {
+            loadPendingAppendsUnlocked()
+        }
+    }
+
+    @discardableResult
     public static func enqueueAppend(_ item: PendingAppendItem) -> Bool {
         guard !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return false
         }
-        var envelope = loadPendingAppends()
-        if envelope.items.contains(where: { $0.id == item.id }) {
-            return true
-        }
-        envelope.items.append(item)
-        while envelope.items.count > ScratchbufBranding.maxPendingAppends {
-            envelope.items.removeFirst()
-            envelope.droppedCount += 1
-        }
-        envelope.updatedAt = ScratchbufCodec.rfc3339UTC()
+        return ipcLock.withLock {
+            var envelope = loadPendingAppendsUnlocked()
+            if envelope.items.contains(where: { $0.id == item.id }) {
+                return true
+            }
+            envelope.items.append(item)
+            while envelope.items.count > ScratchbufBranding.maxPendingAppends {
+                envelope.items.removeFirst()
+                envelope.droppedCount += 1
+            }
+            envelope.updatedAt = ScratchbufCodec.rfc3339UTC()
 
-        // Enforce 64 KiB cap by dropping oldest items cleanly with droppedCount accounting
-        let encoder = ScratchbufCodec.makeSortedEncoder()
-        while let data = try? encoder.encode(envelope), data.count > 65_536, envelope.items.count > 1 {
-            envelope.items.removeFirst()
-            envelope.droppedCount += 1
+            // Enforce 64 KiB cap by dropping oldest items cleanly with droppedCount accounting
+            let encoder = ScratchbufCodec.makeSortedEncoder()
+            while let data = try? encoder.encode(envelope), data.count > 65_536, envelope.items.count > 1 {
+                envelope.items.removeFirst()
+                envelope.droppedCount += 1
+            }
+            guard let finalData = try? encoder.encode(envelope), finalData.count <= 65_536 else {
+                return false
+            }
+            return writeData(finalData, account: ScratchbufBranding.pendingAppendsAccount)
         }
-        guard let finalData = try? encoder.encode(envelope), finalData.count <= 65_536 else {
-            return false
-        }
-        return writeData(finalData, account: ScratchbufBranding.pendingAppendsAccount)
     }
 
-    /// Atomically remove only the specific drained IDs so concurrent appends are never lost.
+    /// Re-reads the current pending envelope immediately before writing back filtered items
+    /// so concurrent Share/Siri enqueues are never dropped.
     @discardableResult
     public static func removeDrainedAppends(ids: Set<String>) -> Bool {
         guard !ids.isEmpty else { return true }
-        var envelope = loadPendingAppends()
-        let before = envelope.items.count
-        envelope.items.removeAll { ids.contains($0.id) }
-        guard envelope.items.count != before else { return true }
-        envelope.updatedAt = ScratchbufCodec.rfc3339UTC()
-        guard let data = try? ScratchbufCodec.makeSortedEncoder().encode(envelope) else {
-            return false
+        return ipcLock.withLock {
+            var current = loadPendingAppendsUnlocked()
+            let before = current.items.count
+            current.items.removeAll { ids.contains($0.id) }
+            guard current.items.count != before else { return true }
+            current.updatedAt = ScratchbufCodec.rfc3339UTC()
+            guard let data = try? ScratchbufCodec.makeSortedEncoder().encode(current) else {
+                return false
+            }
+            return writeData(data, account: ScratchbufBranding.pendingAppendsAccount)
         }
-        return writeData(data, account: ScratchbufBranding.pendingAppendsAccount)
     }
 
     /// Compose live preview lines across `shared_snapshot` + undrained `pending_appends`
-    /// for Widgets and `ReadScratchIntent`.
-    public static func composedPreviewLines() -> (lines: [String], pinned: String?, themeID: ScratchbufThemeID, oledBlack: Bool) {
+    /// for Widgets and `ReadScratchIntent`, returning the latest (bottom) lines so
+    /// appended Share/Siri notes appear immediately.
+    public static func composedPreviewLines(
+        maxLines: Int = 24
+    ) -> (lines: [String], totalLineCount: Int, themeID: ScratchbufThemeID, oledBlack: Bool, isEmpty: Bool) {
+        let cap = max(1, maxLines)
         let snapshot = loadSnapshot()
         let drained = Set(snapshot?.lastDrainedAppendIDs ?? [])
         let pending = loadPendingAppends().items.filter { !drained.contains($0.id) }
 
-        var lines = snapshot?.topLines ?? []
+        var lines = snapshot?.tailLines ?? []
+        var addedLineCount = 0
         for item in pending {
-            let split = item.text.components(separatedBy: .newlines).filter { !$0.isEmpty }
+            let split = item.text
+                .components(separatedBy: .newlines)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
             lines.append(contentsOf: split)
+            addedLineCount += split.count
         }
+        let tail = Array(lines.suffix(cap))
+        let totalCount = (snapshot?.totalLineCount ?? 0) + addedLineCount
+        let empty = tail.isEmpty && (snapshot?.isEmpty ?? true) && pending.isEmpty
         return (
-            lines: Array(lines.prefix(24)),
-            pinned: snapshot?.pinnedLine,
+            lines: tail,
+            totalLineCount: max(totalCount, tail.count),
             themeID: snapshot?.themeID ?? .auto,
-            oledBlack: snapshot?.oledBlack ?? false
+            oledBlack: snapshot?.oledBlack ?? false,
+            isEmpty: empty
         )
     }
 }
-
-// MARK: - Dynamic Island Quick-Pin Activity Attributes
-
-#if canImport(ActivityKit)
-public struct ScratchbufPinAttributes: ActivityAttributes, Sendable {
-    public struct ContentState: Codable, Hashable, Sendable {
-        public var pinnedText: String
-        public var lineNumber: Int
-        public var pinnedAt: String
-        public var themeID: ScratchbufThemeID
-        public var oledBlack: Bool
-        public var didCopy: Bool
-
-        enum CodingKeys: String, CodingKey {
-            case pinnedText = "pinned_text"
-            case lineNumber = "line_number"
-            case pinnedAt = "pinned_at"
-            case themeID = "theme_id"
-            case oledBlack = "oled_black"
-            case didCopy = "did_copy"
-        }
-
-        public init(
-            pinnedText: String,
-            lineNumber: Int,
-            pinnedAt: String = ScratchbufCodec.rfc3339UTC(),
-            themeID: ScratchbufThemeID = .auto,
-            oledBlack: Bool = false,
-            didCopy: Bool = false
-        ) {
-            self.pinnedText = ScratchbufCodec.truncateUTF8(pinnedText, maxBytes: 256)
-            self.lineNumber = max(1, lineNumber)
-            self.pinnedAt = pinnedAt
-            self.themeID = themeID
-            self.oledBlack = oledBlack
-            self.didCopy = didCopy
-        }
-    }
-
-    public init() {}
-}
-#endif

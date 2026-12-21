@@ -4,17 +4,23 @@
 #if canImport(UIKit)
 import UIKit
 
-/// Slim 48pt adaptive keyboard accessory bar with 44pt+ HIG hit targets and native `UIPasteControl`.
+/// Slim 48pt adaptive keyboard accessory bar with 44pt+ HIG hit targets and compact `.iconOnly` `UIPasteControl`.
 ///
-/// Single outer glass/matte surface with plain translucent inner pills (zero nested `.glassEffect`).
-/// Uses `UIPasteControl` so 1-tap plain-text pasting never triggers repeated iOS "Allow Paste" prompts.
-/// Org-Mode pills (`*`, checkbox, fold) appear strictly when `orgModeEnabled == true`.
+/// Single outer iOS 26 `.regular` glass / Reduce Transparency matte surface with plain translucent inner pills.
+/// - `UIPasteControl` uses `.iconOnly` to reclaim ~45pt on 390pt iPhones while avoiding iOS "Allow Paste" prompts.
+/// - `=` hides cleanly when `ghostMathEnabled == false`.
+/// - Checkbox pill (`- [ ]`) appears whenever `markdownEnabled || orgModeEnabled`.
+/// - Indent pill indents whole lines (or smart-folds Org headings) and exposes Outdent via long-press menu on iPhone
+///   plus a dedicated Outdent pill on wide/iPad screens.
+/// - Org-Mode exposes `*` heading cycle and one-tap `TODO` (`none -> TODO -> DONE -> none`) cycle pills.
 @MainActor
 public final class KeyboardAccessoryBar: UIInputView {
     public struct Callbacks {
         public var onInsertEquals: @MainActor () -> Void
         public var onInsertTab: @MainActor () -> Void
+        public var onOutdent: @MainActor () -> Void
         public var onInsertOrgHeading: @MainActor () -> Void
+        public var onCycleOrgTodo: @MainActor () -> Void
         public var onInsertCheckbox: @MainActor () -> Void
         public var onCycleFold: @MainActor () -> Void
         public var onUndo: @MainActor () -> Void
@@ -24,22 +30,42 @@ public final class KeyboardAccessoryBar: UIInputView {
         public init(
             onInsertEquals: @escaping @MainActor () -> Void,
             onInsertTab: @escaping @MainActor () -> Void,
+            onOutdent: @escaping @MainActor () -> Void = {},
             onInsertOrgHeading: @escaping @MainActor () -> Void,
+            onCycleOrgTodo: @escaping @MainActor () -> Void = {},
             onInsertCheckbox: @escaping @MainActor () -> Void,
-            onCycleFold: @escaping @MainActor () -> Void,
+            onCycleFold: @escaping @MainActor () -> Void = {},
             onUndo: @escaping @MainActor () -> Void,
             onRedo: @escaping @MainActor () -> Void,
             onDismissKeyboard: @escaping @MainActor () -> Void
         ) {
             self.onInsertEquals = onInsertEquals
             self.onInsertTab = onInsertTab
+            self.onOutdent = onOutdent
             self.onInsertOrgHeading = onInsertOrgHeading
+            self.onCycleOrgTodo = onCycleOrgTodo
             self.onInsertCheckbox = onInsertCheckbox
             self.onCycleFold = onCycleFold
             self.onUndo = onUndo
             self.onRedo = onRedo
             self.onDismissKeyboard = onDismissKeyboard
         }
+    }
+
+    private struct StyleCache: Equatable {
+        let isMatte: Bool
+        let isDark: Bool
+        let isHighContrast: Bool
+        let markdownEnabled: Bool
+        let orgModeEnabled: Bool
+        let ghostMathEnabled: Bool
+        let canUndo: Bool
+        let canRedo: Bool
+        let isWideLayout: Bool
+        let bgCanvasRGBA: UInt32
+        let bgElevatedRGBA: UInt32
+        let fgPrimaryRGBA: UInt32
+        let ghostFGRGBA: UInt32
     }
 
     private let callbacks: Callbacks
@@ -52,12 +78,16 @@ public final class KeyboardAccessoryBar: UIInputView {
     private var pasteControl: UIPasteControl
     private let equalsButton = UIButton(type: .system)
     private let tabButton = UIButton(type: .system)
+    private let outdentButton = UIButton(type: .system)
     private let orgHeadingButton = UIButton(type: .system)
+    private let orgTodoButton = UIButton(type: .system)
     private let checkboxButton = UIButton(type: .system)
-    private let foldButton = UIButton(type: .system)
     private let undoButton = UIButton(type: .system)
     private let redoButton = UIButton(type: .system)
     private let dismissButton = UIButton(type: .system)
+
+    private var lastStyleCache: StyleCache?
+    private var lastOrgModeEnabled: Bool = false
 
     public weak var pasteTarget: (any UIPasteConfigurationSupporting)? {
         didSet {
@@ -69,7 +99,7 @@ public final class KeyboardAccessoryBar: UIInputView {
         self.callbacks = callbacks
         self.pasteTarget = pasteTarget
         let pasteConfig = UIPasteControl.Configuration()
-        pasteConfig.displayMode = .iconAndLabel
+        pasteConfig.displayMode = .iconOnly
         pasteConfig.cornerStyle = .medium
         pasteConfig.baseBackgroundColor = .secondarySystemFill
         pasteConfig.baseForegroundColor = .label
@@ -87,6 +117,18 @@ public final class KeyboardAccessoryBar: UIInputView {
 
     public override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: 48)
+    }
+
+    private var isWideLayout: Bool {
+        traitCollection.horizontalSizeClass == .regular || bounds.width >= 600
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        let wide = isWideLayout
+        if outdentButton.isHidden == wide {
+            outdentButton.isHidden = !wide
+        }
     }
 
     private func setupHierarchy() {
@@ -116,21 +158,38 @@ public final class KeyboardAccessoryBar: UIInputView {
         pasteControl.translatesAutoresizingMaskIntoConstraints = false
         pasteControl.accessibilityLabel = "Paste plain text"
         pasteControl.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        pasteControl.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
 
         configurePill(equalsButton, title: "=", symbol: nil, accessibility: "Insert equals for inline math") { [weak self] in
             self?.callbacks.onInsertEquals()
         }
-        configurePill(tabButton, title: nil, symbol: "arrow.right.to.line", accessibility: "Indent") { [weak self] in
+        configurePill(tabButton, title: nil, symbol: "arrow.right.to.line", accessibility: "Indent line") { [weak self] in
             self?.callbacks.onInsertTab()
         }
-        configurePill(orgHeadingButton, title: "*", symbol: nil, accessibility: "Insert or promote Org heading") { [weak self] in
+        tabButton.showsMenuAsPrimaryAction = false
+        tabButton.accessibilityHint = "Long press for outdent"
+        rebuildTabContextMenu(orgModeEnabled: false)
+
+        configurePill(outdentButton, title: nil, symbol: "arrow.left.to.line", accessibility: "Outdent line") { [weak self] in
+            self?.callbacks.onOutdent()
+        }
+        outdentButton.isHidden = !isWideLayout
+
+        configurePill(orgHeadingButton, title: "*", symbol: nil, accessibility: "Cycle Org heading level") { [weak self] in
             self?.callbacks.onInsertOrgHeading()
+        }
+        configurePill(
+            orgTodoButton,
+            title: "TO" + "DO",
+            symbol: nil,
+            fontSize: 12.5,
+            horizontalInset: 8,
+            accessibility: "Cycle Org task state"
+        ) { [weak self] in
+            self?.callbacks.onCycleOrgTodo()
         }
         configurePill(checkboxButton, title: nil, symbol: "checkmark.square", accessibility: "Insert or toggle checkbox") { [weak self] in
             self?.callbacks.onInsertCheckbox()
-        }
-        configurePill(foldButton, title: nil, symbol: "chevron.right.2", accessibility: "Cycle Org heading fold") { [weak self] in
-            self?.callbacks.onCycleFold()
         }
 
         configureIconButton(undoButton, symbol: "arrow.uturn.backward", accessibility: "Undo") { [weak self] in
@@ -144,7 +203,7 @@ public final class KeyboardAccessoryBar: UIInputView {
         }
 
         leftStack.addArrangedSubview(pasteControl)
-        for btn in [equalsButton, tabButton, orgHeadingButton, checkboxButton, foldButton] {
+        for btn in [equalsButton, tabButton, outdentButton, orgHeadingButton, orgTodoButton, checkboxButton] {
             leftStack.addArrangedSubview(btn)
         }
         for btn in [undoButton, redoButton, dismissButton] {
@@ -178,22 +237,53 @@ public final class KeyboardAccessoryBar: UIInputView {
         ])
     }
 
+    private func rebuildTabContextMenu(orgModeEnabled: Bool) {
+        var actions: [UIAction] = [
+            UIAction(
+                title: "Indent Line",
+                image: UIImage(systemName: "arrow.right.to.line")
+            ) { [weak self] _ in
+                self?.callbacks.onInsertTab()
+            },
+            UIAction(
+                title: "Outdent Line",
+                image: UIImage(systemName: "arrow.left.to.line")
+            ) { [weak self] _ in
+                self?.callbacks.onOutdent()
+            },
+        ]
+        if orgModeEnabled {
+            actions.append(
+                UIAction(
+                    title: "Cycle Heading Fold",
+                    image: UIImage(systemName: "chevron.right.2")
+                ) { [weak self] _ in
+                    self?.callbacks.onCycleFold()
+                }
+            )
+        }
+        tabButton.menu = UIMenu(children: actions)
+        tabButton.accessibilityLabel = orgModeEnabled ? "Indent line or fold Org heading" : "Indent line"
+    }
+
     private func configurePill(
         _ button: UIButton,
         title: String?,
         symbol: String?,
+        fontSize: CGFloat = 14,
+        horizontalInset: CGFloat = 10,
         accessibility: String,
         action: @escaping @MainActor () -> Void
     ) {
         var config = UIButton.Configuration.plain()
-        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: horizontalInset, bottom: 6, trailing: horizontalInset)
         config.background.cornerRadius = 10
         config.background.backgroundInsets = NSDirectionalEdgeInsets(top: 5, leading: 1, bottom: 5, trailing: 1)
         config.imagePadding = 4
         if let title {
             let scaledFont = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
-                for: .monospacedSystemFont(ofSize: 14, weight: .semibold),
-                maximumPointSize: 19
+                for: .monospacedSystemFont(ofSize: fontSize, weight: .semibold),
+                maximumPointSize: fontSize + 5
             )
             var attr = AttributedString(title)
             attr.uiKit.font = scaledFont
@@ -231,39 +321,77 @@ public final class KeyboardAccessoryBar: UIInputView {
         button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
     }
 
+    private static func rgbaFingerprint(_ color: UIColor) -> UInt32 {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let ri = UInt32(max(0, min(255, Int(round(r * 255)))))
+        let gi = UInt32(max(0, min(255, Int(round(g * 255)))))
+        let bi = UInt32(max(0, min(255, Int(round(b * 255)))))
+        let ai = UInt32(max(0, min(255, Int(round(a * 255)))))
+        return (ri << 24) | (gi << 16) | (bi << 8) | ai
+    }
+
     public func applyStyle(
         palette: ScratchbufPalette,
-        finish: ScratchbufGlassFinish,
+        markdownEnabled: Bool,
         orgModeEnabled: Bool,
         ghostMathEnabled: Bool,
         canUndo: Bool,
         canRedo: Bool
     ) {
-        let isMatte = finish == .matte || UIAccessibility.isReduceTransparencyEnabled || palette.isHighContrast
+        let isMatte = UIAccessibility.isReduceTransparencyEnabled || palette.isHighContrast
+        let wide = isWideLayout
+        let nextCache = StyleCache(
+            isMatte: isMatte,
+            isDark: palette.isDark,
+            isHighContrast: palette.isHighContrast,
+            markdownEnabled: markdownEnabled,
+            orgModeEnabled: orgModeEnabled,
+            ghostMathEnabled: ghostMathEnabled,
+            canUndo: canUndo,
+            canRedo: canRedo,
+            isWideLayout: wide,
+            bgCanvasRGBA: Self.rgbaFingerprint(palette.uiBgCanvas),
+            bgElevatedRGBA: Self.rgbaFingerprint(palette.uiBgElevated),
+            fgPrimaryRGBA: Self.rgbaFingerprint(palette.uiFgPrimary),
+            ghostFGRGBA: Self.rgbaFingerprint(palette.uiGhostFG)
+        )
+        guard nextCache != lastStyleCache else { return }
+        lastStyleCache = nextCache
+
         blurView.isHidden = isMatte
         if !isMatte {
-            let style: UIBlurEffect.Style
-            if finish == .clear {
-                style = palette.isDark ? .systemUltraThinMaterialDark : .systemUltraThinMaterialLight
-            } else {
-                style = palette.isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight
-            }
+            let style: UIBlurEffect.Style = palette.isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight
             blurView.effect = UIBlurEffect(style: style)
         }
-        backgroundColor = isMatte ? palette.uiBgElevated : palette.uiBgCanvas.withAlphaComponent(finish == .clear ? 0.16 : 0.35)
+        backgroundColor = isMatte ? palette.uiBgElevated : palette.uiBgCanvas.withAlphaComponent(0.35)
         topHairline.backgroundColor = UIColor(palette.borderSubtle)
 
+        equalsButton.isHidden = !ghostMathEnabled
+        outdentButton.isHidden = !wide
         orgHeadingButton.isHidden = !orgModeEnabled
-        checkboxButton.isHidden = !orgModeEnabled
-        foldButton.isHidden = !orgModeEnabled
+        orgTodoButton.isHidden = !orgModeEnabled
+        checkboxButton.isHidden = !(markdownEnabled || orgModeEnabled)
 
-        let pillBG = palette.uiBgElevated.withAlphaComponent(isMatte ? 1.0 : 0.80)
-        for btn in [equalsButton, tabButton, orgHeadingButton, checkboxButton, foldButton] {
+        if orgModeEnabled != lastOrgModeEnabled {
+            lastOrgModeEnabled = orgModeEnabled
+            rebuildTabContextMenu(orgModeEnabled: orgModeEnabled)
+        }
+
+        let pillBG = palette.uiBgElevated.withAlphaComponent(isMatte ? 1.0 : 0.82)
+        for btn in [equalsButton, tabButton, outdentButton, orgHeadingButton, orgTodoButton, checkboxButton] {
             var cfg = btn.configuration ?? UIButton.Configuration.plain()
             cfg.background.backgroundColor = pillBG
-            cfg.baseForegroundColor = (btn === equalsButton && ghostMathEnabled)
-                ? palette.uiGhostFG
-                : palette.uiFgPrimary
+            if btn === equalsButton {
+                cfg.baseForegroundColor = palette.uiGhostFG
+            } else if btn === orgTodoButton {
+                cfg.baseForegroundColor = palette.uiOrgTodoFG
+            } else {
+                cfg.baseForegroundColor = palette.uiFgPrimary
+            }
             btn.configuration = cfg
         }
 

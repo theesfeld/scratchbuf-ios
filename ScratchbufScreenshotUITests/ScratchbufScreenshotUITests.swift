@@ -24,11 +24,11 @@ final class ScratchbufScreenshotUITests: XCTestCase {
             body: """
             # Weekend Notes
 
-            rent = 1850
-            rent + 240=
+            rent = $1,850
+            rent + $240=
             200 + 15%=
-            60 mph to km/h=
-            120 EUR to USD=
+            60mph to km/h=
+            1h 30m + 45m=
 
             - [x] Auto-saves every keystroke
             - [ ] Try `Org-Mode` in Settings
@@ -41,16 +41,16 @@ final class ScratchbufScreenshotUITests: XCTestCase {
 
         // 2. Org-Mode Folding ON — Heading Hierarchy, TODO/DONE & Folded Subtree
         let orgBody = """
-        * \(todoKeyword) Ship *scratch* v1.0
+        * \(todoKeyword) [#A] Ship *scratch* v1.1
         ** DONE Pure-Rust inline math engine
-        - [x] PEMDAS, percentages & variables
-        - [x] Everyday units & offline FX
+        - [x] PEMDAS, percentages, currency & variables
+        - [x] Durations, data sizes & everyday units
         ** \(todoKeyword) Release Checklist
-        - [x] 9 WCAG AA themes + Pure-Black OLED
-        - [x] Native UIPasteControl (zero paste prompt)
+        - [x] 5 WCAG AA themes + Pure Black OLED
+        - [x] Native PasteControl & live clickable links
         - [ ] Upload to App Store Connect
         ** Notes & Ideas
-        coffee = 6.50
+        coffee = $6.50
         coffee * 5=
         """
         try loadScene(
@@ -72,10 +72,10 @@ final class ScratchbufScreenshotUITests: XCTestCase {
             body: """
             # Kitchen Remodel
 
-            tile = 4.85
+            tile = $4.85
             sqft = 142
             tile * sqft=
-            tile * sqft + 12%=
+            ans + 12%=
 
             - [x] Order sample tiles
             - [ ] Confirm delivery window
@@ -94,8 +94,8 @@ final class ScratchbufScreenshotUITests: XCTestCase {
             body: """
             # Quick Scratchpad
 
-            1850 + 240=
-            250 USD to EUR=
+            $1,850 + $240=
+            1 GB to MB=
 
             - [x] Persistent locally on device
             - [x] Optional iCloud / Files Sync
@@ -106,22 +106,18 @@ final class ScratchbufScreenshotUITests: XCTestCase {
         if tapMenu(app: app) {
             pause(0.9)
             capture(named: "04-scratch-menu", outputDir: outputDir)
-            // 5. Open Appearance & Settings from the open menu
-            if tapButton(app: app, label: "Appearance & Settings", timeout: 5) {
+            // 5. Open streamlined Settings from the open menu
+            if tapButton(app: app, label: "Settings", timeout: 5) {
                 pause(1.1)
-                capture(named: "05-appearance-settings", outputDir: outputDir)
+                capture(named: "05-settings", outputDir: outputDir)
+
+                // 6. Push into About *scratch* & MITNC-1.0 License from Settings
+                if tapAboutRow(app: app, timeout: 5) {
+                    pause(1.0)
+                    capture(named: "06-about-license", outputDir: outputDir)
+                }
                 _ = tapButton(app: app, label: "Done", timeout: 4)
                 pause(0.7)
-            }
-        }
-
-        // 6. About *scratch* (Vector Copyleft Symbol & GPLv3)
-        if tapMenu(app: app) {
-            pause(0.7)
-            if tapButton(app: app, label: "About *scratch*", timeout: 5) {
-                pause(1.0)
-                capture(named: "06-about-copyleft", outputDir: outputDir)
-                _ = tapButton(app: app, label: "Done", timeout: 4)
             }
         }
     }
@@ -144,12 +140,12 @@ final class ScratchbufScreenshotUITests: XCTestCase {
             body: """
             # *scratch* — Persistent Notes & Quick Math
 
-            rent = 1850
-            utilities = 240
+            rent = $1,850
+            utilities = $240
             rent + utilities=
             200 + 15%=
-            60 mph to km/h=
-            120 EUR to USD=
+            60mph to km/h=
+            1h 30m + 45m=
 
             - [x] Zero tabs, zero folders, instant cursor-ready launch
             - [x] 1-tap plain-text Paste with native UIPasteControl
@@ -163,17 +159,17 @@ final class ScratchbufScreenshotUITests: XCTestCase {
 
         // 2. iPad Org-Mode Folding
         let orgBody = """
-        * \(todoKeyword) Ship *scratch* v1.0
+        * \(todoKeyword) [#A] Ship *scratch* v1.1
         ** DONE Pure-Rust inline math & Markdown core
-        - [x] PEMDAS, percentages, variables, units & offline FX
+        - [x] PEMDAS, percentages, currency, durations & units
         - [x] Exact UTF-16 offset parity across emoji
         ** \(todoKeyword) App Store Launch Checklist
-        - [x] 9 WCAG 2.1 AA themes + Pure-Black OLED
-        - [x] Home & Lock Screen Widgets + Dynamic Island Pin
+        - [x] 5 WCAG 2.1 AA themes + Pure Black OLED
+        - [x] Home & Lock Screen Widgets + Share Extension
         - [ ] Submit universal iPhone & iPad build
         ** Budget Check
-        flights = 420
-        hotel = 680
+        flights = $420
+        hotel = $680
         flights + hotel + 15%=
         """
         try loadScene(
@@ -196,9 +192,9 @@ final class ScratchbufScreenshotUITests: XCTestCase {
             # Studio Planning
 
             panels = 18
-            cost = 34.50
+            cost = $34.50
             panels * cost=
-            panels * cost + 8.25%=
+            ans + 8.25%=
             24 ft to m=
 
             - [x] Measure wall spacing
@@ -209,13 +205,13 @@ final class ScratchbufScreenshotUITests: XCTestCase {
         pause(0.9)
         capture(named: "03-ipad-daylight-paper", outputDir: outputDir)
 
-        // 4. iPad Appearance & Settings Sheet
+        // 4. iPad Streamlined Settings Sheet
         try loadScene(app: app, theme: "tokyo_night", org: false, body: "# *scratch*\n5+5=")
         dismissKeyboardIfPresent(app: app)
         pause(0.6)
         if tapMenu(app: app) {
             pause(0.8)
-            if tapButton(app: app, label: "Appearance & Settings", timeout: 5) {
+            if tapButton(app: app, label: "Settings", timeout: 5) {
                 pause(1.1)
                 capture(named: "04-ipad-settings", outputDir: outputDir)
                 _ = tapButton(app: app, label: "Done", timeout: 4)
@@ -283,6 +279,23 @@ final class ScratchbufScreenshotUITests: XCTestCase {
         let btn = app.buttons[label].firstMatch
         if btn.waitForExistence(timeout: timeout) {
             btn.tap()
+            return true
+        }
+        return false
+    }
+
+    @MainActor
+    @discardableResult
+    private func tapAboutRow(app: XCUIApplication, timeout: TimeInterval = 5) -> Bool {
+        let label = "About *scratch* & MITNC-1.0 License"
+        let button = app.buttons[label].firstMatch
+        if button.waitForExistence(timeout: timeout) {
+            button.tap()
+            return true
+        }
+        let text = app.staticTexts[label].firstMatch
+        if text.waitForExistence(timeout: 2) {
+            text.tap()
             return true
         }
         return false

@@ -22,13 +22,6 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>AppIdentifierPrefix</key>
 	<string>$(DEVELOPMENT_TEAM).</string>
-	<key>UIAppFonts</key>
-	<array>
-		<string>IntelOneMono-Regular.ttf</string>
-		<string>IntelOneMono-Medium.ttf</string>
-		<string>IntelOneMono-Bold.ttf</string>
-		<string>IntelOneMono-Italic.ttf</string>
-	</array>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>

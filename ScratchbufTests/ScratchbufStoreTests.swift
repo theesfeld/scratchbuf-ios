@@ -8,7 +8,7 @@ import Testing
 @Suite("ScratchbufStore Persistence, Archives, Org Folding & IPC")
 @MainActor
 struct ScratchbufStoreTests {
-    private func makeIsolatedStore() -> (store: ScratchbufStore, prefs: ScratchbufPreferences, dir: URL) {
+    private func makeIsolatedStore() -> (store: ScratchbufStore, prefs: ScratchbufPreferences, dir: URL, defaults: UserDefaults) {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("scratchbuf-test-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -17,12 +17,12 @@ struct ScratchbufStoreTests {
         let prefs = ScratchbufPreferences(defaults: defaults)
         let io = ScratchbufDocumentIO(baseDirectory: dir)
         let store = ScratchbufStore(documentIO: io)
-        return (store, prefs, dir)
+        return (store, prefs, dir, defaults)
     }
 
     @Test("Auto-archives buffer on clear and restores cleanly on undo")
     func clearAutoArchivesAndUndoes() {
-        let (store, prefs, dir) = makeIsolatedStore()
+        let (store, prefs, dir, _) = makeIsolatedStore()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         store.updateBufferText("Important note\n5+5=", preferences: prefs)
@@ -39,13 +39,13 @@ struct ScratchbufStoreTests {
 
     @Test("Enforces 50-snapshot FIFO cap with prunedCount accounting")
     func archiveEnforcesFIFOCap() {
-        let (store, prefs, dir) = makeIsolatedStore()
+        let (store, prefs, dir, _) = makeIsolatedStore()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         for i in 1...55 {
             _ = store.saveArchiveSnapshot(
                 content: "Snapshot #\(i)",
-                reason: .manual,
+                reason: .clearBuffer,
                 preferences: prefs
             )
         }
@@ -56,7 +56,7 @@ struct ScratchbufStoreTests {
 
     @Test("Commits inline ghost math with exact UTF-16 offset across emoji")
     func commitsGhostMathCleanly() {
-        let (store, prefs, dir) = makeIsolatedStore()
+        let (store, prefs, dir, _) = makeIsolatedStore()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         store.updateBufferText("☕️ 12 * 4=", preferences: prefs)
@@ -70,7 +70,7 @@ struct ScratchbufStoreTests {
 
     @Test("Toggles Markdown checkboxes and Org task keywords in place")
     func togglesCheckboxes() {
-        let (store, prefs, dir) = makeIsolatedStore()
+        let (store, prefs, dir, _) = makeIsolatedStore()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         store.updateBufferText("- [ ] Buy milk", preferences: prefs)
@@ -82,7 +82,7 @@ struct ScratchbufStoreTests {
 
     @Test("Cycles Org fold visibility and hides expected subtree lines")
     func cyclesOrgFoldVisibility() {
-        let (store, prefs, dir) = makeIsolatedStore()
+        let (store, prefs, dir, _) = makeIsolatedStore()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         prefs.orgModeEnabled = true
@@ -117,7 +117,7 @@ struct ScratchbufStoreTests {
 
     @Test("Defaults to local-only persistence with iCloud/Files sync OFF, Markdown ON, Org-Mode OFF")
     func verifiesLockedProductDefaults() {
-        let (store, prefs, dir) = makeIsolatedStore()
+        let (store, prefs, dir, _) = makeIsolatedStore()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         #expect(prefs.formatMode == .markdown)
@@ -144,13 +144,86 @@ struct ScratchbufStoreTests {
         #expect(reloaded.bufferText == "Local persistent note")
     }
 
+    @Test("Migrates legacy theme and font preference identifiers cleanly")
+    func migratesLegacyThemeAndFontPreferences() {
+        #expect(ScratchbufThemeID.fromPersistedRawValue("catppuccin") == .tokyoNight)
+        #expect(ScratchbufThemeID.fromPersistedRawValue("dracula") == .tokyoNight)
+        #expect(ScratchbufThemeID.fromPersistedRawValue("solarized_dark") == .tokyoNight)
+        #expect(ScratchbufThemeID.fromPersistedRawValue("solarized_light") == .daylight)
+        #expect(ScratchbufThemeID.fromPersistedRawValue("high_contrast") == .auto)
+        #expect(ScratchbufFontChoice.fromPersistedRawValue("new_york") == .sfPro)
+
+        let suiteName = "com.theesfeld.scratchbuf.tests.migration.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defaults.set("catppuccin", forKey: "scratchbuf.themeID")
+        defaults.set("new_york", forKey: "scratchbuf.fontChoice")
+
+        let migrated = ScratchbufPreferences(defaults: defaults)
+        #expect(migrated.themeID == .tokyoNight)
+        #expect(migrated.fontChoice == .sfPro)
+    }
+
+    @Test("Resolves default export file extension per formatting mode (.md / .org / .txt)")
+    func resolvesExportDefaultFileExtension() {
+        let (store, prefs, dir, _) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        prefs.formatMode = .markdown
+        #expect(store.exportDefaultFileExtension(for: prefs) == ".md")
+        #expect(store.exportDefaultFormat(for: prefs) == .md)
+
+        prefs.formatMode = .orgMode
+        #expect(store.exportDefaultFileExtension(for: prefs) == ".org")
+        #expect(store.exportDefaultFormat(for: prefs) == .org)
+
+        prefs.formatMode = .none
+        #expect(store.exportDefaultFileExtension(for: prefs) == ".txt")
+        #expect(store.exportDefaultFormat(for: prefs) == .txt)
+    }
+
+    @Test("Clamps SharedBufferSnapshot to the latest 24 tail lines")
+    func capturesTailPreviewLinesInSharedSnapshot() {
+        let lines = (1...30).map { "Line \($0)" }
+        let snapshot = SharedBufferSnapshot(
+            tailLines: lines,
+            totalLineCount: lines.count,
+            themeID: .gruvbox,
+            oledBlack: true
+        )
+        #expect(snapshot.tailLines.count == 24)
+        #expect(snapshot.tailLines.first == "Line 7")
+        #expect(snapshot.tailLines.last == "Line 30")
+        #expect(snapshot.totalLineCount == 30)
+        #expect(snapshot.themeID == .gruvbox)
+        #expect(snapshot.oledBlack == true)
+        #expect(snapshot.isEmpty == false)
+    }
+
+    #if DEBUG
+    @Test("Auto-archives existing buffer when handling DEBUG scratchbuf://load deep link")
+    func debugLoadDeepLinkAutoArchivesPreviousBuffer() {
+        let (store, prefs, dir, _) = makeIsolatedStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        store.updateBufferText("Existing note before load", preferences: prefs)
+        let url = URL(string: "scratchbuf://load?theme=nord&org=0&b64=NSs1PQ")!
+        store.handleDeepLink(url, preferences: prefs)
+
+        #expect(store.bufferText == "5+5=")
+        #expect(prefs.themeID == .nord)
+        #expect(store.archiveStore.snapshots.count == 1)
+        #expect(store.archiveStore.snapshots[0].reason == .importReplace)
+        #expect(store.archiveStore.snapshots[0].content == "Existing note before load")
+    }
+    #endif
+
     @Test("Drains Keychain pending appends once without duplication")
     func drainsPendingAppendsOnce() {
-        let (store, prefs, dir) = makeIsolatedStore()
+        let (store, prefs, dir, _) = makeIsolatedStore()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let unique = "shared-\(UUID().uuidString)"
-        let item = PendingAppendItem(sourceTarget: .shareExtension, text: unique)
+        let item = PendingAppendItem(text: unique, source: .shareExtension)
         let saved = ScratchbufKeychainStore.enqueueAppend(item)
         #expect(saved)
 

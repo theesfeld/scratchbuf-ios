@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
-import ActivityKit
 import AppIntents
 import Foundation
 import WidgetKit
-#if canImport(UIKit)
-import UIKit
-#endif
 
 // MARK: - Intent Errors
 
@@ -74,9 +70,8 @@ public struct AppendToScratchIntent: AppIntent {
         }
 
         let item = PendingAppendItem(
-            sourceTarget: .siriIntent,
-            contentKind: .plainText,
-            text: cleaned
+            text: cleaned,
+            source: .siriIntent
         )
         guard ScratchbufKeychainStore.enqueueAppend(item) else {
             throw ScratchbufIntentError.saveFailed
@@ -111,103 +106,10 @@ public struct ReadScratchIntent: AppIntent {
             )
         }
         let body = preview.lines.joined(separator: "\n")
-        let spoken = preview.lines.prefix(5).joined(separator: ". ")
+        let spoken = preview.lines.suffix(5).joined(separator: ". ")
         return .result(
             value: body,
             dialog: IntentDialog(stringLiteral: spoken)
         )
-    }
-}
-
-// MARK: - Dynamic Island Quick-Pin Live Activity Intents
-
-public struct CopyPinnedSnippetIntent: LiveActivityIntent {
-    public static let title: LocalizedStringResource = "Copy Pinned *scratch* Line"
-    public static let description = IntentDescription(
-        "Copy the pinned *scratch* line from the Dynamic Island to your clipboard."
-    )
-    public static let supportedModes: IntentModes = .background
-
-    public init() {}
-
-    public func perform() async throws -> some IntentResult {
-        let running = Activity<ScratchbufPinAttributes>.activities.filter {
-            $0.activityState == .active || $0.activityState == .stale
-        }
-        let textToCopy: String
-        if let first = running.first {
-            textToCopy = first.content.state.pinnedText
-        } else {
-            textToCopy = ScratchbufKeychainStore.loadSnapshot()?.pinnedLine ?? ""
-        }
-        guard !textToCopy.isEmpty else { return .result() }
-
-        #if canImport(UIKit)
-        await MainActor.run {
-            UIPasteboard.general.string = textToCopy
-        }
-        #endif
-
-        for activity in running {
-            var updated = activity.content.state
-            updated.didCopy = true
-            await activity.update(ActivityContent(state: updated, staleDate: activity.content.staleDate))
-        }
-
-        if !running.isEmpty {
-            try? await Task.sleep(for: .milliseconds(1500))
-            for activity in Activity<ScratchbufPinAttributes>.activities
-            where activity.activityState == .active || activity.activityState == .stale {
-                var cleared = activity.content.state
-                if cleared.didCopy {
-                    cleared.didCopy = false
-                    await activity.update(ActivityContent(state: cleared, staleDate: activity.content.staleDate))
-                }
-            }
-        }
-
-        return .result()
-    }
-}
-
-public struct DismissPinnedSnippetIntent: LiveActivityIntent {
-    public static let title: LocalizedStringResource = "Dismiss Pinned *scratch* Line"
-    public static let description = IntentDescription(
-        "Dismiss the active *scratch* Dynamic Island Quick-Pin."
-    )
-    public static let supportedModes: IntentModes = .background
-
-    public init() {}
-
-    public func perform() async throws -> some IntentResult {
-        for activity in Activity<ScratchbufPinAttributes>.activities {
-            await activity.end(nil, dismissalPolicy: .immediate)
-        }
-        if let snap = ScratchbufKeychainStore.loadSnapshot(), snap.pinnedLine != nil {
-            let cleared = ScratchbufKeychainStore.loadSnapshot().map {
-                ScratchbufKeychainSnapshot(
-                    bufferSHA256: $0.bufferSHA256,
-                    bufferRevision: $0.bufferRevision,
-                    topLines: $0.topLines,
-                    pinnedLine: nil,
-                    pinnedLineIndex: nil,
-                    pinnedAt: nil,
-                    themeID: $0.themeID,
-                    oledBlack: $0.oledBlack,
-                    totalLines: $0.totalLines,
-                    totalWords: $0.totalWords,
-                    totalChars: $0.totalChars,
-                    isTruncated: $0.isTruncated,
-                    markdownEnabled: $0.markdownEnabled,
-                    orgModeEnabled: $0.orgModeEnabled,
-                    lastDrainedAppendIDs: $0.lastDrainedAppendIDs
-                )
-            }
-            if let cleared {
-                ScratchbufKeychainStore.saveSnapshot(cleared)
-            }
-            WidgetCenter.shared.reloadAllTimelines()
-        }
-        return .result()
     }
 }

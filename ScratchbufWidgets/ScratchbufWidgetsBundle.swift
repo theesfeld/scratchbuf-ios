@@ -9,6 +9,5 @@ struct ScratchbufWidgetsBundle: WidgetBundle {
     var body: some Widget {
         ScratchbufPreviewWidget()
         ScratchbufControlWidget()
-        ScratchbufLiveActivity()
     }
 }

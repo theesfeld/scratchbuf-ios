@@ -44,17 +44,17 @@ public final class ScratchbufStore {
     public var archiveStore: ScratchbufArchiveStoreDocument
     public var foldState: ScratchbufFoldStateDocument
     public var syncState: ScratchbufSyncStateDocument
-    public var pinnedLine: String?
-    public var pinnedLineIndex: Int?
-    public private(set) var pinnedAt: String?
     public var toast: ScratchbufToastMessage?
+
+    /// Triggers for editor-level actions (native Find navigator & Jump to Bottom).
+    public var findTriggerID: Int = 0
+    public var jumpToBottomTriggerID: Int = 0
 
     /// Pending initial link dialog when both local `*scratch*` and chosen file are non-empty.
     public var pendingLinkURL: URL?
     public var pendingLinkRemoteText: String?
     public var pendingLinkFilename: String?
     public var pendingLinkBookmarkBase64: String?
-    public var pendingLinkIsUbiquitous: Bool = false
     public var pendingLinkRemoteModDate: Date?
 
     /// Pending import dialog when local `*scratch*` is non-empty.
@@ -62,50 +62,82 @@ public final class ScratchbufStore {
     public var pendingImportFilename: String?
 
     /// Non-observed live cursor & scroll state so 120Hz scrolling never invalidates SwiftUI.
-    @ObservationIgnored public var liveCursorUtf16Location: Int = 0
+    @ObservationIgnored public var liveCursorUTF16: Int = 0
     @ObservationIgnored public var liveCursorUtf16Length: Int = 0
-    @ObservationIgnored public var liveScrollContentOffsetY: Double = 0
+    @ObservationIgnored public var liveScrollOffsetY: Double = 0
 
-    /// Explicit caret jump request (e.g. Undo Clear, Restore Archive, Paste & Append).
+    /// Compatibility aliases for existing editor call sites (non-observed).
+    public var liveCursorUtf16Location: Int {
+        get { liveCursorUTF16 }
+        set { liveCursorUTF16 = newValue }
+    }
+
+    public var liveScrollContentOffsetY: Double {
+        get { liveScrollOffsetY }
+        set { liveScrollOffsetY = newValue }
+    }
+
+    /// Explicit caret jump & scroll request (Undo Clear, Restore Archive, Paste & Append, Share/Siri drain, Jump to Bottom).
     @ObservationIgnored public var requestedCursorLocation: Int?
+    @ObservationIgnored public var shouldScrollToRequestedCursor: Bool = false
 
     public let bridge: ScratchbufBridge
     public let documentIO: ScratchbufDocumentIO
-    public let liveActivity: LiveActivityManager
 
     public private(set) var bufferRevision: Int64 = 1
-    private var lastBufferModifiedAt: String?
-    private var lastDrainedAppendIDs: [String] = []
-    private var undoClearBufferBackup: String?
-    private var undoClearCursorBackup: Int = 0
-    private var saveTask: Task<Void, Never>?
-    private var toastTask: Task<Void, Never>?
-    private var syncTask: Task<Void, Never>?
+    @ObservationIgnored private var lastReconciledRevision: Int64 = -1
+    @ObservationIgnored private var lastBufferModifiedAt: String?
+    @ObservationIgnored private var lastDrainedAppendIDs: [String] = []
+    @ObservationIgnored private var undoClearBufferBackup: String?
+    @ObservationIgnored private var undoClearCursorBackup: Int = 0
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var importTask: Task<Void, Never>?
+    @ObservationIgnored private var syncTask: Task<Void, Never>?
+    @ObservationIgnored private var pushTask: Task<Void, Never>?
 
     public init(
         bridge: ScratchbufBridge = ScratchbufBridge(),
-        documentIO: ScratchbufDocumentIO = ScratchbufDocumentIO(),
-        liveActivity: LiveActivityManager = LiveActivityManager()
+        documentIO: ScratchbufDocumentIO = ScratchbufDocumentIO()
     ) {
         self.bridge = bridge
         self.documentIO = documentIO
-        self.liveActivity = liveActivity
         let loadedText = documentIO.loadBuffer()
         self.bufferText = loadedText
         self.lastBufferModifiedAt = documentIO.loadBufferModificationDate().map { ScratchbufCodec.rfc3339UTC($0) }
         self.archiveStore = documentIO.loadArchives()
         let loadedFold = documentIO.loadFoldState()
         self.foldState = loadedFold
-        self.liveCursorUtf16Location = loadedFold.cursorUtf16Location
+        self.liveCursorUTF16 = loadedFold.cursorUtf16Location
         self.liveCursorUtf16Length = loadedFold.cursorUtf16Length
-        self.liveScrollContentOffsetY = loadedFold.scrollContentOffsetY
+        self.liveScrollOffsetY = loadedFold.scrollContentOffsetY
         self.syncState = documentIO.loadSyncState()
         if let snap = ScratchbufKeychainStore.loadSnapshot() {
-            self.pinnedLine = snap.pinnedLine
-            self.pinnedLineIndex = snap.pinnedLineIndex
-            self.pinnedAt = snap.pinnedAt
             self.lastDrainedAppendIDs = snap.lastDrainedAppendIDs
         }
+    }
+
+    // MARK: - Navigation & Export Helpers
+
+    public func requestFind() {
+        findTriggerID &+= 1
+    }
+
+    public func requestJumpToBottom() {
+        let endCaret = (bufferText as NSString).length
+        liveCursorUTF16 = endCaret
+        liveCursorUtf16Length = 0
+        requestedCursorLocation = endCaret
+        shouldScrollToRequestedCursor = true
+        jumpToBottomTriggerID &+= 1
+    }
+
+    public func exportDefaultFormat(for preferences: ScratchbufPreferences) -> ScratchbufExportFormat {
+        ScratchbufExportFormat.defaultFormat(for: preferences.formatMode)
+    }
+
+    public func exportDefaultFileExtension(for preferences: ScratchbufPreferences) -> String {
+        exportDefaultFormat(for: preferences).fileExtension
     }
 
     // MARK: - Analysis & Persistence
@@ -114,8 +146,7 @@ public final class ScratchbufStore {
         let opts = ScratchbufAnalyzeOptionsDTO(
             markdownEnabled: preferences.markdownEnabled,
             orgModeEnabled: preferences.orgModeEnabled,
-            ghostMathEnabled: preferences.ghostMathEnabled,
-            thousandsSep: preferences.thousandsSep
+            ghostMathEnabled: preferences.ghostMathEnabled
         )
         analysis = bridge.analyze(text: bufferText, options: opts)
         reconcileFoldStateIfNeeded()
@@ -123,7 +154,7 @@ public final class ScratchbufStore {
 
     public func updateBufferText(_ newText: String, preferences: ScratchbufPreferences) {
         guard newText != bufferText else { return }
-        if Data(newText.utf8).count > ScratchbufBranding.maxBufferBytes {
+        if newText.utf8.count > ScratchbufBranding.maxBufferBytes {
             showToast("Buffer reached the 1 MB limit.", isError: true)
             return
         }
@@ -134,7 +165,7 @@ public final class ScratchbufStore {
         scheduleDebouncedSave(preferences: preferences)
     }
 
-    public func flushPersistence(preferences: ScratchbufPreferences) {
+    public func flushPersistence(preferences: ScratchbufPreferences, reloadWidgets: Bool = false) {
         saveTask?.cancel()
         do {
             try documentIO.saveBuffer(bufferText)
@@ -142,7 +173,7 @@ public final class ScratchbufStore {
             showToast(error.localizedDescription, isError: true)
         }
         persistFoldState(preferences: preferences)
-        publishKeychainSnapshot(preferences: preferences)
+        publishKeychainSnapshot(preferences: preferences, reloadWidgets: reloadWidgets)
         pushToLinkedFileIfActive(preferences: preferences)
     }
 
@@ -151,7 +182,7 @@ public final class ScratchbufStore {
         saveTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, let self else { return }
-            self.flushPersistence(preferences: preferences)
+            self.flushPersistence(preferences: preferences, reloadWidgets: false)
         }
     }
 
@@ -187,7 +218,7 @@ public final class ScratchbufStore {
         let current = ns.substring(with: range)
         let replacement: String
         if token.source == .orgTodo {
-            replacement = current == "DONE" ? "TO" + "DO" : "DONE"
+            replacement = current == "DONE" ? ("TO" + "DO") : "DONE"
         } else {
             replacement = token.checked ? "[ ]" : "[x]"
         }
@@ -290,9 +321,10 @@ public final class ScratchbufStore {
         return hidden
     }
 
+    /// Rebinds folded headings by fingerprint/level without hashing the full buffer on every keystroke.
     private func reconcileFoldStateIfNeeded() {
-        let currentSHA = ScratchbufCodec.sha256Hex(bufferText)
-        guard foldState.bufferSHA256 != currentSHA, !foldState.foldedHeadings.isEmpty else { return }
+        guard !foldState.foldedHeadings.isEmpty, lastReconciledRevision != bufferRevision else { return }
+        lastReconciledRevision = bufferRevision
         let now = ScratchbufCodec.rfc3339UTC()
         var rebound: [FoldedHeadingEntry] = []
         var claimedLines = Set<Int>()
@@ -315,28 +347,27 @@ public final class ScratchbufStore {
             }
         }
         foldState.foldedHeadings = rebound
-        foldState.bufferSHA256 = currentSHA
     }
 
     public func updateLiveCursorAndScroll(location: Int, length: Int, scrollY: Double) {
         let maxLen = (bufferText as NSString).length
-        liveCursorUtf16Location = min(max(0, location), maxLen)
-        liveCursorUtf16Length = min(max(0, length), maxLen - liveCursorUtf16Location)
-        liveScrollContentOffsetY = scrollY.isFinite ? max(0, scrollY) : 0
+        liveCursorUTF16 = min(max(0, location), maxLen)
+        liveCursorUtf16Length = min(max(0, length), maxLen - liveCursorUTF16)
+        liveScrollOffsetY = scrollY.isFinite ? max(0, scrollY) : 0
     }
 
     public func commitLiveScrollAndCursorToFoldState() {
         let maxLen = (bufferText as NSString).length
-        foldState.cursorUtf16Location = min(max(0, liveCursorUtf16Location), maxLen)
+        foldState.cursorUtf16Location = min(max(0, liveCursorUTF16), maxLen)
         foldState.cursorUtf16Length = min(max(0, liveCursorUtf16Length), maxLen - foldState.cursorUtf16Location)
-        foldState.scrollContentOffsetY = liveScrollContentOffsetY.isFinite ? max(0, liveScrollContentOffsetY) : 0
+        foldState.scrollContentOffsetY = liveScrollOffsetY.isFinite ? max(0, liveScrollOffsetY) : 0
     }
 
     private func persistFoldState(preferences: ScratchbufPreferences) {
         commitLiveScrollAndCursorToFoldState()
         foldState.updatedAt = ScratchbufCodec.rfc3339UTC()
         foldState.bufferSHA256 = ScratchbufCodec.sha256Hex(bufferText)
-        foldState.bufferByteCount = Data(bufferText.utf8).count
+        foldState.bufferByteCount = bufferText.utf8.count
         foldState.bufferUtf16Len = (bufferText as NSString).length
         foldState.orgModeEnabledAtSave = preferences.orgModeEnabled
         documentIO.saveFoldState(foldState)
@@ -348,11 +379,6 @@ public final class ScratchbufStore {
     public func saveArchiveSnapshot(
         content: String,
         reason: ArchiveReason,
-        bufferModifiedAt: String? = nil,
-        useLocalModifiedAt: Bool = true,
-        sourceOrigin: String = "local_buffer",
-        sourceFilename: String? = nil,
-        parentSnapshotID: String? = nil,
         preferences: ScratchbufPreferences
     ) -> ScratchbufArchiveSnapshot? {
         guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -361,17 +387,7 @@ public final class ScratchbufStore {
            latest.contentSHA256 == sha && latest.reason == reason {
             return latest
         }
-        let resolvedModAt = bufferModifiedAt ?? (useLocalModifiedAt ? lastBufferModifiedAt : nil)
-        let snap = ScratchbufArchiveSnapshot(
-            content: content,
-            reason: reason,
-            bufferModifiedAt: resolvedModAt,
-            sourceOrigin: sourceOrigin,
-            sourceFilename: sourceFilename,
-            parentSnapshotID: parentSnapshotID,
-            markdownEnabled: preferences.markdownEnabled,
-            orgModeEnabled: preferences.orgModeEnabled
-        )
+        let snap = ScratchbufArchiveSnapshot(content: content, reason: reason)
         archiveStore.snapshots.insert(snap, at: 0)
         while archiveStore.snapshots.count > ScratchbufBranding.maxArchives {
             archiveStore.snapshots.removeLast()
@@ -385,17 +401,18 @@ public final class ScratchbufStore {
     public func clearBufferWithAutoArchive(preferences: ScratchbufPreferences) {
         guard !bufferText.isEmpty else { return }
         undoClearBufferBackup = bufferText
-        undoClearCursorBackup = liveCursorUtf16Location
+        undoClearCursorBackup = liveCursorUTF16
         _ = saveArchiveSnapshot(content: bufferText, reason: .clearBuffer, preferences: preferences)
         foldState.foldedHeadings.removeAll()
-        liveCursorUtf16Location = 0
+        liveCursorUTF16 = 0
         liveCursorUtf16Length = 0
         requestedCursorLocation = 0
+        shouldScrollToRequestedCursor = true
         bufferText = ""
         bufferRevision += 1
         lastBufferModifiedAt = ScratchbufCodec.rfc3339UTC()
         reanalyze(preferences: preferences)
-        flushPersistence(preferences: preferences)
+        flushPersistence(preferences: preferences, reloadWidgets: true)
         showToast("Buffer cleared & archived", canUndo: true)
     }
 
@@ -404,13 +421,14 @@ public final class ScratchbufStore {
         undoClearBufferBackup = nil
         bufferText = backup
         let restoredCaret = min(undoClearCursorBackup, (backup as NSString).length)
-        liveCursorUtf16Location = restoredCaret
+        liveCursorUTF16 = restoredCaret
         liveCursorUtf16Length = 0
         requestedCursorLocation = restoredCaret
+        shouldScrollToRequestedCursor = true
         bufferRevision += 1
         lastBufferModifiedAt = ScratchbufCodec.rfc3339UTC()
         reanalyze(preferences: preferences)
-        flushPersistence(preferences: preferences)
+        flushPersistence(preferences: preferences, reloadWidgets: true)
         showToast("Restored scratch buffer")
     }
 
@@ -419,20 +437,20 @@ public final class ScratchbufStore {
             _ = saveArchiveSnapshot(
                 content: bufferText,
                 reason: .restoreBackup,
-                parentSnapshotID: snapshot.id,
                 preferences: preferences
             )
         }
         foldState.foldedHeadings.removeAll()
         bufferText = snapshot.content
         let endCaret = (bufferText as NSString).length
-        liveCursorUtf16Location = endCaret
+        liveCursorUTF16 = endCaret
         liveCursorUtf16Length = 0
         requestedCursorLocation = endCaret
+        shouldScrollToRequestedCursor = true
         bufferRevision += 1
         lastBufferModifiedAt = ScratchbufCodec.rfc3339UTC()
         reanalyze(preferences: preferences)
-        flushPersistence(preferences: preferences)
+        flushPersistence(preferences: preferences, reloadWidgets: true)
         showToast("Restored snapshot")
     }
 
@@ -451,16 +469,27 @@ public final class ScratchbufStore {
     // MARK: - Universal Plain-Text Import & Clean Paste Append
 
     public func beginImport(from url: URL, preferences: ScratchbufPreferences) {
-        do {
-            let (text, filename, _) = try documentIO.readExternalPlainText(from: url)
-            if bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                applyImportedText(text, filename: filename, mode: .replaceWithAutoArchive, preferences: preferences)
-            } else {
-                pendingImportText = text
-                pendingImportFilename = filename
+        let io = documentIO
+        importTask?.cancel()
+        importTask = Task { @MainActor [weak self] in
+            do {
+                let result = try await io.readExternalPlainTextAsync(from: url)
+                guard !Task.isCancelled, let self else { return }
+                if self.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.applyImportedText(
+                        result.text,
+                        filename: result.filename,
+                        mode: .replaceWithAutoArchive,
+                        preferences: preferences
+                    )
+                } else {
+                    self.pendingImportText = result.text
+                    self.pendingImportFilename = result.filename
+                }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.showToast(error.localizedDescription, isError: true)
             }
-        } catch {
-            showToast(error.localizedDescription, isError: true)
         }
     }
 
@@ -477,29 +506,34 @@ public final class ScratchbufStore {
             let sep = bufferText.isEmpty ? "" : (bufferText.hasSuffix("\n") ? "\n" : "\n\n")
             let combined = bufferText + sep + text
             updateBufferText(combined, preferences: preferences)
-            flushPersistence(preferences: preferences)
+            let endCaret = (bufferText as NSString).length
+            liveCursorUTF16 = endCaret
+            liveCursorUtf16Length = 0
+            requestedCursorLocation = endCaret
+            shouldScrollToRequestedCursor = true
+            flushPersistence(preferences: preferences, reloadWidgets: false)
             showToast("Appended \(filename)")
         case .replaceWithAutoArchive:
             if !bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 _ = saveArchiveSnapshot(
                     content: bufferText,
                     reason: .importReplace,
-                    sourceOrigin: "local_buffer",
-                    sourceFilename: filename,
                     preferences: preferences
                 )
             }
             foldState.foldedHeadings.removeAll()
             updateBufferText(text, preferences: preferences)
-            flushPersistence(preferences: preferences)
+            liveCursorUTF16 = 0
+            liveCursorUtf16Length = 0
+            requestedCursorLocation = 0
+            shouldScrollToRequestedCursor = true
+            flushPersistence(preferences: preferences, reloadWidgets: false)
             showToast("Loaded \(filename)")
         }
     }
 
-    public func pasteAndAppendFromClipboard(preferences: ScratchbufPreferences) {
-        #if canImport(UIKit)
-        guard let raw = UIPasteboard.general.string,
-              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    public func appendPastedText(_ raw: String, preferences: ScratchbufPreferences) {
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showToast("Clipboard has no text to paste")
             return
         }
@@ -507,12 +541,18 @@ public final class ScratchbufStore {
             .replacingOccurrences(of: "\r", with: "\n")
         let sep = bufferText.isEmpty ? "" : (bufferText.hasSuffix("\n") ? "" : "\n")
         updateBufferText(bufferText + sep + cleaned, preferences: preferences)
-        let endCaret = (bufferText as NSString).length
-        liveCursorUtf16Location = endCaret
-        liveCursorUtf16Length = 0
-        requestedCursorLocation = endCaret
-        flushPersistence(preferences: preferences)
+        requestJumpToBottom()
+        flushPersistence(preferences: preferences, reloadWidgets: false)
         showToast("Appended clipboard")
+    }
+
+    public func pasteAndAppendFromClipboard(preferences: ScratchbufPreferences) {
+        #if canImport(UIKit)
+        guard let raw = UIPasteboard.general.string else {
+            showToast("Clipboard has no text to paste")
+            return
+        }
+        appendPastedText(raw, preferences: preferences)
         #endif
     }
 
@@ -530,10 +570,7 @@ public final class ScratchbufStore {
         for item in envelope.items {
             drainedIDsOrdered.append(item.id)
             if alreadyDrained.contains(item.id) { continue }
-            var chunk = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let url = item.sourceURL, !chunk.contains(url) {
-                chunk = chunk.isEmpty ? url : "\(chunk)\n\(url)"
-            }
+            let chunk = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !chunk.isEmpty {
                 appendedChunks.append(chunk)
             }
@@ -543,10 +580,15 @@ public final class ScratchbufStore {
             let joined = appendedChunks.joined(separator: "\n\n")
             let sep = bufferText.isEmpty ? "" : (bufferText.hasSuffix("\n") ? "\n" : "\n\n")
             let candidate = bufferText + sep + joined
-            if Data(candidate.utf8).count <= ScratchbufBranding.maxBufferBytes {
+            if candidate.utf8.count <= ScratchbufBranding.maxBufferBytes {
                 bufferText = candidate
                 bufferRevision += 1
                 lastBufferModifiedAt = ScratchbufCodec.rfc3339UTC()
+                let endCaret = (bufferText as NSString).length
+                liveCursorUTF16 = endCaret
+                liveCursorUtf16Length = 0
+                requestedCursorLocation = endCaret
+                shouldScrollToRequestedCursor = true
             } else {
                 showToast("Appended items exceeded the 1 MB buffer limit.", isError: true)
                 return 0
@@ -559,7 +601,7 @@ public final class ScratchbufStore {
         }
         reanalyze(preferences: preferences)
         // Persist scratch.txt + shared_snapshot FIRST before deleting drained Keychain items (zero crash-loss window)
-        flushPersistence(preferences: preferences)
+        flushPersistence(preferences: preferences, reloadWidgets: !appendedChunks.isEmpty)
         ScratchbufKeychainStore.removeDrainedAppends(ids: Set(drainedIDsOrdered))
         if !appendedChunks.isEmpty {
             showToast("Appended \(appendedChunks.count) item\(appendedChunks.count == 1 ? "" : "s") to *scratch*")
@@ -567,99 +609,66 @@ public final class ScratchbufStore {
         return appendedChunks.count
     }
 
-    public func publishKeychainSnapshot(preferences: ScratchbufPreferences) {
-        let lines = bufferText.isEmpty
+    public func publishKeychainSnapshot(
+        preferences: ScratchbufPreferences,
+        reloadWidgets: Bool = false
+    ) {
+        let nonEmptyLines = bufferText.isEmpty
             ? []
             : bufferText.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        let snapshot = ScratchbufKeychainSnapshot(
-            bufferSHA256: ScratchbufCodec.sha256Hex(bufferText),
-            bufferRevision: bufferRevision,
-            topLines: Array(lines.prefix(24)),
-            pinnedLine: pinnedLine,
-            pinnedLineIndex: pinnedLineIndex,
-            pinnedAt: pinnedAt,
+        let snapshot = SharedBufferSnapshot(
+            tailLines: Array(nonEmptyLines.suffix(24)),
+            totalLineCount: analysis.stats.lines,
             themeID: preferences.themeID,
             oledBlack: preferences.oledBlack,
-            totalLines: analysis.stats.lines,
-            totalWords: analysis.stats.words,
-            totalChars: analysis.stats.chars,
-            isTruncated: analysis.truncated,
-            markdownEnabled: preferences.markdownEnabled,
-            orgModeEnabled: preferences.orgModeEnabled,
+            isEmpty: bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             lastDrainedAppendIDs: lastDrainedAppendIDs
         )
         ScratchbufKeychainStore.saveSnapshot(snapshot)
-        #if canImport(WidgetKit)
-        WidgetCenter.shared.reloadAllTimelines()
-        #endif
-    }
-
-    // MARK: - Dynamic Island Quick-Pin
-
-    public func pinCurrentLineToDynamicIsland(preferences: ScratchbufPreferences) {
-        let lineInfo = lineAtUTF16Offset(liveCursorUtf16Location)
-        let trimmed = lineInfo.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            showToast("Place your cursor on a non-empty line to pin it")
-            return
+        if reloadWidgets {
+            #if canImport(WidgetKit)
+            WidgetCenter.shared.reloadAllTimelines()
+            #endif
         }
-        pinnedLine = trimmed
-        pinnedLineIndex = lineInfo.lineNumber
-        pinnedAt = ScratchbufCodec.rfc3339UTC()
-        publishKeychainSnapshot(preferences: preferences)
-        let started = liveActivity.pin(
-            text: trimmed,
-            lineNumber: lineInfo.lineNumber + 1,
-            themeID: preferences.themeID,
-            oledBlack: preferences.oledBlack
-        )
-        showToast(started ? "Pinned line to Dynamic Island" : "Pinned line (Live Activities disabled in iOS Settings)")
     }
 
-    public func unpinDynamicIsland(preferences: ScratchbufPreferences) {
-        pinnedLine = nil
-        pinnedLineIndex = nil
-        pinnedAt = nil
-        liveActivity.dismiss()
-        publishKeychainSnapshot(preferences: preferences)
-        showToast("Unpinned from Dynamic Island")
-    }
-
-    private func lineAtUTF16Offset(_ offset: Int) -> (lineNumber: Int, text: String) {
-        let lines = bufferText.components(separatedBy: "\n")
-        var cursor = 0
-        for (idx, line) in lines.enumerated() {
-            let len = (line as NSString).length
-            if offset <= cursor + len || idx == lines.count - 1 {
-                return (idx, line.trimmingCharacters(in: CharacterSet(charactersIn: "\r")))
-            }
-            cursor += len + 1
-        }
-        return (0, "")
-    }
-
-    // MARK: - Optional Two-Way Files / iCloud Drive Sync
+    // MARK: - Optional Two-Way Files / iCloud Drive Sync (100% Off-MainActor NSFileCoordinator)
 
     public func beginLinkSyncFile(_ url: URL, preferences: ScratchbufPreferences) {
-        do {
-            let (bookmarkBase64, isUbiq) = try documentIO.makeBookmark(for: url)
-            let (remoteText, filename, remoteMod) = try documentIO.readExternalPlainText(from: url)
-            let localNonEmpty = !bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let remoteNonEmpty = !remoteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            pendingLinkBookmarkBase64 = bookmarkBase64
-            pendingLinkIsUbiquitous = isUbiq
-            pendingLinkRemoteModDate = remoteMod
-            if localNonEmpty && remoteNonEmpty && remoteText != bufferText {
-                pendingLinkURL = url
-                pendingLinkRemoteText = remoteText
-                pendingLinkFilename = filename
-            } else if remoteNonEmpty && !localNonEmpty {
-                try completeLinkSyncFile(url: url, remoteText: remoteText, choice: .loadLinkedFile, preferences: preferences)
-            } else {
-                try completeLinkSyncFile(url: url, remoteText: remoteText, choice: .keepLocalAndPush, preferences: preferences)
+        let io = documentIO
+        pushTask?.cancel()
+        syncTask?.cancel()
+        syncTask = Task { @MainActor [weak self] in
+            do {
+                let (bookmarkBase64, read) = try await io.makeBookmarkAndReadAsync(for: url)
+                guard !Task.isCancelled, let self else { return }
+                let localNonEmpty = !self.bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let remoteNonEmpty = !read.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                self.pendingLinkBookmarkBase64 = bookmarkBase64
+                self.pendingLinkRemoteModDate = read.modifiedAt
+                if localNonEmpty && remoteNonEmpty && read.text != self.bufferText {
+                    self.pendingLinkURL = url
+                    self.pendingLinkRemoteText = read.text
+                    self.pendingLinkFilename = read.filename
+                } else if remoteNonEmpty && !localNonEmpty {
+                    try await self.completeLinkSyncFileAsync(
+                        url: url,
+                        remoteText: read.text,
+                        choice: .loadLinkedFile,
+                        preferences: preferences
+                    )
+                } else {
+                    try await self.completeLinkSyncFileAsync(
+                        url: url,
+                        remoteText: read.text,
+                        choice: .keepLocalAndPush,
+                        preferences: preferences
+                    )
+                }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.showToast(error.localizedDescription, isError: true)
             }
-        } catch {
-            showToast(error.localizedDescription, isError: true)
         }
     }
 
@@ -668,89 +677,97 @@ public final class ScratchbufStore {
         remoteText: String,
         choice: ScratchbufInitialSyncChoice,
         preferences: ScratchbufPreferences
-    ) throws {
+    ) {
+        pushTask?.cancel()
+        syncTask?.cancel()
+        syncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.completeLinkSyncFileAsync(
+                    url: url,
+                    remoteText: remoteText,
+                    choice: choice,
+                    preferences: preferences
+                )
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    public func completeLinkSyncFileAsync(
+        url: URL,
+        remoteText: String,
+        choice: ScratchbufInitialSyncChoice,
+        preferences: ScratchbufPreferences
+    ) async throws {
+        let io = documentIO
         let cachedBookmark = pendingLinkBookmarkBase64
-        let cachedIsUbiq = pendingLinkIsUbiquitous
         let cachedRemoteMod = pendingLinkRemoteModDate
         pendingLinkURL = nil
         pendingLinkRemoteText = nil
         pendingLinkFilename = nil
         pendingLinkBookmarkBase64 = nil
-        pendingLinkIsUbiquitous = false
         pendingLinkRemoteModDate = nil
 
         let bookmarkBase64: String
-        let isUbiq: Bool
         if let cachedBookmark {
             bookmarkBase64 = cachedBookmark
-            isUbiq = cachedIsUbiq
         } else {
-            let created = try documentIO.makeBookmark(for: url)
-            bookmarkBase64 = created.base64
-            isUbiq = created.isUbiquitous
+            bookmarkBase64 = try await io.makeBookmarkAsync(for: url)
         }
-        let now = ScratchbufCodec.rfc3339UTC()
+        guard !Task.isCancelled else { return }
 
         if !bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             _ = saveArchiveSnapshot(
                 content: bufferText,
                 reason: .syncInitialLink,
-                sourceOrigin: "local_buffer",
-                sourceFilename: url.lastPathComponent,
                 preferences: preferences
             )
         }
 
         let finalText: String
-        let direction: String
+        let remoteMod: Date?
         switch choice {
         case .keepLocalAndPush:
             finalText = bufferText
-            direction = "initial_push"
-            try documentIO.writeExternalPlainText(finalText, to: url)
+            remoteMod = try await io.writeExternalPlainTextAsync(finalText, to: url)
         case .loadLinkedFile:
             finalText = remoteText
-            direction = "initial_pull"
+            remoteMod = cachedRemoteMod
         case .mergeBoth:
             let sep = bufferText.hasSuffix("\n") ? "\n" : "\n\n"
             finalText = bufferText + sep + remoteText
-            direction = "initial_merge"
-            try documentIO.writeExternalPlainText(finalText, to: url)
+            remoteMod = try await io.writeExternalPlainTextAsync(finalText, to: url)
         }
+        guard !Task.isCancelled else { return }
 
+        let now = ScratchbufCodec.rfc3339UTC()
         preferences.icloudSyncEnabled = true
         let sha = ScratchbufCodec.sha256Hex(finalText)
-        let ext = url.pathExtension.lowercased()
-        let inferredUTI: String = switch ext {
-        case "org": "com.theesfeld.scratchbuf.org"
-        case "md", "markdown": "net.daringfireball.markdown"
-        default: "public.plain-text"
-        }
 
         syncState = ScratchbufSyncStateDocument()
         syncState.status = .active
         syncState.updatedAt = now
         syncState.bookmarkDataBase64 = bookmarkBase64
-        syncState.bookmarkCreatedAt = now
         syncState.linkedFilename = url.lastPathComponent
-        syncState.linkedUTI = inferredUTI
-        syncState.linkedIsUbiquitous = isUbiq
         syncState.lastSyncedSHA256 = sha
-        syncState.lastLocalSHA256 = sha
-        syncState.lastRemoteSHA256 = sha
         syncState.lastSyncedAt = now
-        syncState.lastSyncDirection = direction
-        syncState.lastLocalModifiedAt = now
-        syncState.lastRemoteModifiedAt = (choice == .loadLinkedFile ? cachedRemoteMod : Date()).map { ScratchbufCodec.rfc3339UTC($0) }
-        syncState.syncRevision = 1
-        documentIO.saveSyncState(syncState)
+        syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(remoteMod ?? Date())
+        syncState.lastErrorMessage = nil
+        io.saveSyncState(syncState)
 
         bufferText = finalText
         bufferRevision += 1
         lastBufferModifiedAt = now
         reanalyze(preferences: preferences)
-        try? documentIO.saveBuffer(bufferText)
-        publishKeychainSnapshot(preferences: preferences)
+        do {
+            try io.saveBuffer(bufferText)
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+        publishKeychainSnapshot(preferences: preferences, reloadWidgets: true)
         showToast("Linked \(url.lastPathComponent)")
     }
 
@@ -765,39 +782,29 @@ public final class ScratchbufStore {
         let expectedLocalText = bufferText
         let expectedLocalModified = lastBufferModifiedAt
 
+        pushTask?.cancel()
         syncTask?.cancel()
         syncTask = Task { @MainActor [weak self] in
             do {
-                let outcome = try await Task.detached(priority: .utility) { () -> (url: URL, refreshed: String?, remoteText: String, filename: String, remoteMod: Date?) in
-                    let resolved = try io.resolveBookmark(base64: bookmark)
-                    let (remoteText, filename, remoteMod) = try io.readExternalPlainText(from: resolved.url)
-                    return (resolved.url, resolved.refreshedBookmark, remoteText, filename, remoteMod)
-                }.value
-
+                let outcome = try await io.resolveBookmarkAndReadAsync(base64: bookmark)
                 guard !Task.isCancelled, let self, preferences.icloudSyncEnabled else { return }
                 let now = ScratchbufCodec.rfc3339UTC()
-                if let refreshed = outcome.refreshed {
+                if let refreshed = outcome.resolved.refreshedBookmark {
                     self.syncState.bookmarkDataBase64 = refreshed
-                    self.syncState.bookmarkRefreshedAt = now
                 }
 
                 let currentLocal = self.bufferText
                 let localSHA = ScratchbufCodec.sha256Hex(currentLocal)
-                let remoteSHA = ScratchbufCodec.sha256Hex(outcome.remoteText)
+                let remoteSHA = ScratchbufCodec.sha256Hex(outcome.read.text)
 
                 if localSHA == remoteSHA {
                     self.syncState.lastSyncedSHA256 = localSHA
-                    self.syncState.lastLocalSHA256 = localSHA
-                    self.syncState.lastRemoteSHA256 = remoteSHA
                     self.syncState.lastSyncedAt = now
                     self.syncState.updatedAt = now
-                    self.syncState.lastLocalModifiedAt = self.lastBufferModifiedAt
-                    if let mod = outcome.remoteMod {
+                    if let mod = outcome.read.modifiedAt {
                         self.syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(mod)
                     }
-                    self.syncState.lastSyncDirection = "noop"
                     self.syncState.lastErrorMessage = nil
-                    self.syncState.lastErrorAt = nil
                     io.saveSyncState(self.syncState)
                     return
                 }
@@ -806,97 +813,56 @@ public final class ScratchbufStore {
                 let remoteChanged = remoteSHA != baseSHA
 
                 if localChanged && !remoteChanged {
-                    try await Task.detached(priority: .utility) {
-                        try io.writeExternalPlainText(currentLocal, to: outcome.url)
-                    }.value
+                    let writtenMod = try await io.writeExternalPlainTextAsync(currentLocal, to: outcome.resolved.url)
+                    guard !Task.isCancelled else { return }
                     self.syncState.lastSyncedSHA256 = localSHA
-                    self.syncState.lastLocalSHA256 = localSHA
-                    self.syncState.lastRemoteSHA256 = localSHA
-                    self.syncState.lastSyncDirection = "push_local_to_remote"
-                    self.syncState.lastLocalModifiedAt = self.lastBufferModifiedAt
-                } else if remoteChanged && !localChanged && currentLocal == expectedLocalText {
-                    self.bufferText = outcome.remoteText
-                    self.bufferRevision += 1
-                    self.lastBufferModifiedAt = outcome.remoteMod.map { ScratchbufCodec.rfc3339UTC($0) } ?? now
-                    try? io.saveBuffer(self.bufferText)
-                    self.reanalyze(preferences: preferences)
-                    self.publishKeychainSnapshot(preferences: preferences)
-                    self.syncState.lastSyncedSHA256 = remoteSHA
-                    self.syncState.lastLocalSHA256 = remoteSHA
-                    self.syncState.lastRemoteSHA256 = remoteSHA
-                    self.syncState.lastSyncDirection = "pull_remote_to_local"
-                    self.syncState.lastLocalModifiedAt = self.lastBufferModifiedAt
-                } else {
-                    let localDate = expectedLocalModified.flatMap { ScratchbufCodec.parseRFC3339($0) } ?? Date.distantPast
-                    let remoteDate = outcome.remoteMod ?? Date.distantPast
-                    if remoteDate > localDate {
-                        let backup = self.saveArchiveSnapshot(
-                            content: currentLocal,
-                            reason: .syncConflictLocal,
-                            bufferModifiedAt: expectedLocalModified,
-                            useLocalModifiedAt: false,
-                            sourceOrigin: "local_buffer",
-                            sourceFilename: outcome.filename,
-                            preferences: preferences
-                        )
-                        self.bufferText = outcome.remoteText
-                        self.bufferRevision += 1
-                        self.lastBufferModifiedAt = outcome.remoteMod.map { ScratchbufCodec.rfc3339UTC($0) } ?? now
-                        try? io.saveBuffer(self.bufferText)
-                        self.reanalyze(preferences: preferences)
-                        self.publishKeychainSnapshot(preferences: preferences)
-                        self.syncState.lastSyncedSHA256 = remoteSHA
-                        self.syncState.lastLocalSHA256 = remoteSHA
-                        self.syncState.lastRemoteSHA256 = remoteSHA
-                        self.syncState.lastSyncDirection = "conflict_kept_remote"
-                        self.syncState.lastConflictArchiveID = backup?.id
-                        self.syncState.lastLocalModifiedAt = self.lastBufferModifiedAt
-                    } else {
-                        let backup = self.saveArchiveSnapshot(
-                            content: outcome.remoteText,
-                            reason: .syncConflictRemote,
-                            bufferModifiedAt: outcome.remoteMod.map { ScratchbufCodec.rfc3339UTC($0) },
-                            useLocalModifiedAt: false,
-                            sourceOrigin: "linked_file",
-                            sourceFilename: outcome.filename,
-                            preferences: preferences
-                        )
-                        try await Task.detached(priority: .utility) {
-                            try io.writeExternalPlainText(currentLocal, to: outcome.url)
-                        }.value
-                        self.syncState.lastSyncedSHA256 = localSHA
-                        self.syncState.lastLocalSHA256 = localSHA
-                        self.syncState.lastRemoteSHA256 = localSHA
-                        self.syncState.lastSyncDirection = "conflict_kept_local"
-                        self.syncState.lastConflictArchiveID = backup?.id
-                        self.syncState.lastLocalModifiedAt = self.lastBufferModifiedAt
+                    if let mod = writtenMod {
+                        self.syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(mod)
                     }
-                    self.syncState.status = .conflictResolved
-                    self.showToast("Synced \(outcome.filename) · earlier copy saved in Archives")
+                } else if remoteChanged && !localChanged && currentLocal == expectedLocalText {
+                    self.bufferText = outcome.read.text
+                    self.bufferRevision += 1
+                    self.lastBufferModifiedAt = outcome.read.modifiedAt.map { ScratchbufCodec.rfc3339UTC($0) } ?? now
+                    do {
+                        try io.saveBuffer(self.bufferText)
+                    } catch {
+                        self.showToast(error.localizedDescription, isError: true)
+                    }
+                    self.reanalyze(preferences: preferences)
+                    self.publishKeychainSnapshot(preferences: preferences, reloadWidgets: true)
+                    self.syncState.lastSyncedSHA256 = remoteSHA
+                    if let mod = outcome.read.modifiedAt {
+                        self.syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(mod)
+                    }
+                } else {
+                    try await self.resolveSyncConflict(
+                        localText: currentLocal,
+                        localSHA: localSHA,
+                        localModifiedAt: expectedLocalModified,
+                        remoteText: outcome.read.text,
+                        remoteSHA: remoteSHA,
+                        remoteFilename: outcome.read.filename,
+                        remoteModifiedAt: outcome.read.modifiedAt,
+                        remoteURL: outcome.resolved.url,
+                        preferences: preferences
+                    )
+                    guard !Task.isCancelled else { return }
                 }
 
                 self.syncState.lastSyncedAt = now
                 self.syncState.updatedAt = now
-                if let mod = outcome.remoteMod {
-                    self.syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(mod)
-                }
-                self.syncState.syncRevision += 1
                 self.syncState.lastErrorMessage = nil
-                self.syncState.lastErrorAt = nil
                 io.saveSyncState(self.syncState)
             } catch {
                 guard !Task.isCancelled, let self else { return }
-                let now = ScratchbufCodec.rfc3339UTC()
-                self.syncState.status = .error
-                self.syncState.lastErrorMessage = error.localizedDescription
-                self.syncState.lastErrorAt = now
-                self.syncState.updatedAt = now
-                io.saveSyncState(self.syncState)
-                self.showToast("Sync paused: \(error.localizedDescription)", isError: true)
+                self.recordSyncError(error)
             }
         }
     }
 
+    /// Serialized, conflict-safe push: coalesces prior push tasks, checks remote SHA-256 under a
+    /// single `NSFileCoordinator` lock before overwriting, archives conflicts if remote diverged,
+    /// and surfaces errors via `syncState.status = .error` + error toast.
     private func pushToLinkedFileIfActive(preferences: ScratchbufPreferences) {
         guard preferences.icloudSyncEnabled,
               syncState.status == .active || syncState.status == .conflictResolved,
@@ -905,40 +871,132 @@ public final class ScratchbufStore {
         }
         let textToPush = bufferText
         let localSHA = ScratchbufCodec.sha256Hex(textToPush)
-        guard localSHA != syncState.lastSyncedSHA256 else { return }
+        let baseSHA = syncState.lastSyncedSHA256
+        guard localSHA != baseSHA else { return }
+
         let io = documentIO
-        Task { @MainActor [weak self] in
-            let refreshed = await Task.detached(priority: .utility) { () -> (ok: Bool, refreshed: String?) in
-                guard let resolved = try? io.resolveBookmark(base64: bookmark) else {
-                    return (false, nil)
+        let expectedLocalModified = lastBufferModifiedAt
+
+        pushTask?.cancel()
+        pushTask = Task { @MainActor [weak self] in
+            do {
+                let outcome = try await io.pushIfRemoteUnchangedAsync(
+                    text: textToPush,
+                    localSHA256: localSHA,
+                    expectedBaseSHA256: baseSHA,
+                    bookmarkBase64: bookmark
+                )
+                guard !Task.isCancelled, let self, preferences.icloudSyncEnabled else { return }
+                let now = ScratchbufCodec.rfc3339UTC()
+
+                switch outcome {
+                case .written(let refreshed, let remoteMod):
+                    if let fresh = refreshed {
+                        self.syncState.bookmarkDataBase64 = fresh
+                    }
+                    self.syncState.lastSyncedSHA256 = localSHA
+                    self.syncState.lastSyncedAt = now
+                    self.syncState.updatedAt = now
+                    self.syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(remoteMod ?? Date())
+                    self.syncState.lastErrorMessage = nil
+                    io.saveSyncState(self.syncState)
+
+                case .remoteChanged(let refreshed, let remoteURL, let remoteText, let filename, let remoteMod):
+                    if let fresh = refreshed {
+                        self.syncState.bookmarkDataBase64 = fresh
+                    }
+                    let currentLocal = self.bufferText
+                    let currentLocalSHA = ScratchbufCodec.sha256Hex(currentLocal)
+                    let remoteSHA = ScratchbufCodec.sha256Hex(remoteText)
+                    try await self.resolveSyncConflict(
+                        localText: currentLocal,
+                        localSHA: currentLocalSHA,
+                        localModifiedAt: expectedLocalModified,
+                        remoteText: remoteText,
+                        remoteSHA: remoteSHA,
+                        remoteFilename: filename,
+                        remoteModifiedAt: remoteMod,
+                        remoteURL: remoteURL,
+                        preferences: preferences
+                    )
+                    guard !Task.isCancelled else { return }
+                    self.syncState.lastSyncedAt = now
+                    self.syncState.updatedAt = now
+                    self.syncState.lastErrorMessage = nil
+                    io.saveSyncState(self.syncState)
                 }
-                guard (try? io.writeExternalPlainText(textToPush, to: resolved.url)) != nil else {
-                    return (false, resolved.refreshedBookmark)
-                }
-                return (true, resolved.refreshedBookmark)
-            }.value
-            guard let self, refreshed.ok else { return }
-            let now = ScratchbufCodec.rfc3339UTC()
-            if let fresh = refreshed.refreshed {
-                self.syncState.bookmarkDataBase64 = fresh
-                self.syncState.bookmarkRefreshedAt = now
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.recordSyncError(error)
             }
-            self.syncState.lastSyncedSHA256 = localSHA
-            self.syncState.lastLocalSHA256 = localSHA
-            self.syncState.lastRemoteSHA256 = localSHA
-            self.syncState.lastSyncedAt = now
-            self.syncState.updatedAt = now
-            self.syncState.lastLocalModifiedAt = self.lastBufferModifiedAt
-            self.syncState.lastRemoteModifiedAt = now
-            self.syncState.lastSyncDirection = "push_local_to_remote"
-            self.syncState.syncRevision += 1
-            self.syncState.lastErrorMessage = nil
-            self.syncState.lastErrorAt = nil
-            io.saveSyncState(self.syncState)
         }
     }
 
+    private func resolveSyncConflict(
+        localText: String,
+        localSHA: String,
+        localModifiedAt: String?,
+        remoteText: String,
+        remoteSHA: String,
+        remoteFilename: String,
+        remoteModifiedAt: Date?,
+        remoteURL: URL,
+        preferences: ScratchbufPreferences
+    ) async throws {
+        let io = documentIO
+        let now = ScratchbufCodec.rfc3339UTC()
+        let localDate = localModifiedAt.flatMap { ScratchbufCodec.parseRFC3339($0) } ?? Date.distantPast
+        let remoteDate = remoteModifiedAt ?? Date.distantPast
+
+        if remoteDate > localDate {
+            _ = saveArchiveSnapshot(
+                content: localText,
+                reason: .syncConflictLocal,
+                preferences: preferences
+            )
+            bufferText = remoteText
+            bufferRevision += 1
+            lastBufferModifiedAt = remoteModifiedAt.map { ScratchbufCodec.rfc3339UTC($0) } ?? now
+            do {
+                try io.saveBuffer(bufferText)
+            } catch {
+                showToast(error.localizedDescription, isError: true)
+            }
+            reanalyze(preferences: preferences)
+            publishKeychainSnapshot(preferences: preferences, reloadWidgets: true)
+            syncState.lastSyncedSHA256 = remoteSHA
+            if let mod = remoteModifiedAt {
+                syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(mod)
+            }
+        } else {
+            _ = saveArchiveSnapshot(
+                content: remoteText,
+                reason: .syncConflictRemote,
+                preferences: preferences
+            )
+            let writtenMod = try await io.writeExternalPlainTextAsync(localText, to: remoteURL)
+            guard !Task.isCancelled else { return }
+            syncState.lastSyncedSHA256 = localSHA
+            if let mod = writtenMod {
+                syncState.lastRemoteModifiedAt = ScratchbufCodec.rfc3339UTC(mod)
+            }
+        }
+        syncState.status = .conflictResolved
+        showToast("Synced \(remoteFilename) · earlier copy saved in Archives")
+    }
+
+    private func recordSyncError(_ error: Error) {
+        let now = ScratchbufCodec.rfc3339UTC()
+        syncState.status = .error
+        syncState.lastErrorMessage = error.localizedDescription
+        syncState.updatedAt = now
+        documentIO.saveSyncState(syncState)
+        showToast("Sync paused: \(error.localizedDescription)", isError: true)
+    }
+
     public func unlinkSyncFile() {
+        syncTask?.cancel()
+        pushTask?.cancel()
         syncState = ScratchbufSyncStateDocument()
         documentIO.saveSyncState(syncState)
         showToast("File sync unlinked")
@@ -958,13 +1016,19 @@ public final class ScratchbufStore {
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let sep = bufferText.isEmpty ? "" : (bufferText.hasSuffix("\n") ? "" : "\n")
             updateBufferText(bufferText + sep + text, preferences: preferences)
-            flushPersistence(preferences: preferences)
+            let endCaret = (bufferText as NSString).length
+            liveCursorUTF16 = endCaret
+            liveCursorUtf16Length = 0
+            requestedCursorLocation = endCaret
+            shouldScrollToRequestedCursor = true
+            flushPersistence(preferences: preferences, reloadWidgets: true)
             showToast("Appended to *scratch*")
-        } else if url.host?.lowercased() == "load" {
+        }
+        #if DEBUG
+        if url.host?.lowercased() == "load" {
             let items = components?.queryItems ?? []
-            if let themeRaw = items.first(where: { $0.name == "theme" })?.value,
-               let theme = ScratchbufThemeID(rawValue: themeRaw) {
-                preferences.themeID = theme
+            if let themeRaw = items.first(where: { $0.name == "theme" })?.value {
+                preferences.themeID = ScratchbufThemeID.fromPersistedRawValue(themeRaw)
             }
             if let fmtRaw = items.first(where: { $0.name == "format" })?.value,
                let fmt = ScratchbufFormatMode(rawValue: fmtRaw) {
@@ -974,6 +1038,13 @@ public final class ScratchbufStore {
             }
             if let b64 = items.first(where: { $0.name == "b64" })?.value,
                let decoded = Self.decodeBase64URL(b64) {
+                if !bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    _ = saveArchiveSnapshot(
+                        content: bufferText,
+                        reason: .importReplace,
+                        preferences: preferences
+                    )
+                }
                 foldState.foldedHeadings.removeAll()
                 updateBufferText(decoded, preferences: preferences)
                 if let foldLineStr = items.first(where: { $0.name == "fold" })?.value,
@@ -982,14 +1053,17 @@ public final class ScratchbufStore {
                     setFoldVisibility(.folded, for: heading, preferences: preferences)
                 }
                 let endCaret = (bufferText as NSString).length
-                liveCursorUtf16Location = endCaret
+                liveCursorUTF16 = endCaret
                 liveCursorUtf16Length = 0
                 requestedCursorLocation = endCaret
-                flushPersistence(preferences: preferences)
+                shouldScrollToRequestedCursor = true
+                flushPersistence(preferences: preferences, reloadWidgets: true)
             }
         }
+        #endif
     }
 
+    #if DEBUG
     private static func decodeBase64URL(_ value: String) -> String? {
         var b64 = value
             .replacingOccurrences(of: "-", with: "+")
@@ -1001,6 +1075,7 @@ public final class ScratchbufStore {
         guard let data = Data(base64Encoded: b64) else { return nil }
         return String(data: data, encoding: .utf8)
     }
+    #endif
 
     // MARK: - Toast Helper
 

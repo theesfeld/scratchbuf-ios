@@ -47,8 +47,7 @@ private struct ScratchbufSceneContainer: View {
             _ = store.drainKeychainAppendQueue(preferences: preferences)
             store.syncWithLinkedFile(preferences: preferences)
             store.reanalyze(preferences: preferences)
-            store.publishKeychainSnapshot(preferences: preferences)
-            AppIconManager.syncIfNeeded(theme: preferences.themeID, matchIconToTheme: preferences.matchIconToTheme)
+            store.publishKeychainSnapshot(preferences: preferences, reloadWidgets: false)
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
@@ -57,10 +56,7 @@ private struct ScratchbufSceneContainer: View {
                 store.syncWithLinkedFile(preferences: preferences)
                 store.reanalyze(preferences: preferences)
             case .inactive, .background:
-                store.flushPersistence(preferences: preferences)
-                if phase == .background {
-                    haptics.stopAudio()
-                }
+                store.flushPersistence(preferences: preferences, reloadWidgets: true)
             @unknown default:
                 break
             }

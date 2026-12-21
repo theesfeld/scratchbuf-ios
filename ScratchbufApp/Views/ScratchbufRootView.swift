@@ -19,23 +19,31 @@ public struct ScratchbufRootView: View {
 
     @State private var showSettingsSheet = false
     @State private var showArchivesSheet = false
-    @State private var showAboutSheet = false
     @State private var showFileImporter = false
     @State private var showLinkSyncPicker = false
+    @State private var presentLinkSyncAfterSettings = false
     @State private var showFileExporter = false
-    @State private var exportFormat: ScratchbufExportFormat = .txt
+    @State private var exportFormat: ScratchbufExportFormat = .md
     @State private var exportDocument = ScratchbufExportDocument(content: "")
 
     private var palette: ScratchbufPalette {
-        preferences.resolvedPalette(colorScheme: systemColorScheme, contrast: systemContrast)
+        ScratchbufPalette.resolve(
+            theme: preferences.themeID,
+            colorScheme: systemColorScheme,
+            contrast: systemContrast,
+            oledBlack: preferences.oledBlack
+        )
     }
 
-    private var visibleExportFormats: [ScratchbufExportFormat] {
-        switch preferences.formatMode {
-        case .orgMode: [.org, .txt]
-        case .markdown: [.md, .txt]
-        case .none: [.txt, .md]
+    private var isAnyOrgHeadingExpanded: Bool {
+        store.analysis.orgHeadings.contains {
+            $0.subtreeUtf16Len > 0 && store.foldVisibility(for: $0) == .expanded
         }
+    }
+
+    private var isSyncActive: Bool {
+        preferences.icloudSyncEnabled
+            && (store.syncState.status == .active || store.syncState.status == .conflictResolved)
     }
 
     public var body: some View {
@@ -77,43 +85,29 @@ public struct ScratchbufRootView: View {
         .onChange(of: preferences.ghostMathEnabled) { _, _ in
             store.reanalyze(preferences: preferences)
         }
-        .onChange(of: preferences.thousandsSep) { _, _ in
-            store.reanalyze(preferences: preferences)
-        }
-        .onChange(of: preferences.themeID) { _, newTheme in
-            AppIconManager.syncIfNeeded(theme: newTheme, matchIconToTheme: preferences.matchIconToTheme)
+        .onChange(of: preferences.themeID) { _, _ in
             store.publishKeychainSnapshot(preferences: preferences)
         }
         .onChange(of: preferences.oledBlack) { _, _ in
             store.publishKeychainSnapshot(preferences: preferences)
         }
-        .onChange(of: preferences.matchIconToTheme) { _, match in
-            AppIconManager.syncIfNeeded(theme: preferences.themeID, matchIconToTheme: match)
-        }
-        .onChange(of: preferences.keyAcoustics) { _, style in
-            if style == .off {
-                haptics.stopAudio()
+        .sheet(
+            isPresented: $showSettingsSheet,
+            onDismiss: {
+                if presentLinkSyncAfterSettings {
+                    presentLinkSyncAfterSettings = false
+                    showLinkSyncPicker = true
+                }
             }
-        }
-        .sheet(isPresented: $showSettingsSheet) {
+        ) {
             SettingsSheet(
                 store: store,
                 preferences: preferences,
                 haptics: haptics,
                 palette: palette,
-                onOpenArchives: {
-                    showSettingsSheet = false
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(250))
-                        showArchivesSheet = true
-                    }
-                },
                 onLinkSyncFile: {
+                    presentLinkSyncAfterSettings = true
                     showSettingsSheet = false
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(250))
-                        showLinkSyncPicker = true
-                    }
                 }
             )
             .presentationDetents([.large])
@@ -122,12 +116,6 @@ public struct ScratchbufRootView: View {
         }
         .sheet(isPresented: $showArchivesSheet) {
             ArchivesSheet(store: store, preferences: preferences, haptics: haptics, palette: palette)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-                .presentationBackground(palette.bgCanvas)
-        }
-        .sheet(isPresented: $showAboutSheet) {
-            AboutSheet(palette: palette)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
                 .presentationBackground(palette.bgCanvas)
@@ -183,7 +171,7 @@ public struct ScratchbufRootView: View {
                 store.pendingImportFilename = nil
             }
         } message: {
-            Text("Choose whether to append this file to *scratch* or replace the current buffer (a backup snapshot is saved automatically).")
+            Text(verbatim: "Choose whether to append this file to *scratch* or replace the current buffer (a backup snapshot is saved automatically).")
         }
         .confirmationDialog(
             "Link \(store.pendingLinkFilename ?? "File")",
@@ -207,17 +195,20 @@ public struct ScratchbufRootView: View {
                 store.pendingLinkRemoteText = nil
             }
         } message: {
-            Text("Both *scratch* and this file contain text. Your current buffer will be saved to Archive Snapshots before syncing.")
+            Text(verbatim: "Both *scratch* and this file contain text. Your current buffer will be saved to Archive Snapshots before syncing.")
         }
     }
 
     private func completePendingLink(choice: ScratchbufInitialSyncChoice) {
         guard let url = store.pendingLinkURL, let remote = store.pendingLinkRemoteText else { return }
-        do {
-            try store.completeLinkSyncFile(url: url, remoteText: remote, choice: choice, preferences: preferences)
-        } catch {
-            store.showToast(error.localizedDescription, isError: true)
-        }
+        store.completeLinkSyncFile(url: url, remoteText: remote, choice: choice, preferences: preferences)
+    }
+
+    private func presentDefaultExport() {
+        guard !store.bufferText.isEmpty else { return }
+        exportFormat = store.exportDefaultFormat(for: preferences)
+        exportDocument = ScratchbufExportDocument(content: store.bufferText)
+        showFileExporter = true
     }
 
     // MARK: - Single Unobtrusive Top Bar (`*scratch* ▾` + conditional Org Collapse/Expand)
@@ -229,85 +220,75 @@ public struct ScratchbufRootView: View {
                     Section {
                         Button {
                             haptics.subtleTap()
-                            store.pasteAndAppendFromClipboard(preferences: preferences)
+                            store.requestFind()
                         } label: {
-                            Label("Paste & Append to Bottom", systemImage: "doc.on.clipboard")
+                            Label("Find in Buffer…", systemImage: "magnifyingglass")
                         }
+                        .disabled(store.bufferText.isEmpty)
 
                         Button {
                             haptics.subtleTap()
-                            #if canImport(UIKit)
-                            UIPasteboard.general.string = store.bufferText
-                            #endif
-                            store.showToast("Copied \(store.analysis.stats.lines) lines")
+                            store.requestJumpToBottom()
                         } label: {
-                            Label("Copy Entire Buffer", systemImage: "doc.on.doc")
+                            Label("Jump to Bottom", systemImage: "arrow.down.to.line")
                         }
                         .disabled(store.bufferText.isEmpty)
+
+                        PasteButton(payloadType: String.self) { [store = self.store, preferences = self.preferences, haptics = self.haptics] strings in
+                            let joined = strings.joined(separator: "\n")
+                            Task { @MainActor in
+                                haptics.subtleTap()
+                                store.appendPastedText(joined, preferences: preferences)
+                            }
+                        }
+                        .accessibilityLabel("Paste & Append to Bottom")
                     }
 
                     Section {
+                        ShareLink(item: store.bufferText) {
+                            Label("Share…", systemImage: "square.and.arrow.up")
+                        }
+                        .disabled(store.bufferText.isEmpty)
+
+                        Button {
+                            presentDefaultExport()
+                        } label: {
+                            Label("Export File…", systemImage: "doc.badge.arrow.up")
+                        }
+                        .disabled(store.bufferText.isEmpty)
+
                         Button {
                             showFileImporter = true
                         } label: {
                             Label("Import File…", systemImage: "square.and.arrow.down")
                         }
+                    }
 
-                        Menu {
-                            ForEach(visibleExportFormats) { fmt in
-                                Button(fmt.label) {
-                                    exportFormat = fmt
-                                    exportDocument = ScratchbufExportDocument(content: store.bufferText)
-                                    showFileExporter = true
+                    if (preferences.orgModeEnabled && !store.analysis.orgHeadings.isEmpty) || isSyncActive {
+                        Section {
+                            if preferences.orgModeEnabled && !store.analysis.orgHeadings.isEmpty {
+                                Button {
+                                    haptics.foldCycle()
+                                    store.toggleCollapseExpandAll(preferences: preferences)
+                                } label: {
+                                    Label(
+                                        isAnyOrgHeadingExpanded ? "Collapse All" : "Expand All",
+                                        systemImage: isAnyOrgHeadingExpanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical"
+                                    )
                                 }
                             }
-                            Divider()
-                            ShareLink(item: store.bufferText) {
-                                Label("Share Plain Text…", systemImage: "square.and.arrow.up.on.square")
-                            }
-                        } label: {
-                            Label("Export / Share…", systemImage: "square.and.arrow.up")
-                        }
-                        .disabled(store.bufferText.isEmpty)
 
-                        if preferences.icloudSyncEnabled {
-                            if store.syncState.status == .active || store.syncState.status == .conflictResolved {
+                            if isSyncActive {
                                 Button {
                                     store.syncWithLinkedFile(preferences: preferences)
                                 } label: {
-                                    Label("Sync Now (\(store.syncState.linkedFilename ?? "File"))", systemImage: "arrow.triangle.2.circlepath")
-                                }
-                                Button(role: .destructive) {
-                                    store.unlinkSyncFile()
-                                } label: {
-                                    Label("Unlink Sync File", systemImage: "icloud.slash")
-                                }
-                            } else {
-                                Button {
-                                    showLinkSyncPicker = true
-                                } label: {
-                                    Label("Link Sync File…", systemImage: "icloud")
+                                    Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
                                 }
                             }
                         }
                     }
 
                     Section {
-                        if store.liveActivity.isPinned || store.pinnedLine != nil {
-                            Button {
-                                store.unpinDynamicIsland(preferences: preferences)
-                            } label: {
-                                Label("Unpin Current Line", systemImage: "pin.slash")
-                            }
-                        } else {
-                            Button {
-                                store.pinCurrentLineToDynamicIsland(preferences: preferences)
-                            } label: {
-                                Label("Pin Current Line", systemImage: "pin")
-                            }
-                            .disabled(store.bufferText.isEmpty)
-                        }
-
                         Button {
                             showArchivesSheet = true
                         } label: {
@@ -327,22 +308,12 @@ public struct ScratchbufRootView: View {
                         Button {
                             showSettingsSheet = true
                         } label: {
-                            Label("Appearance & Settings", systemImage: "slider.horizontal.3")
-                        }
-
-                        Button {
-                            showAboutSheet = true
-                        } label: {
-                            Label {
-                                Text(verbatim: "About *scratch*")
-                            } icon: {
-                                Image(systemName: "info.circle")
-                            }
+                            Label("Settings", systemImage: "slider.horizontal.3")
                         }
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Text(ScratchbufBranding.appDisplayName)
+                        Text(verbatim: ScratchbufBranding.appDisplayName)
                             .font(.system(.subheadline, design: .monospaced, weight: .semibold))
                             .foregroundStyle(palette.fgPrimary)
                         Image(systemName: "chevron.down")
@@ -362,7 +333,7 @@ public struct ScratchbufRootView: View {
                     .frame(minHeight: 44)
                     .contentShape(Capsule())
                 }
-                .scratchbufChromePill(palette: palette, finish: preferences.glassFinish)
+                .scratchbufGlassSurface(palette: palette)
                 .accessibilityLabel("Scratch buffer menu")
 
                 Spacer(minLength: 0)
@@ -378,7 +349,7 @@ public struct ScratchbufRootView: View {
                             .frame(width: 44, height: 44)
                             .contentShape(Capsule())
                     }
-                    .scratchbufChromePill(palette: palette, finish: preferences.glassFinish)
+                    .scratchbufGlassSurface(palette: palette)
                     .accessibilityLabel("Collapse or expand all Org headings")
                 }
             }
@@ -391,7 +362,7 @@ public struct ScratchbufRootView: View {
     private func toastOverlay(_ toast: ScratchbufToastMessage) -> some View {
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
-                Text(toast.text)
+                Text(verbatim: toast.text)
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(toast.isError ? palette.danger : palette.fgPrimary)
                     .lineLimit(2)
@@ -415,7 +386,7 @@ public struct ScratchbufRootView: View {
                     .padding(.trailing, 4)
                 }
             }
-            .scratchbufChromePill(palette: palette, finish: preferences.glassFinish)
+            .scratchbufGlassSurface(palette: palette, interactive: toast.canUndo)
             .padding(.horizontal, 20)
             .contentShape(Capsule())
             .onTapGesture {
@@ -429,8 +400,10 @@ public struct ScratchbufRootView: View {
     @MainActor
     private func handleHardwareShortcut(_ action: String) {
         switch action {
-        case "settings": showSettingsSheet = true
-        case "archives": showArchivesSheet = true
+        case "settings":
+            showSettingsSheet = true
+        case "archives":
+            showArchivesSheet = true
         case "clear":
             haptics.warning()
             store.clearBufferWithAutoArchive(preferences: preferences)
@@ -438,17 +411,13 @@ public struct ScratchbufRootView: View {
             haptics.subtleTap()
             store.pasteAndAppendFromClipboard(preferences: preferences)
         case "export":
-            guard !store.bufferText.isEmpty else { return }
-            exportFormat = preferences.orgModeEnabled ? .org : .txt
-            exportDocument = ScratchbufExportDocument(content: store.bufferText)
-            showFileExporter = true
-        case "pin":
-            if store.liveActivity.isPinned || store.pinnedLine != nil {
-                store.unpinDynamicIsland(preferences: preferences)
-            } else {
-                store.pinCurrentLineToDynamicIsland(preferences: preferences)
-            }
-        default: break
+            presentDefaultExport()
+        case "find":
+            store.requestFind()
+        case "jump_bottom":
+            store.requestJumpToBottom()
+        default:
+            break
         }
     }
 }

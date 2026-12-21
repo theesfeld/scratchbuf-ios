@@ -1,12 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// COPYLEFT 2027 william@theesfeld.net — scratchbuf for iOS & iPadOS
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
 //! Bounded data types, schema contracts, and UTF-16 offset utilities.
 
 use serde::{Deserialize, Serialize};
-
-pub const SCHEMA_VERSION: u32 = 1;
-pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const MAX_BUFFER_BYTES: usize = 1_048_576;
 pub const MAX_LINES: usize = 20_000;
@@ -17,31 +14,14 @@ pub const MAX_ORG_HEADINGS: usize = 5_000;
 pub const MAX_CHECKBOXES: usize = 5_000;
 pub const MAX_VARIABLES: usize = 256;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThousandsSep {
-    #[default]
-    None,
-    Comma,
-    ThinSpace,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzeOptions {
-    #[serde(default = "default_schema_version")]
-    pub schema_version: u32,
     #[serde(default = "default_true")]
     pub markdown_enabled: bool,
     #[serde(default)]
     pub org_mode_enabled: bool,
     #[serde(default = "default_true")]
     pub ghost_math_enabled: bool,
-    #[serde(default)]
-    pub thousands_sep: ThousandsSep,
-}
-
-const fn default_schema_version() -> u32 {
-    SCHEMA_VERSION
 }
 
 const fn default_true() -> bool {
@@ -51,11 +31,9 @@ const fn default_true() -> bool {
 impl Default for AnalyzeOptions {
     fn default() -> Self {
         Self {
-            schema_version: SCHEMA_VERSION,
             markdown_enabled: true,
             org_mode_enabled: false,
             ghost_math_enabled: true,
-            thousands_sep: ThousandsSep::None,
         }
     }
 }
@@ -81,7 +59,6 @@ pub struct BufferStats {
     pub words: u32,
     pub chars: u32,
     pub utf16_len: u32,
-    pub utf8_bytes: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,19 +67,15 @@ pub enum GhostKind {
     Arithmetic,
     Percent,
     UnitConversion,
-    CurrencyConversion,
     Variable,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MathGhost {
     pub line: u32,
     pub utf16_offset: u32,
     pub utf16_replace_len: u32,
-    pub expression: String,
     pub formatted_result: String,
-    pub numeric_value: f64,
-    pub unit: Option<String>,
     pub kind: GhostKind,
     pub is_approximate: bool,
 }
@@ -110,32 +83,41 @@ pub struct MathGhost {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpanKind {
+    // Markdown
     MdHeading1,
     MdHeading2,
     MdHeading3,
-    MdHeading4,
-    MdHeading5,
-    MdHeading6,
     MdBold,
     MdItalic,
+    MdStrike,
     MdCodeInline,
     MdCodeBlock,
-    MdBlockquote,
+    MdQuote,
     MdLink,
-    MdSyntaxDim,
-    MdCheckboxUnchecked,
-    MdCheckboxChecked,
+    MdRule,
+    MdBullet,
+    MdCheckboxOpen,
+    MdCheckboxDone,
+    MdDimSyntax,
+    // Org
     OrgHeading1,
     OrgHeading2,
     OrgHeading3,
-    OrgHeading4,
-    OrgHeading5,
-    OrgHeading6,
     OrgTodo,
     OrgDone,
-    OrgSyntaxDim,
-    OrgCheckboxUnchecked,
-    OrgCheckboxChecked,
+    OrgDimSyntax,
+    OrgBold,
+    OrgItalic,
+    OrgCode,
+    OrgStrike,
+    OrgLink,
+    OrgPriority,
+    OrgTag,
+    OrgTimestamp,
+    OrgProgress,
+    OrgBlock,
+    // Math
+    MathAssignment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,13 +125,8 @@ pub struct HighlightSpan {
     pub utf16_start: u32,
     pub utf16_len: u32,
     pub kind: SpanKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OrgTodoState {
-    Todo,
-    Done,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,13 +138,11 @@ pub struct OrgHeading {
     pub gutter_utf16_start: u32,
     pub gutter_utf16_len: u32,
     pub title_utf16_start: u32,
-    pub title_utf16_len: u32,
     pub subtree_end_line: u32,
     pub subtree_utf16_start: u32,
     pub subtree_utf16_len: u32,
     pub direct_children_lines: Vec<u32>,
     pub child_count: u32,
-    pub todo_state: Option<OrgTodoState>,
     pub folded_summary: Option<String>,
     pub heading_fingerprint: String,
 }
@@ -191,8 +166,6 @@ pub struct CheckboxToken {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzeResponse {
-    pub schema_version: u32,
-    pub core_version: String,
     pub error: Option<AnalyzeError>,
     pub truncated: bool,
     pub stats: BufferStats,
@@ -205,8 +178,6 @@ pub struct AnalyzeResponse {
 impl AnalyzeResponse {
     pub fn empty(stats: BufferStats) -> Self {
         Self {
-            schema_version: SCHEMA_VERSION,
-            core_version: CORE_VERSION.to_string(),
             error: None,
             truncated: false,
             stats,
@@ -225,7 +196,7 @@ impl AnalyzeResponse {
 
     pub fn to_json_string(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| {
-            "{\"schema_version\":1,\"core_version\":\"1.0.0\",\"error\":{\"code\":\"serialization_failed\",\"message\":\"JSON serialization failed\"},\"truncated\":false,\"stats\":{\"lines\":0,\"words\":0,\"chars\":0,\"utf16_len\":0,\"utf8_bytes\":0},\"ghosts\":[],\"spans\":[],\"org_headings\":[],\"checkboxes\":[]}".to_string()
+            "{\"error\":{\"code\":\"serialization_failed\",\"message\":\"JSON serialization failed\"},\"truncated\":false,\"stats\":{\"lines\":0,\"words\":0,\"chars\":0,\"utf16_len\":0},\"ghosts\":[],\"spans\":[],\"org_headings\":[],\"checkboxes\":[]}".to_string()
         })
     }
 }

@@ -25,12 +25,21 @@ public enum ScratchbufExportFormat: String, CaseIterable, Identifiable, Sendable
         case .org: "Org-Mode (.org)"
         }
     }
+    public var fileExtension: String { ".\(rawValue)" }
     public var defaultFilename: String { "scratch.\(rawValue)" }
     public var contentType: UTType {
         switch self {
         case .txt: .plainText
         case .md: .scratchbufMarkdown
         case .org: .scratchbufOrg
+        }
+    }
+
+    public static func defaultFormat(for mode: ScratchbufFormatMode) -> ScratchbufExportFormat {
+        switch mode {
+        case .markdown: .md
+        case .orgMode: .org
+        case .none: .txt
         }
     }
 }
@@ -85,83 +94,40 @@ public enum ArchiveReason: String, Codable, Sendable {
     }
 }
 
-public struct ScratchbufModeFlags: Codable, Sendable, Equatable {
-    public let markdownEnabled: Bool
-    public let orgModeEnabled: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case markdownEnabled = "markdown_enabled"
-        case orgModeEnabled = "org_mode_enabled"
-    }
-}
-
 public struct ScratchbufArchiveSnapshot: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let schemaVersion: Int
     public let createdAt: String
-    public let bufferModifiedAt: String?
     public let reason: ArchiveReason
-    public let reasonLabel: String
-    public let sourceOrigin: String
-    public let sourceFilename: String?
-    public let sourceAppVersion: String
-    public let parentSnapshotID: String?
     public let content: String
     public let contentSHA256: String
-    public let byteCount: Int
     public let lineCount: Int
     public let wordCount: Int
     public let charCount: Int
     public let previewExcerpt: String
-    public let writingModeFlags: ScratchbufModeFlags
+
+    public var reasonLabel: String { reason.displayLabel }
 
     enum CodingKeys: String, CodingKey {
         case id
         case schemaVersion = "schema_version"
         case createdAt = "created_at"
-        case bufferModifiedAt = "buffer_modified_at"
         case reason
-        case reasonLabel = "reason_label"
-        case sourceOrigin = "source_origin"
-        case sourceFilename = "source_filename"
-        case sourceAppVersion = "source_app_version"
-        case parentSnapshotID = "parent_snapshot_id"
         case content
         case contentSHA256 = "content_sha256"
-        case byteCount = "byte_count"
         case lineCount = "line_count"
         case wordCount = "word_count"
         case charCount = "char_count"
         case previewExcerpt = "preview_excerpt"
-        case writingModeFlags = "writing_mode_flags"
     }
 
-    public init(
-        content: String,
-        reason: ArchiveReason,
-        bufferModifiedAt: String? = nil,
-        sourceOrigin: String = "local_buffer",
-        sourceFilename: String? = nil,
-        parentSnapshotID: String? = nil,
-        markdownEnabled: Bool = true,
-        orgModeEnabled: Bool = false
-    ) {
+    public init(content: String, reason: ArchiveReason) {
         self.id = UUID().uuidString.lowercased()
         self.schemaVersion = 1
         self.createdAt = ScratchbufCodec.rfc3339UTC()
-        let trimmedMod = bufferModifiedAt?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.bufferModifiedAt = (trimmedMod?.isEmpty == false) ? trimmedMod : nil
         self.reason = reason
-        self.reasonLabel = reason.displayLabel
-        self.sourceOrigin = sourceOrigin
-        let trimmedFilename = sourceFilename?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.sourceFilename = (trimmedFilename?.isEmpty == false) ? trimmedFilename : nil
-        self.sourceAppVersion = PendingAppendItem.currentVersionLabel()
-        let trimmedParent = parentSnapshotID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.parentSnapshotID = (trimmedParent?.isEmpty == false) ? trimmedParent : nil
         self.content = content
         self.contentSHA256 = ScratchbufCodec.sha256Hex(content)
-        self.byteCount = Data(content.utf8).count
         let normalizedNewlines = content.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalizedNewlines.isEmpty ? [] : normalizedNewlines.components(separatedBy: "\n")
@@ -170,29 +136,6 @@ public struct ScratchbufArchiveSnapshot: Codable, Sendable, Equatable, Identifia
         self.charCount = content.unicodeScalars.count
         let firstNonEmpty = lines.first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
         self.previewExcerpt = ScratchbufCodec.truncateUTF8(firstNonEmpty.trimmingCharacters(in: .whitespaces), maxBytes: 160)
-        self.writingModeFlags = ScratchbufModeFlags(markdownEnabled: markdownEnabled, orgModeEnabled: orgModeEnabled)
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(id, forKey: .id)
-        try c.encode(schemaVersion, forKey: .schemaVersion)
-        try c.encode(createdAt, forKey: .createdAt)
-        try c.encode(bufferModifiedAt, forKey: .bufferModifiedAt)
-        try c.encode(reason, forKey: .reason)
-        try c.encode(reasonLabel, forKey: .reasonLabel)
-        try c.encode(sourceOrigin, forKey: .sourceOrigin)
-        try c.encode(sourceFilename, forKey: .sourceFilename)
-        try c.encode(sourceAppVersion, forKey: .sourceAppVersion)
-        try c.encode(parentSnapshotID, forKey: .parentSnapshotID)
-        try c.encode(content, forKey: .content)
-        try c.encode(contentSHA256, forKey: .contentSHA256)
-        try c.encode(byteCount, forKey: .byteCount)
-        try c.encode(lineCount, forKey: .lineCount)
-        try c.encode(wordCount, forKey: .wordCount)
-        try c.encode(charCount, forKey: .charCount)
-        try c.encode(previewExcerpt, forKey: .previewExcerpt)
-        try c.encode(writingModeFlags, forKey: .writingModeFlags)
     }
 }
 
@@ -309,24 +252,10 @@ public struct ScratchbufFoldStateDocument: Codable, Sendable, Equatable {
         copy.scrollContentOffsetY = scrollContentOffsetY.isFinite ? max(0, scrollContentOffsetY) : 0
         copy.foldedHeadings = Array(
             foldedHeadings
-                .filter { $0.foldVisibility != .expanded && $0.lineIndex >= 0 && (1...6).contains($0.headingLevel) }
+                .filter { $0.foldVisibility != .expanded && $0.lineIndex >= 0 && (1...12).contains($0.headingLevel) }
                 .prefix(5_000)
         )
         return copy
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(schemaVersion, forKey: .schemaVersion)
-        try c.encode(updatedAt, forKey: .updatedAt)
-        try c.encode(bufferSHA256, forKey: .bufferSHA256)
-        try c.encode(bufferByteCount, forKey: .bufferByteCount)
-        try c.encode(bufferUtf16Len, forKey: .bufferUtf16Len)
-        try c.encode(cursorUtf16Location, forKey: .cursorUtf16Location)
-        try c.encode(cursorUtf16Length, forKey: .cursorUtf16Length)
-        try c.encode(scrollContentOffsetY, forKey: .scrollContentOffsetY)
-        try c.encode(orgModeEnabledAtSave, forKey: .orgModeEnabledAtSave)
-        try c.encode(foldedHeadings, forKey: .foldedHeadings)
     }
 }
 
@@ -345,58 +274,50 @@ public enum SyncStatus: String, Codable, Sendable {
 
 public struct ScratchbufSyncStateDocument: Codable, Sendable, Equatable {
     public var schemaVersion: Int
-    public var syncID: String
     public var status: SyncStatus
     public var updatedAt: String
     public var bookmarkDataBase64: String?
-    public var bookmarkCreatedAt: String?
-    public var bookmarkRefreshedAt: String?
     public var linkedFilename: String?
-    public var linkedUTI: String?
-    public var linkedIsUbiquitous: Bool?
     public var lastSyncedSHA256: String?
-    public var lastLocalSHA256: String?
-    public var lastRemoteSHA256: String?
     public var lastSyncedAt: String?
-    public var lastSyncDirection: String?
-    public var lastLocalModifiedAt: String?
     public var lastRemoteModifiedAt: String?
-    public var syncRevision: Int64
-    public var lastConflictArchiveID: String?
     public var lastErrorMessage: String?
-    public var lastErrorAt: String?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
-        case syncID = "sync_id"
         case status
         case updatedAt = "updated_at"
         case bookmarkDataBase64 = "bookmark_data_base64"
-        case bookmarkCreatedAt = "bookmark_created_at"
-        case bookmarkRefreshedAt = "bookmark_refreshed_at"
         case linkedFilename = "linked_filename"
-        case linkedUTI = "linked_uti"
-        case linkedIsUbiquitous = "linked_is_ubiquitous"
         case lastSyncedSHA256 = "last_synced_sha256"
-        case lastLocalSHA256 = "last_local_sha256"
-        case lastRemoteSHA256 = "last_remote_sha256"
         case lastSyncedAt = "last_synced_at"
-        case lastSyncDirection = "last_sync_direction"
-        case lastLocalModifiedAt = "last_local_modified_at"
         case lastRemoteModifiedAt = "last_remote_modified_at"
-        case syncRevision = "sync_revision"
-        case lastConflictArchiveID = "last_conflict_archive_id"
         case lastErrorMessage = "last_error_message"
-        case lastErrorAt = "last_error_at"
     }
 
     public init() {
         self.schemaVersion = 1
-        self.syncID = UUID().uuidString.lowercased()
         self.status = .unlinked
         self.updatedAt = ScratchbufCodec.rfc3339UTC()
-        self.syncRevision = 0
     }
+}
+
+// MARK: - Coordinated External I/O Transfer Types
+
+public struct ExternalTextReadResult: Sendable {
+    public let text: String
+    public let filename: String
+    public let modifiedAt: Date?
+}
+
+public struct ResolvedBookmarkResult: Sendable {
+    public let url: URL
+    public let refreshedBookmark: String?
+}
+
+public enum CoordinatedPushOutcome: Sendable {
+    case written(refreshedBookmark: String?, remoteModifiedAt: Date?)
+    case remoteChanged(refreshedBookmark: String?, remoteURL: URL, remoteText: String, filename: String, remoteModifiedAt: Date?)
 }
 
 // MARK: - Atomic Local Persistence & Coordinated Two-Way File Sync
@@ -453,12 +374,12 @@ public struct ScratchbufDocumentIO: Sendable {
     }
 
     public func saveBuffer(_ text: String) throws {
-        let data = Data(text.utf8)
-        guard data.count <= ScratchbufBranding.maxBufferBytes else {
-            throw ScratchbufIOError.exceedsSizeLimit(bytes: data.count)
+        let byteLen = text.utf8.count
+        guard byteLen <= ScratchbufBranding.maxBufferBytes else {
+            throw ScratchbufIOError.exceedsSizeLimit(bytes: byteLen)
         }
         try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
-        try data.write(to: bufferURL, options: .atomic)
+        try Data(text.utf8).write(to: bufferURL, options: .atomic)
     }
 
     public func loadArchives() -> ScratchbufArchiveStoreDocument {
@@ -501,8 +422,10 @@ public struct ScratchbufDocumentIO: Sendable {
         try? data.write(to: syncStateURL, options: .atomic)
     }
 
+    // MARK: - Synchronous Coordinated Primitives (Call Off MainActor)
+
     /// Read any UTF-8 plain-text file (`.txt`, `.md`, `.org`, source) with 1 MiB safety bound.
-    public func readExternalPlainText(from url: URL) throws -> (text: String, filename: String, modifiedAt: Date?) {
+    public func readExternalPlainText(from url: URL) throws -> ExternalTextReadResult {
         let didAccess = url.startAccessingSecurityScopedResource()
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
 
@@ -532,40 +455,43 @@ public struct ScratchbufDocumentIO: Sendable {
         }
         if let err = coordError { throw err }
         let (text, modDate) = try readResult.get()
-        return (text, url.lastPathComponent, modDate)
+        return ExternalTextReadResult(text: text, filename: url.lastPathComponent, modifiedAt: modDate)
     }
 
-    public func writeExternalPlainText(_ text: String, to url: URL) throws {
-        let data = Data(text.utf8)
-        guard data.count <= ScratchbufBranding.maxBufferBytes else {
-            throw ScratchbufIOError.exceedsSizeLimit(bytes: data.count)
+    @discardableResult
+    public func writeExternalPlainText(_ text: String, to url: URL) throws -> Date? {
+        let byteLen = text.utf8.count
+        guard byteLen <= ScratchbufBranding.maxBufferBytes else {
+            throw ScratchbufIOError.exceedsSizeLimit(bytes: byteLen)
         }
+        let data = Data(text.utf8)
         let didAccess = url.startAccessingSecurityScopedResource()
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
 
         var coordError: NSError?
-        var writeError: Error?
+        var writeResult: Result<Date?, Error> = .success(nil)
         let coordinator = NSFileCoordinator(filePresenter: nil)
         coordinator.coordinate(writingItemAt: url, options: .forReplacing, error: &coordError) { writeURL in
             do {
                 try data.write(to: writeURL, options: .atomic)
+                let attrs = try? writeURL.resourceValues(forKeys: [.contentModificationDateKey])
+                writeResult = .success(attrs?.contentModificationDate ?? Date())
             } catch {
-                writeError = error
+                writeResult = .failure(error)
             }
         }
         if let err = coordError { throw err }
-        if let err = writeError { throw err }
+        return try writeResult.get()
     }
 
-    public func makeBookmark(for url: URL) throws -> (base64: String, isUbiquitous: Bool) {
+    public func makeBookmark(for url: URL) throws -> String {
         let didAccess = url.startAccessingSecurityScopedResource()
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
         let data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-        let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey])
-        return (data.base64EncodedString(), values?.isUbiquitousItem ?? false)
+        return data.base64EncodedString()
     }
 
-    public func resolveBookmark(base64: String) throws -> (url: URL, refreshedBookmark: String?) {
+    public func resolveBookmark(base64: String) throws -> ResolvedBookmarkResult {
         guard let data = Data(base64Encoded: base64) else {
             throw ScratchbufIOError.bookmarkUnresolvable
         }
@@ -573,8 +499,148 @@ public struct ScratchbufDocumentIO: Sendable {
         let url = try URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
         var refreshed: String?
         if stale, let fresh = try? makeBookmark(for: url) {
-            refreshed = fresh.base64
+            refreshed = fresh
         }
-        return (url, refreshed)
+        return ResolvedBookmarkResult(url: url, refreshedBookmark: refreshed)
+    }
+
+    /// Atomically verifies under a single `NSFileCoordinator` lock that the remote file has not
+    /// changed since `expectedBaseSHA256` before writing local edits; returns `.remoteChanged`
+    /// if a concurrent Mac/iPad edit occurred so the caller can conflict-archive without clobbering.
+    public func pushIfRemoteUnchanged(
+        text: String,
+        localSHA256: String,
+        expectedBaseSHA256: String?,
+        bookmarkBase64: String
+    ) throws -> CoordinatedPushOutcome {
+        let byteLen = text.utf8.count
+        guard byteLen <= ScratchbufBranding.maxBufferBytes else {
+            throw ScratchbufIOError.exceedsSizeLimit(bytes: byteLen)
+        }
+        let resolved = try resolveBookmark(base64: bookmarkBase64)
+        let url = resolved.url
+        let data = Data(text.utf8)
+
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+
+        var coordError: NSError?
+        var outcomeResult: Result<CoordinatedPushOutcome, Error> = .failure(ScratchbufIOError.bookmarkUnresolvable)
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(
+            readingItemAt: url,
+            options: [],
+            writingItemAt: url,
+            options: .forReplacing,
+            error: &coordError
+        ) { readURL, writeURL in
+            do {
+                if FileManager.default.fileExists(atPath: readURL.path) {
+                    let attrs = try? readURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                    if let size = attrs?.fileSize, size > ScratchbufBranding.maxBufferBytes {
+                        outcomeResult = .failure(ScratchbufIOError.exceedsSizeLimit(bytes: size))
+                        return
+                    }
+                    let remoteData = try Data(contentsOf: readURL)
+                    if remoteData.count > ScratchbufBranding.maxBufferBytes {
+                        outcomeResult = .failure(ScratchbufIOError.exceedsSizeLimit(bytes: remoteData.count))
+                        return
+                    }
+                    guard let remoteText = String(data: remoteData, encoding: .utf8) else {
+                        outcomeResult = .failure(ScratchbufIOError.unreadableUTF8)
+                        return
+                    }
+                    let remoteSHA = ScratchbufCodec.sha256Hex(remoteText)
+                    if remoteSHA == localSHA256 {
+                        outcomeResult = .success(
+                            .written(refreshedBookmark: resolved.refreshedBookmark, remoteModifiedAt: attrs?.contentModificationDate)
+                        )
+                        return
+                    }
+                    let remoteDiverged = if let expectedBaseSHA256 {
+                        remoteSHA != expectedBaseSHA256
+                    } else {
+                        !remoteText.isEmpty
+                    }
+                    if remoteDiverged {
+                        outcomeResult = .success(
+                            .remoteChanged(
+                                refreshedBookmark: resolved.refreshedBookmark,
+                                remoteURL: url,
+                                remoteText: remoteText,
+                                filename: url.lastPathComponent,
+                                remoteModifiedAt: attrs?.contentModificationDate
+                            )
+                        )
+                        return
+                    }
+                }
+                try data.write(to: writeURL, options: .atomic)
+                let writtenAttrs = try? writeURL.resourceValues(forKeys: [.contentModificationDateKey])
+                outcomeResult = .success(
+                    .written(
+                        refreshedBookmark: resolved.refreshedBookmark,
+                        remoteModifiedAt: writtenAttrs?.contentModificationDate ?? Date()
+                    )
+                )
+            } catch {
+                outcomeResult = .failure(error)
+            }
+        }
+        if let err = coordError { throw err }
+        return try outcomeResult.get()
+    }
+
+    // MARK: - Async Off-MainActor Coordinated Helpers (Never Block UI on Evicted .icloud Files)
+
+    public func readExternalPlainTextAsync(from url: URL) async throws -> ExternalTextReadResult {
+        try await Task.detached(priority: .utility) {
+            try self.readExternalPlainText(from: url)
+        }.value
+    }
+
+    @discardableResult
+    public func writeExternalPlainTextAsync(_ text: String, to url: URL) async throws -> Date? {
+        try await Task.detached(priority: .utility) {
+            try self.writeExternalPlainText(text, to: url)
+        }.value
+    }
+
+    public func makeBookmarkAsync(for url: URL) async throws -> String {
+        try await Task.detached(priority: .utility) {
+            try self.makeBookmark(for: url)
+        }.value
+    }
+
+    public func makeBookmarkAndReadAsync(for url: URL) async throws -> (bookmarkBase64: String, read: ExternalTextReadResult) {
+        try await Task.detached(priority: .utility) {
+            let bookmark = try self.makeBookmark(for: url)
+            let read = try self.readExternalPlainText(from: url)
+            return (bookmarkBase64: bookmark, read: read)
+        }.value
+    }
+
+    public func resolveBookmarkAndReadAsync(base64: String) async throws -> (resolved: ResolvedBookmarkResult, read: ExternalTextReadResult) {
+        try await Task.detached(priority: .utility) {
+            let resolved = try self.resolveBookmark(base64: base64)
+            let read = try self.readExternalPlainText(from: resolved.url)
+            return (resolved: resolved, read: read)
+        }.value
+    }
+
+    public func pushIfRemoteUnchangedAsync(
+        text: String,
+        localSHA256: String,
+        expectedBaseSHA256: String?,
+        bookmarkBase64: String
+    ) async throws -> CoordinatedPushOutcome {
+        try await Task.detached(priority: .utility) {
+            try self.pushIfRemoteUnchanged(
+                text: text,
+                localSHA256: localSHA256,
+                expectedBaseSHA256: expectedBaseSHA256,
+                bookmarkBase64: bookmarkBase64
+            )
+        }.value
     }
 }

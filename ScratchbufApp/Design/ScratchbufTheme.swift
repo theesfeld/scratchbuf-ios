@@ -25,7 +25,7 @@ public struct CopyrightNoticeRow: View {
     }
 }
 
-// MARK: - Formatting Mode, Typography, Ghost Color & Liquid Glass Finish Enums
+// MARK: - Formatting Mode & Typography Enums
 
 /// Mutually exclusive formatting modes: Plain Text (`none`), `markdown` (default), or `orgMode`.
 public enum ScratchbufFormatMode: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -53,7 +53,6 @@ public enum ScratchbufFontChoice: String, CaseIterable, Identifiable, Codable, S
     case intelOneMono = "intel_one_mono"
     case sfMono = "sf_mono"
     case sfPro = "sf_pro"
-    case newYork = "new_york"
 
     public var id: String { rawValue }
 
@@ -62,8 +61,26 @@ public enum ScratchbufFontChoice: String, CaseIterable, Identifiable, Codable, S
         case .intelOneMono: "Intel One Mono"
         case .sfMono: "SF Mono"
         case .sfPro: "SF Pro"
-        case .newYork: "New York"
         }
+    }
+
+    /// Maps current and legacy persisted font identifiers (e.g. legacy `new_york` -> `.sfPro`).
+    public static func fromPersistedRawValue(_ raw: String?) -> ScratchbufFontChoice {
+        guard let raw else { return .intelOneMono }
+        if let direct = ScratchbufFontChoice(rawValue: raw) {
+            return direct
+        }
+        switch raw {
+        case "new_york", "newYork":
+            return .sfPro
+        default:
+            return .intelOneMono
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try? decoder.singleValueContainer().decode(String.self)
+        self = Self.fromPersistedRawValue(raw)
     }
 
     #if canImport(UIKit)
@@ -96,14 +113,6 @@ public enum ScratchbufFontChoice: String, CaseIterable, Identifiable, Codable, S
             } else {
                 base = sys
             }
-        case .newYork:
-            let sys = UIFont.systemFont(ofSize: size + 0.5, weight: weight)
-            if let serifDesc = sys.fontDescriptor.withDesign(.serif) {
-                let finalDesc = italic ? (serifDesc.withSymbolicTraits(.traitItalic) ?? serifDesc) : serifDesc
-                base = UIFont(descriptor: finalDesc, size: size + 0.5)
-            } else {
-                base = sys
-            }
         }
         return UIFontMetrics(forTextStyle: .body).scaledFont(for: base)
     }
@@ -116,99 +125,12 @@ public enum ScratchbufFontChoice: String, CaseIterable, Identifiable, Codable, S
     #endif
 }
 
-public enum ScratchbufGhostColor: String, CaseIterable, Identifiable, Codable, Sendable {
-    case amber
-    case emerald
-    case cyan
-    case accent
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .amber: "Amber Yellow"
-        case .emerald: "Emerald"
-        case .cyan: "Cyan"
-        case .accent: "Theme Accent"
-        }
-    }
-}
-
-public enum ScratchbufGlassFinish: String, CaseIterable, Identifiable, Codable, Sendable {
-    case clear
-    case frosted
-    case matte
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .clear: "Clear"
-        case .frosted: "Frosted"
-        case .matte: "Matte"
-        }
-    }
-}
-
-public enum ScratchbufLineSpacing: String, CaseIterable, Identifiable, Codable, Sendable {
-    case compact
-    case standard
-    case relaxed
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .compact: "Compact"
-        case .standard: "Standard"
-        case .relaxed: "Relaxed"
-        }
-    }
-
-    public var extraPoints: CGFloat {
-        switch self {
-        case .compact: 3.0
-        case .standard: 6.0
-        case .relaxed: 10.0
-        }
-    }
-}
-
-public enum ScratchbufThousandsSep: String, CaseIterable, Identifiable, Codable, Sendable {
-    case none
-    case comma
-    case thinSpace = "thin_space"
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .none: "Off"
-        case .comma: "1,000"
-        case .thinSpace: "1\u{2009}000"
-        }
-    }
-}
-
-public enum ScratchbufKeyAcoustics: String, CaseIterable, Identifiable, Codable, Sendable {
-    case off
-    case glass
-    case mechanical
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .off: "Off"
-        case .glass: "Glass"
-        case .mechanical: "Mech"
-        }
-    }
-}
-
-// MARK: - Semantic Color Palette (WCAG 2.1 AA/AAA Verified)
+// MARK: - Semantic Color Palette (WCAG 2.1 AA/AAA Verified, 5 Curated Palettes)
 
 public struct ScratchbufPalette: Sendable {
+    /// Locked balanced line spacing in points for the editor.
+    public static let defaultLineSpacingPoints: CGFloat = 5.5
+
     public let isDark: Bool
     public let isHighContrast: Bool
     public let bgCanvas: Color
@@ -255,8 +177,7 @@ public struct ScratchbufPalette: Sendable {
         theme: ScratchbufThemeID,
         colorScheme: ColorScheme,
         contrast: ColorSchemeContrast = .standard,
-        oledBlack: Bool = false,
-        ghostColor: ScratchbufGhostColor = .amber
+        oledBlack: Bool = false
     ) -> ScratchbufPalette {
         let effective: ScratchbufThemeID = switch theme {
         case .auto: colorScheme == .dark ? .tokyoNight : .daylight
@@ -264,47 +185,41 @@ public struct ScratchbufPalette: Sendable {
         }
         let isHC = contrast == .increased
 
-        let spec = ThemeRawSpec.spec(for: effective)
-        let dark = spec.isDark
+        let shared = ScratchbufWidgetPalette.resolve(
+            theme: effective,
+            oledBlack: oledBlack,
+            colorScheme: colorScheme,
+            contrast: contrast
+        )
+        let surfaces = ThemeSurfaceSpec.spec(for: effective)
+        let dark = shared.isDark
 
-        let canvas = (dark && oledBlack) ? Color(hex: 0x000000) : Color(hex: spec.bgCanvas)
-        let elevated = (dark && oledBlack) ? Color(hex: 0x121319) : Color(hex: spec.bgElevated)
-        let codePill = (dark && oledBlack) ? Color(hex: 0x1A1C26) : Color(hex: spec.bgCodePill)
+        let elevated = (dark && oledBlack) ? Color(hex: 0x121319) : Color(hex: surfaces.bgElevated)
+        let codePill = (dark && oledBlack) ? Color(hex: 0x1A1C26) : Color(hex: surfaces.bgCodePill)
         let border = (dark && oledBlack)
             ? Color.white.opacity(isHC ? 0.32 : 0.14)
-            : Color(hex: spec.border).opacity(isHC ? 0.95 : 0.65)
-        let accentHex = isHC ? spec.accentHC : spec.accent
-        let accent = Color(hex: accentHex)
+            : Color(hex: surfaces.border).opacity(isHC ? 0.95 : 0.65)
 
-        // Polarity-adapted WCAG AA/AAA ghost colors (never low-contrast bright yellow on light paper)
-        let (gFG, gBG, gBorder): (Color, Color, Color) = switch ghostColor {
-        case .amber:
-            dark
-                ? (Color(hex: 0xFBBF24), Color(hex: 0xFBBF24).opacity(0.14), Color(hex: 0xFBBF24).opacity(0.38))
-                : (Color(hex: isHC ? 0x6E3500 : 0x8A4300), Color(hex: 0xF59E0B).opacity(0.14), Color(hex: 0xB45309).opacity(0.36))
-        case .emerald:
-            dark
-                ? (Color(hex: 0x34D399), Color(hex: 0x34D399).opacity(0.14), Color(hex: 0x34D399).opacity(0.36))
-                : (Color(hex: isHC ? 0x024A33 : 0x046546), Color(hex: 0x10B981).opacity(0.13), Color(hex: 0x047857).opacity(0.36))
-        case .cyan:
-            dark
-                ? (Color(hex: 0x38BDF8), Color(hex: 0x38BDF8).opacity(0.14), Color(hex: 0x38BDF8).opacity(0.36))
-                : (Color(hex: isHC ? 0x024560 : 0x035B7D), Color(hex: 0x0EA5E9).opacity(0.13), Color(hex: 0x0369A1).opacity(0.36))
-        case .accent:
-            (accent, accent.opacity(dark ? 0.16 : 0.12), accent.opacity(0.42))
-        }
+        // Polarity-adapted WCAG AA/AAA Amber ghost colors (never low-contrast bright yellow on light paper)
+        let gFG = shared.ghost
+        let gBG = dark
+            ? Color(hex: 0xFBBF24).opacity(0.14)
+            : Color(hex: 0xF59E0B).opacity(0.14)
+        let gBorder = dark
+            ? Color(hex: 0xFBBF24).opacity(0.38)
+            : Color(hex: 0xB45309).opacity(0.36)
 
         return ScratchbufPalette(
             isDark: dark,
             isHighContrast: isHC,
-            bgCanvas: canvas,
+            bgCanvas: shared.bg,
             bgElevated: elevated,
             bgCodePill: codePill,
             borderSubtle: border,
-            fgPrimary: Color(hex: spec.fgPrimary),
-            fgSecondary: Color(hex: isHC ? spec.fgPrimary : spec.fgSecondary),
-            fgSyntaxDim: Color(hex: isHC ? spec.fgSecondary : spec.fgSyntaxDim),
-            accent: accent,
+            fgPrimary: shared.fg,
+            fgSecondary: shared.muted,
+            fgSyntaxDim: Color(hex: isHC ? surfaces.fgSecondaryFallback : surfaces.fgSyntaxDim),
+            accent: shared.accent,
             link: Color(hex: dark ? (isHC ? 0x99C0FF : 0x7EB2FF) : (isHC ? 0x0F3F99 : 0x1A4FA8)),
             codeInk: Color(hex: dark ? (isHC ? 0xDEC9FF : 0xCAA9FF) : (isHC ? 0x4C1D95 : 0x5B21B6)),
             checkboxDone: Color(hex: dark ? 0x4ADE80 : 0x046C4E),
@@ -321,46 +236,33 @@ public struct ScratchbufPalette: Sendable {
 
     public static func swatchColors(for theme: ScratchbufThemeID) -> (bg: Color, fg: Color, accent: Color, ghost: Color) {
         let resolved = theme == .auto ? .tokyoNight : theme
-        let spec = ThemeRawSpec.spec(for: resolved)
+        let shared = ScratchbufWidgetPalette.resolve(theme: resolved, oledBlack: false, isDarkSystem: true, isHighContrast: false)
         return (
-            bg: Color(hex: spec.bgCanvas),
-            fg: Color(hex: spec.fgPrimary),
-            accent: Color(hex: spec.accent),
-            ghost: Color(hex: spec.isDark ? 0xFBBF24 : 0x9A4D00)
+            bg: shared.bg,
+            fg: shared.fg,
+            accent: shared.accent,
+            ghost: shared.ghost
         )
     }
 }
 
-private struct ThemeRawSpec {
-    let isDark: Bool
-    let bgCanvas: UInt32
+private struct ThemeSurfaceSpec: Sendable {
     let bgElevated: UInt32
     let bgCodePill: UInt32
     let border: UInt32
-    let fgPrimary: UInt32
-    let fgSecondary: UInt32
+    let fgSecondaryFallback: UInt32
     let fgSyntaxDim: UInt32
-    let accent: UInt32
-    let accentHC: UInt32
 
-    static func spec(for theme: ScratchbufThemeID) -> ThemeRawSpec {
+    static func spec(for theme: ScratchbufThemeID) -> ThemeSurfaceSpec {
         switch theme {
         case .auto, .tokyoNight:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x16161E, bgElevated: 0x1F202E, bgCodePill: 0x24283B, border: 0x3B4261, fgPrimary: 0xE4E8F5, fgSecondary: 0xA6AEC7, fgSyntaxDim: 0x8E97B4, accent: 0x82AAFF, accentHC: 0xA8C5FF)
+            ThemeSurfaceSpec(bgElevated: 0x1F202E, bgCodePill: 0x24283B, border: 0x3B4261, fgSecondaryFallback: 0xA6AEC7, fgSyntaxDim: 0x8E97B4)
         case .daylight:
-            ThemeRawSpec(isDark: false, bgCanvas: 0xFAF9F5, bgElevated: 0xF1EFE8, bgCodePill: 0xEAE6DC, border: 0xD6D3CB, fgPrimary: 0x1C1D22, fgSecondary: 0x4E5260, fgSyntaxDim: 0x575B6B, accent: 0x1D4ED8, accentHC: 0x153BA8)
-        case .catppuccin:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x1E1E2E, bgElevated: 0x28283D, bgCodePill: 0x313244, border: 0x45475A, fgPrimary: 0xCDD6F4, fgSecondary: 0xB4BBE0, fgSyntaxDim: 0x99A0BE, accent: 0x89B4FA, accentHC: 0xB0CEFF)
+            ThemeSurfaceSpec(bgElevated: 0xF1EFE8, bgCodePill: 0xEAE6DC, border: 0xD6D3CB, fgSecondaryFallback: 0x4E5260, fgSyntaxDim: 0x575B6B)
         case .gruvbox:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x282828, bgElevated: 0x32302F, bgCodePill: 0x3C3836, border: 0x504945, fgPrimary: 0xEBDBB2, fgSecondary: 0xC9BA9E, fgSyntaxDim: 0xAE9F8E, accent: 0x9AC1B2, accentHC: 0xB8DDD0)
+            ThemeSurfaceSpec(bgElevated: 0x32302F, bgCodePill: 0x3C3836, border: 0x504945, fgSecondaryFallback: 0xC9BA9E, fgSyntaxDim: 0xAE9F8E)
         case .nord:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x2E3440, bgElevated: 0x353C4A, bgCodePill: 0x3B4252, border: 0x4C566A, fgPrimary: 0xECEFF4, fgSecondary: 0xD8DEE9, fgSyntaxDim: 0xA8B5C9, accent: 0x98D2E3, accentHC: 0xB9E6F4)
-        case .dracula:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x282A36, bgElevated: 0x313444, bgCodePill: 0x383B4D, border: 0x44475A, fgPrimary: 0xF8F8F2, fgSecondary: 0xC8C8DF, fgSyntaxDim: 0xA2AED8, accent: 0xC7A2FF, accentHC: 0xDCC2FF)
-        case .solarizedDark:
-            ThemeRawSpec(isDark: true, bgCanvas: 0x002B36, bgElevated: 0x073642, bgCodePill: 0x0B414F, border: 0x194B57, fgPrimary: 0xEAE6D9, fgSecondary: 0xA6B5B5, fgSyntaxDim: 0x91A3A7, accent: 0x4BB2F2, accentHC: 0x7CCAFF)
-        case .solarizedLight:
-            ThemeRawSpec(isDark: false, bgCanvas: 0xFDF6E3, bgElevated: 0xEEE8D5, bgCodePill: 0xE5DEC9, border: 0xD3CCB5, fgPrimary: 0x073642, fgSecondary: 0x475D64, fgSyntaxDim: 0x4E646B, accent: 0x145E99, accentHC: 0x0D4470)
+            ThemeSurfaceSpec(bgElevated: 0x353C4A, bgCodePill: 0x3B4252, border: 0x4C566A, fgSecondaryFallback: 0xD8DEE9, fgSyntaxDim: 0xA8B5C9)
         }
     }
 }
@@ -374,39 +276,64 @@ extension Color {
     }
 }
 
-// MARK: - Single-Layer Non-Nested iOS 26 Liquid Glass Pill Helper
+// MARK: - Single-Layer iOS 26 Liquid Glass Surface Helper
 
-public struct ScratchbufChromePillModifier: ViewModifier {
+public struct ScratchbufGlassSurfaceModifier: ViewModifier {
     let palette: ScratchbufPalette
-    let finish: ScratchbufGlassFinish
+    let cornerRadius: CGFloat?
+    let interactive: Bool
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     public func body(content: Content) -> some View {
-        if finish == .matte || reduceTransparency || palette.isHighContrast {
-            content
-                .background(
-                    Capsule()
-                        .fill(palette.bgElevated)
-                        .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 0.75))
-                )
+        if let radius = cornerRadius {
+            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            if reduceTransparency || palette.isHighContrast {
+                content
+                    .background(
+                        shape
+                            .fill(palette.bgElevated)
+                            .overlay(shape.strokeBorder(palette.borderSubtle, lineWidth: 0.75))
+                    )
+            } else {
+                let glass: Glass = interactive ? .regular.interactive() : .regular
+                content
+                    .glassEffect(glass, in: shape)
+                    .overlay(
+                        shape
+                            .strokeBorder(palette.borderSubtle.opacity(0.25), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    )
+            }
         } else {
-            let glass: Glass = finish == .clear ? .clear.interactive() : .regular.interactive()
-            content
-                .glassEffect(glass, in: .capsule)
-                .overlay(
-                    Capsule()
-                        .strokeBorder(palette.borderSubtle.opacity(finish == .clear ? 0.65 : 0.25), lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                )
+            if reduceTransparency || palette.isHighContrast {
+                content
+                    .background(
+                        Capsule()
+                            .fill(palette.bgElevated)
+                            .overlay(Capsule().strokeBorder(palette.borderSubtle, lineWidth: 0.75))
+                    )
+            } else {
+                let glass: Glass = interactive ? .regular.interactive() : .regular
+                content
+                    .glassEffect(glass, in: .capsule)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(palette.borderSubtle.opacity(0.25), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    )
+            }
         }
     }
 }
 
 extension View {
-    public func scratchbufChromePill(
+    /// Applies a single-layer iOS 26 `.regular` Liquid Glass surface (Capsule when `cornerRadius == nil`,
+    /// continuous RoundedRectangle otherwise), automatically honoring Reduce Transparency and Increase Contrast.
+    public func scratchbufGlassSurface(
         palette: ScratchbufPalette,
-        finish: ScratchbufGlassFinish
+        cornerRadius: CGFloat? = nil,
+        interactive: Bool = true
     ) -> some View {
-        modifier(ScratchbufChromePillModifier(palette: palette, finish: finish))
+        modifier(ScratchbufGlassSurfaceModifier(palette: palette, cornerRadius: cornerRadius, interactive: interactive))
     }
 }
