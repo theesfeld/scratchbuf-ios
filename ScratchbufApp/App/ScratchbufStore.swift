@@ -619,7 +619,9 @@ public final class ScratchbufStore {
             if persistResult.shouldReloadWidgets {
                 self?.widgetTimelineReloadCount += 1
                 #if canImport(WidgetKit)
-                WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
+                if ScratchbufIPCStore.testOverrideContainerURL == nil {
+                    WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
+                }
                 #endif
             }
         }
@@ -1655,7 +1657,9 @@ public final class ScratchbufStore {
                 }
                 self?.widgetTimelineReloadCount += 1
                 #if canImport(WidgetKit)
-                WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
+                if ScratchbufIPCStore.testOverrideContainerURL == nil {
+                    WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
+                }
                 #endif
             }
         } else {
@@ -2181,7 +2185,9 @@ public final class ScratchbufStore {
             if shouldReloadWidgets {
                 self?.widgetTimelineReloadCount += 1
                 #if canImport(WidgetKit)
-                WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
+                if ScratchbufIPCStore.testOverrideContainerURL == nil {
+                    WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
+                }
                 #endif
             }
         }
@@ -2357,7 +2363,7 @@ public final class ScratchbufStore {
 
         return publishState.consumeWidgetReloadIfNeeded(
             didWriteSnapshot: didWriteSnapshot,
-            reloadWidgets: reloadWidgets && ScratchbufIPCStore.testOverrideContainerURL == nil
+            reloadWidgets: reloadWidgets
         )
     }
 

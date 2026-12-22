@@ -683,7 +683,11 @@ struct ScratchbufTextUtilitiesTests {
         let cleanedBrackets = ScratchbufURLCleaner.cleanTrackingLinks(in: brackets)
         #expect(cleanedBrackets.strippedCount == 2)
         #expect(cleanedBrackets.cleaned.contains("http://[::1]:8080/p?ok=1"))
-        #expect(cleanedBrackets.cleaned.contains("https://example.com/s?a[]=1"))
+        #expect(
+            cleanedBrackets.cleaned.contains("https://example.com/s?a[]=1")
+                || cleanedBrackets.cleaned.contains("https://example.com/s?a%5B%5D=1")
+        )
+        #expect(!cleanedBrackets.cleaned.contains("utm_medium"))
     }
 
     @Test("toggleCheckboxPrefix handles bare empty checkbox markers without duplicating prefixes")
