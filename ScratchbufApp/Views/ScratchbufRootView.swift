@@ -70,7 +70,7 @@ public struct ScratchbufRootView: View {
     }
 
     public var body: some View {
-        ZStack(alignment: .top) {
+        let base = ZStack(alignment: .top) {
             palette.bgCanvas
                 .ignoresSafeArea()
 
@@ -123,238 +123,268 @@ public struct ScratchbufRootView: View {
         }
         .preferredColorScheme(preferences.preferredColorScheme)
         .tint(palette.accent)
-        .onChange(of: dynamicTypeSize) { _, _ in
-            // Forces clean SwiftUI layout propagation when Dynamic Type changes live.
-        }
-        .onChange(of: preferences.formatMode) { _, _ in
-            store.clearFoldedHeadings()
-            store.reanalyze(preferences: preferences)
-            store.publishKeychainSnapshot(preferences: preferences)
-        }
-        .onChange(of: preferences.ghostMathEnabled) { _, _ in
-            store.reanalyze(preferences: preferences)
-        }
-        .onChange(of: preferences.arrangeAndSweepTasksEnabled) { _, _ in
-            store.reanalyze(preferences: preferences)
-        }
-        .onChange(of: preferences.headingFoldingEnabled) { _, newValue in
-            store.setHeadingFoldingEnabled(newValue, preferences: preferences)
-        }
-        .onChange(of: preferences.themeID) { _, _ in
-            store.publishKeychainSnapshot(preferences: preferences)
-        }
-        .onChange(of: preferences.oledBlack) { _, _ in
-            store.publishKeychainSnapshot(preferences: preferences)
-        }
-        .onChange(of: store.settingsTriggerID) { _, _ in
-            presentOrQueueSheet(.settings)
-        }
-        .onChange(of: store.archivesTriggerID) { _, _ in
-            presentOrQueueSheet(.archives)
-        }
-        .onChange(of: store.occurFilterTriggerID) { _, _ in
-            presentOrQueueSheet(.occurFilter)
-        }
-        .onChange(of: store.arrangeLinesTriggerID) { _, _ in
-            presentOrQueueSheet(.arrangeLines)
-        }
-        .onChange(of: store.exportTriggerID) { _, _ in
-            presentDefaultExport()
-        }
-        .onChange(of: importTriggerID) { _, _ in
-            requestFileImporter(.importText, fromSettings: false)
-        }
-        .onChange(of: isPrivacyLocked) { _, locked in
-            if locked {
-                dismissAllPresentedModalsForPrivacyLock()
-            }
-        }
-        .onChange(of: store.quickCaptureTriggerID) { _, _ in
-            queuedSheet = nil
-            pendingFileImporterKind = nil
-            pendingPhotosPicker = false
-            pendingFileExporter = false
-            exportDocument = nil
-            pendingQuickLookURL = nil
-            activeSheet = nil
-            presentedQuickLookURL = nil
-        }
-        .onChange(of: store.pendingImportText) { _, newText in
-            // Dismiss any competing modal sheet first; `handleActiveSheetDismissed` presents
-            // the confirmation dialog cleanly after UIKit finishes dismissing the sheet.
-            guard !isPrivacyLocked else {
-                showImportConfirmation = false
-                return
-            }
-            guard newText != nil else {
-                showImportConfirmation = false
-                return
-            }
-            if activeSheet == nil {
-                showImportConfirmation = true
-            } else {
-                queuedSheet = nil
-                activeSheet = nil
-            }
-        }
-        .onChange(of: store.previewAttachmentURL) { _, newURL in
-            guard !isPrivacyLocked else {
-                pendingQuickLookURL = nil
-                presentedQuickLookURL = nil
-                return
-            }
-            guard let url = newURL else {
-                pendingQuickLookURL = nil
-                if presentedQuickLookURL != nil {
-                    presentedQuickLookURL = nil
-                }
-                return
-            }
-            if activeSheet == nil {
-                presentedQuickLookURL = url
-            } else {
-                pendingQuickLookURL = url
-                activeSheet = nil
-            }
-        }
-        .onChange(of: store.shareAttachmentURL) { _, newURL in
-            guard let url = newURL else { return }
-            presentOrQueueSheet(.shareAttachment(url))
-        }
-        .onChange(of: store.pendingCalendarDraftText) { _, newText in
-            guard let rawText = newText else { return }
-            store.pendingCalendarDraftText = nil
-            let draft = ScratchbufCalendarDraft.parse(from: rawText)
-            presentOrQueueSheet(.calendarHandoff(draft))
-        }
-        .sheet(item: $activeSheet, onDismiss: handleActiveSheetDismissed) { sheet in
-            sheetContent(for: sheet)
-        }
-        .quickLookPreview($presentedQuickLookURL)
-        .onChange(of: presentedQuickLookURL) { _, newVal in
-            if newVal == nil && pendingQuickLookURL == nil {
-                store.dismissAttachmentPreview()
-            }
-        }
-        .photosPicker(
-            isPresented: $showPhotosPicker,
-            selection: $selectedPhotoItems,
-            maxSelectionCount: 5,
-            matching: .any(of: [.images, .videos])
-        )
-        .onChange(of: selectedPhotoItems) { _, newItems in
-            guard !newItems.isEmpty else { return }
-            let picked = newItems
-            selectedPhotoItems = []
-            Task { @MainActor in
-                await importPickedPhotos(picked)
-            }
-        }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: activeFileImporter.allowedContentTypes,
-            allowsMultipleSelection: activeFileImporter.allowsMultipleSelection
-        ) { result in
-            handleFileImporterResult(result, kind: activeFileImporter)
-        } onCancellation: {
-            let reopenOnCancel = shouldReopenSettingsOnLinkCancel
-            shouldReopenSettingsOnLinkCancel = false
-            handleLinkPickerCancellationIfNeeded(kind: activeFileImporter, reopenSettings: reopenOnCancel)
-        }
-        .fileExporter(
-            isPresented: $showFileExporter,
-            item: exportDocument,
-            contentTypes: [exportFormat.contentType],
-            defaultFilename: exportFormat.defaultFilename
-        ) { result in
-            exportDocument = nil
-            switch result {
-            case .success:
-                store.showToast("Exported \(exportFormat.defaultFilename)")
-            case .failure(let error):
-                let nsError = error as NSError
-                if !(nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError) {
-                    store.showToast(error.localizedDescription, isError: true)
-                }
-            }
-        } onCancellation: {
-            exportDocument = nil
-        }
-        .alert(
-            "Delete Attachment?",
-            isPresented: Binding(
-                get: { !isPrivacyLocked && store.pendingDeleteAttachmentFilename != nil },
-                set: { if !$0 { store.cancelDeleteAttachment() } }
+
+        return withDialogs(
+            withModalPresenters(
+                withAttachmentObservers(
+                    withTriggerObservers(
+                        withPreferenceObservers(base)
+                    )
+                )
             )
-        ) {
-            Button("Delete File & Link", role: .destructive) {
-                haptics.warning()
-                store.confirmDeleteAttachment(preferences: preferences)
+        )
+    }
+
+    private func withPreferenceObservers<Content: View>(_ content: Content) -> some View {
+        content
+            .onChange(of: dynamicTypeSize) { _, _ in
+                // Forces clean SwiftUI layout propagation when Dynamic Type changes live.
             }
-            Button("Cancel", role: .cancel) {
-                store.cancelDeleteAttachment()
+            .onChange(of: preferences.formatMode) { _, _ in
+                store.clearFoldedHeadings()
+                store.reanalyze(preferences: preferences)
+                store.publishKeychainSnapshot(preferences: preferences)
             }
-        } message: {
-            if let filename = store.pendingDeleteAttachmentFilename {
-                Text(verbatim: "Remove \"\(filename)\" and its link from *scratch*? This cannot be undone.")
+            .onChange(of: preferences.ghostMathEnabled) { _, _ in
+                store.reanalyze(preferences: preferences)
             }
-        }
-        .confirmationDialog(
-            "Import \(store.pendingImportFilename ?? "File")",
-            isPresented: Binding(
-                get: { !isPrivacyLocked && showImportConfirmation && store.pendingImportText != nil },
-                set: { isPresented in
-                    showImportConfirmation = isPresented
-                    if !isPresented {
-                        store.pendingImportText = nil
-                        store.pendingImportFilename = nil
+            .onChange(of: preferences.arrangeAndSweepTasksEnabled) { _, _ in
+                store.reanalyze(preferences: preferences)
+            }
+            .onChange(of: preferences.headingFoldingEnabled) { _, newValue in
+                store.setHeadingFoldingEnabled(newValue, preferences: preferences)
+            }
+            .onChange(of: preferences.themeID) { _, _ in
+                store.publishKeychainSnapshot(preferences: preferences)
+            }
+            .onChange(of: preferences.oledBlack) { _, _ in
+                store.publishKeychainSnapshot(preferences: preferences)
+            }
+    }
+
+    private func withTriggerObservers<Content: View>(_ content: Content) -> some View {
+        content
+            .onChange(of: store.settingsTriggerID) { _, _ in
+                presentOrQueueSheet(.settings)
+            }
+            .onChange(of: store.archivesTriggerID) { _, _ in
+                presentOrQueueSheet(.archives)
+            }
+            .onChange(of: store.occurFilterTriggerID) { _, _ in
+                presentOrQueueSheet(.occurFilter)
+            }
+            .onChange(of: store.arrangeLinesTriggerID) { _, _ in
+                presentOrQueueSheet(.arrangeLines)
+            }
+            .onChange(of: store.exportTriggerID) { _, _ in
+                presentDefaultExport()
+            }
+            .onChange(of: importTriggerID) { _, _ in
+                requestFileImporter(.importText, fromSettings: false)
+            }
+            .onChange(of: isPrivacyLocked) { _, locked in
+                if locked {
+                    dismissAllPresentedModalsForPrivacyLock()
+                }
+            }
+    }
+
+    private func withAttachmentObservers<Content: View>(_ content: Content) -> some View {
+        content
+            .onChange(of: store.quickCaptureTriggerID) { _, _ in
+                queuedSheet = nil
+                pendingFileImporterKind = nil
+                pendingPhotosPicker = false
+                pendingFileExporter = false
+                exportDocument = nil
+                pendingQuickLookURL = nil
+                activeSheet = nil
+                presentedQuickLookURL = nil
+            }
+            .onChange(of: store.pendingImportText) { _, newText in
+                // Dismiss any competing modal sheet first; `handleActiveSheetDismissed` presents
+                // the confirmation dialog cleanly after UIKit finishes dismissing the sheet.
+                guard !isPrivacyLocked else {
+                    showImportConfirmation = false
+                    return
+                }
+                guard newText != nil else {
+                    showImportConfirmation = false
+                    return
+                }
+                if activeSheet == nil {
+                    showImportConfirmation = true
+                } else {
+                    queuedSheet = nil
+                    activeSheet = nil
+                }
+            }
+            .onChange(of: store.previewAttachmentURL) { _, newURL in
+                guard !isPrivacyLocked else {
+                    pendingQuickLookURL = nil
+                    presentedQuickLookURL = nil
+                    return
+                }
+                guard let url = newURL else {
+                    pendingQuickLookURL = nil
+                    if presentedQuickLookURL != nil {
+                        presentedQuickLookURL = nil
+                    }
+                    return
+                }
+                if activeSheet == nil {
+                    presentedQuickLookURL = url
+                } else {
+                    pendingQuickLookURL = url
+                    activeSheet = nil
+                }
+            }
+            .onChange(of: store.shareAttachmentURL) { _, newURL in
+                guard let url = newURL else { return }
+                presentOrQueueSheet(.shareAttachment(url))
+            }
+            .onChange(of: store.pendingCalendarDraftText) { _, newText in
+                guard let rawText = newText else { return }
+                store.pendingCalendarDraftText = nil
+                let draft = ScratchbufCalendarDraft.parse(from: rawText)
+                presentOrQueueSheet(.calendarHandoff(draft))
+            }
+    }
+
+    private func withModalPresenters<Content: View>(_ content: Content) -> some View {
+        content
+            .sheet(item: $activeSheet, onDismiss: handleActiveSheetDismissed) { sheet in
+                sheetContent(for: sheet)
+            }
+            .quickLookPreview($presentedQuickLookURL)
+            .onChange(of: presentedQuickLookURL) { _, newVal in
+                if newVal == nil && pendingQuickLookURL == nil {
+                    store.dismissAttachmentPreview()
+                }
+            }
+            .photosPicker(
+                isPresented: $showPhotosPicker,
+                selection: $selectedPhotoItems,
+                maxSelectionCount: 5,
+                matching: .any(of: [.images, .videos])
+            )
+            .onChange(of: selectedPhotoItems) { _, newItems in
+                guard !newItems.isEmpty else { return }
+                let picked = newItems
+                selectedPhotoItems = []
+                Task { @MainActor in
+                    await importPickedPhotos(picked)
+                }
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: activeFileImporter.allowedContentTypes,
+                allowsMultipleSelection: activeFileImporter.allowsMultipleSelection
+            ) { result in
+                handleFileImporterResult(result, kind: activeFileImporter)
+            } onCancellation: {
+                let reopenOnCancel = shouldReopenSettingsOnLinkCancel
+                shouldReopenSettingsOnLinkCancel = false
+                handleLinkPickerCancellationIfNeeded(kind: activeFileImporter, reopenSettings: reopenOnCancel)
+            }
+            .fileExporter(
+                isPresented: $showFileExporter,
+                item: exportDocument,
+                contentTypes: [exportFormat.contentType],
+                defaultFilename: exportFormat.defaultFilename
+            ) { result in
+                exportDocument = nil
+                switch result {
+                case .success:
+                    store.showToast("Exported \(exportFormat.defaultFilename)")
+                case .failure(let error):
+                    let nsError = error as NSError
+                    if !(nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError) {
+                        store.showToast(error.localizedDescription, isError: true)
                     }
                 }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("Append to Bottom") {
-                if let text = store.pendingImportText {
-                    store.applyImportedText(text, filename: store.pendingImportFilename ?? "file", mode: .append, preferences: preferences)
+            } onCancellation: {
+                exportDocument = nil
+            }
+    }
+
+    private func withDialogs<Content: View>(_ content: Content) -> some View {
+        content
+            .alert(
+                "Delete Attachment?",
+                isPresented: Binding(
+                    get: { !isPrivacyLocked && store.pendingDeleteAttachmentFilename != nil },
+                    set: { if !$0 { store.cancelDeleteAttachment() } }
+                )
+            ) {
+                Button("Delete File & Link", role: .destructive) {
+                    haptics.warning()
+                    store.confirmDeleteAttachment(preferences: preferences)
+                }
+                Button("Cancel", role: .cancel) {
+                    store.cancelDeleteAttachment()
+                }
+            } message: {
+                if let filename = store.pendingDeleteAttachmentFilename {
+                    Text(verbatim: "Remove \"\(filename)\" and its link from *scratch*? This cannot be undone.")
                 }
             }
-            Button("Replace (Auto-Archives Current)", role: .destructive) {
-                if let text = store.pendingImportText {
-                    store.applyImportedText(text, filename: store.pendingImportFilename ?? "file", mode: .replaceWithAutoArchive, preferences: preferences)
+            .confirmationDialog(
+                "Import \(store.pendingImportFilename ?? "File")",
+                isPresented: Binding(
+                    get: { !isPrivacyLocked && showImportConfirmation && store.pendingImportText != nil },
+                    set: { isPresented in
+                        showImportConfirmation = isPresented
+                        if !isPresented {
+                            store.pendingImportText = nil
+                            store.pendingImportFilename = nil
+                        }
+                    }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Append to Bottom") {
+                    if let text = store.pendingImportText {
+                        store.applyImportedText(text, filename: store.pendingImportFilename ?? "file", mode: .append, preferences: preferences)
+                    }
                 }
+                Button("Replace (Auto-Archives Current)", role: .destructive) {
+                    if let text = store.pendingImportText {
+                        store.applyImportedText(text, filename: store.pendingImportFilename ?? "file", mode: .replaceWithAutoArchive, preferences: preferences)
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    store.pendingImportText = nil
+                    store.pendingImportFilename = nil
+                }
+            } message: {
+                Text(verbatim: "Choose whether to append this file to *scratch* or replace the current buffer (a backup snapshot is saved automatically).")
             }
-            Button("Cancel", role: .cancel) {
-                store.pendingImportText = nil
-                store.pendingImportFilename = nil
+            .confirmationDialog(
+                "Link \(store.pendingLinkFilename ?? (store.pendingLinkTargetKind == .folder ? "Folder" : "File"))",
+                isPresented: Binding(
+                    get: { !isPrivacyLocked && store.pendingLinkURL != nil },
+                    set: { if !$0 { store.cancelPendingLink() } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button(store.pendingLinkTargetKind == .folder ? "Keep Local & Push to Folder" : "Keep Local & Push to File") {
+                    store.completePendingLink(choice: .keepLocalAndPush, preferences: preferences)
+                }
+                Button(store.pendingLinkTargetKind == .folder ? "Load From Folder" : "Load Linked File") {
+                    store.completePendingLink(choice: .loadLinkedFile, preferences: preferences)
+                }
+                Button("Merge Both") {
+                    store.completePendingLink(choice: .mergeBoth, preferences: preferences)
+                }
+                Button("Cancel", role: .cancel) {
+                    store.cancelPendingLink()
+                }
+            } message: {
+                Text(verbatim: store.pendingLinkTargetKind == .folder
+                    ? "Both *scratch* and this folder's buffer contain text. Your current buffer will be saved to Archive Snapshots before syncing."
+                    : "Both *scratch* and this file contain text. Your current buffer will be saved to Archive Snapshots before syncing.")
             }
-        } message: {
-            Text(verbatim: "Choose whether to append this file to *scratch* or replace the current buffer (a backup snapshot is saved automatically).")
-        }
-        .confirmationDialog(
-            "Link \(store.pendingLinkFilename ?? (store.pendingLinkTargetKind == .folder ? "Folder" : "File"))",
-            isPresented: Binding(
-                get: { !isPrivacyLocked && store.pendingLinkURL != nil },
-                set: { if !$0 { store.cancelPendingLink() } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button(store.pendingLinkTargetKind == .folder ? "Keep Local & Push to Folder" : "Keep Local & Push to File") {
-                store.completePendingLink(choice: .keepLocalAndPush, preferences: preferences)
-            }
-            Button(store.pendingLinkTargetKind == .folder ? "Load From Folder" : "Load Linked File") {
-                store.completePendingLink(choice: .loadLinkedFile, preferences: preferences)
-            }
-            Button("Merge Both") {
-                store.completePendingLink(choice: .mergeBoth, preferences: preferences)
-            }
-            Button("Cancel", role: .cancel) {
-                store.cancelPendingLink()
-            }
-        } message: {
-            Text(verbatim: store.pendingLinkTargetKind == .folder
-                ? "Both *scratch* and this folder's buffer contain text. Your current buffer will be saved to Archive Snapshots before syncing."
-                : "Both *scratch* and this file contain text. Your current buffer will be saved to Archive Snapshots before syncing.")
-        }
     }
 
     // MARK: - Sheet Coordination (Zero Competing Presentation Drops)

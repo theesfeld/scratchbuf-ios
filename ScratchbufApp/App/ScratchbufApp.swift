@@ -481,7 +481,7 @@ private struct ScratchbufSceneContainer: View {
     }
 
     var body: some View {
-        ZStack {
+        let base = ZStack {
             ScratchbufRootView(
                 store: store,
                 preferences: preferences,
@@ -504,127 +504,149 @@ private struct ScratchbufSceneContainer: View {
             (reduceMotion || shouldShowPrivacyOverlay) ? nil : .easeInOut(duration: 0.18),
             value: shouldShowPrivacyOverlay
         )
-        .onAppear {
-            bootstrapIfNeeded()
-            syncIdleTimer(for: scenePhase)
-            if isAppPrivacyLocked != shouldShowPrivacyOverlay {
-                isAppPrivacyLocked = shouldShowPrivacyOverlay
-            }
-            if scenePhase == .active,
-               preferences.biometricLockEnabled,
-               !isUnlocked,
-               shouldAutoPromptUnlock {
-                evaluateBiometricUnlock()
-            }
-        }
-        .onChange(of: shouldShowPrivacyOverlay, initial: true) { _, locked in
-            if isAppPrivacyLocked != locked {
-                isAppPrivacyLocked = locked
-            }
-            syncIdleTimer(for: scenePhase)
-            if !locked {
-                flushDeferredActionsIfUnlocked()
-            }
-        }
-        .onChange(of: shouldShowWindowPrivacyShield, initial: true) { _, showShield in
-            syncWindowPrivacyShield(showShield)
-        }
-        .onChange(of: palette) { _, _ in
-            if shouldShowWindowPrivacyShield {
-                syncWindowPrivacyShield(true)
-            }
-        }
-        .onChange(of: reduceTransparency) { _, _ in
-            if shouldShowWindowPrivacyShield {
-                syncWindowPrivacyShield(true)
-            }
-        }
-        .onChange(of: isUnlocked) { _, _ in
-            syncIdleTimer(for: scenePhase)
-        }
-        .onDisappear {
-            #if canImport(UIKit)
-            PrivacyWindowShield.shared.removeAll()
-            #endif
-        }
-        .onChange(of: scenePhase) { _, phase in
-            syncIdleTimer(for: phase)
-            switch phase {
-            case .active:
-                if !hasBootstrapped {
-                    bootstrapIfNeeded()
-                } else if didEnterBackground {
-                    didEnterBackground = false
-                    handleForegroundResume()
+
+        return withExternalHandlers(withPrivacyObservers(withSceneObservers(base)))
+    }
+
+    private func withSceneObservers<Content: View>(_ content: Content) -> some View {
+        content
+            .onAppear {
+                bootstrapIfNeeded()
+                syncIdleTimer(for: scenePhase)
+                if isAppPrivacyLocked != shouldShowPrivacyOverlay {
+                    isAppPrivacyLocked = shouldShowPrivacyOverlay
                 }
-                if preferences.biometricLockEnabled && !isUnlocked && shouldAutoPromptUnlock {
+                if scenePhase == .active,
+                   preferences.biometricLockEnabled,
+                   !isUnlocked,
+                   shouldAutoPromptUnlock {
                     evaluateBiometricUnlock()
                 }
-            case .inactive:
-                // Avoid premature persistence flush & duplicate WidgetKit reload on transient interruptions.
-                break
-            case .background:
-                didEnterBackground = true
-                if preferences.biometricLockEnabled {
-                    isUnlocked = false
-                    shouldAutoPromptUnlock = true
-                    lockErrorMessage = nil
-                    lockErrorIsFailure = false
-                    #if canImport(UIKit)
-                    UIApplication.shared.sendAction(
-                        #selector(UIResponder.resignFirstResponder),
-                        to: nil,
-                        from: nil,
-                        for: nil
-                    )
-                    #endif
+            }
+            .onDisappear {
+                #if canImport(UIKit)
+                PrivacyWindowShield.shared.removeAll()
+                #endif
+            }
+            .onChange(of: scenePhase) { _, phase in
+                handleScenePhaseChange(phase)
+            }
+            .onChange(of: preferences.keepScreenAwakeEnabled) { _, _ in
+                syncIdleTimer(for: scenePhase)
+            }
+    }
+
+    private func withPrivacyObservers<Content: View>(_ content: Content) -> some View {
+        content
+            .onChange(of: shouldShowPrivacyOverlay, initial: true) { _, locked in
+                if isAppPrivacyLocked != locked {
+                    isAppPrivacyLocked = locked
                 }
-                handleEnterBackground()
-            @unknown default:
-                break
+                syncIdleTimer(for: scenePhase)
+                if !locked {
+                    flushDeferredActionsIfUnlocked()
+                }
             }
-        }
-        .onChange(of: preferences.keepScreenAwakeEnabled) { _, _ in
-            syncIdleTimer(for: scenePhase)
-        }
-        .onChange(of: preferences.biometricLockEnabled) { _, isEnabled in
-            if isEnabled {
-                // User just verified biometrics in Settings — keep current session unlocked.
-                isUnlocked = true
-                shouldAutoPromptUnlock = false
+            .onChange(of: shouldShowWindowPrivacyShield, initial: true) { _, showShield in
+                syncWindowPrivacyShield(showShield)
+            }
+            .onChange(of: palette) { _, _ in
+                if shouldShowWindowPrivacyShield {
+                    syncWindowPrivacyShield(true)
+                }
+            }
+            .onChange(of: reduceTransparency) { _, _ in
+                if shouldShowWindowPrivacyShield {
+                    syncWindowPrivacyShield(true)
+                }
+            }
+            .onChange(of: isUnlocked) { _, _ in
+                syncIdleTimer(for: scenePhase)
+            }
+            .onChange(of: preferences.biometricLockEnabled) { _, isEnabled in
+                handleBiometricToggleChange(isEnabled)
+            }
+    }
+
+    private func withExternalHandlers<Content: View>(_ content: Content) -> some View {
+        content
+            .onChange(of: quickActionRouter.pendingAction) { _, _ in
+                dispatchPendingQuickActionIfNeeded()
+            }
+            .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                if shouldShowPrivacyOverlay {
+                    pendingSpotlightActivity = activity
+                } else {
+                    store.openSpotlightActivity(activity)
+                }
+            }
+            .onOpenURL { url in
+                if shouldShowPrivacyOverlay {
+                    pendingDeepLinkURL = url
+                } else {
+                    store.handleDeepLink(url, preferences: preferences)
+                }
+            }
+            .alert("Recovered From Corrupt File", isPresented: $showQuarantineAlert) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(verbatim: quarantineAlertMessage)
+            }
+    }
+
+    private func handleScenePhaseChange(_ phase: ScenePhase) {
+        syncIdleTimer(for: phase)
+        switch phase {
+        case .active:
+            if !hasBootstrapped {
+                bootstrapIfNeeded()
+            } else if didEnterBackground {
+                didEnterBackground = false
+                handleForegroundResume()
+            }
+            if preferences.biometricLockEnabled && !isUnlocked && shouldAutoPromptUnlock {
+                evaluateBiometricUnlock()
+            }
+        case .inactive:
+            // Avoid premature persistence flush & duplicate WidgetKit reload on transient interruptions.
+            break
+        case .background:
+            didEnterBackground = true
+            if preferences.biometricLockEnabled {
+                isUnlocked = false
+                shouldAutoPromptUnlock = true
                 lockErrorMessage = nil
                 lockErrorIsFailure = false
-            } else {
-                isUnlocked = true
-                shouldAutoPromptUnlock = false
-                lockErrorMessage = nil
-                lockErrorIsFailure = false
-                flushDeferredActionsIfUnlocked()
+                #if canImport(UIKit)
+                UIApplication.shared.sendAction(
+                    #selector(UIResponder.resignFirstResponder),
+                    to: nil,
+                    from: nil,
+                    for: nil
+                )
+                #endif
             }
-            syncIdleTimer(for: scenePhase)
+            handleEnterBackground()
+        @unknown default:
+            break
         }
-        .onChange(of: quickActionRouter.pendingAction) { _, _ in
-            dispatchPendingQuickActionIfNeeded()
+    }
+
+    private func handleBiometricToggleChange(_ isEnabled: Bool) {
+        if isEnabled {
+            // User just verified biometrics in Settings — keep current session unlocked.
+            isUnlocked = true
+            shouldAutoPromptUnlock = false
+            lockErrorMessage = nil
+            lockErrorIsFailure = false
+        } else {
+            isUnlocked = true
+            shouldAutoPromptUnlock = false
+            lockErrorMessage = nil
+            lockErrorIsFailure = false
+            flushDeferredActionsIfUnlocked()
         }
-        .onContinueUserActivity(CSSearchableItemActionType) { activity in
-            if shouldShowPrivacyOverlay {
-                pendingSpotlightActivity = activity
-            } else {
-                store.openSpotlightActivity(activity)
-            }
-        }
-        .onOpenURL { url in
-            if shouldShowPrivacyOverlay {
-                pendingDeepLinkURL = url
-            } else {
-                store.handleDeepLink(url, preferences: preferences)
-            }
-        }
-        .alert("Recovered From Corrupt File", isPresented: $showQuarantineAlert) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(verbatim: quarantineAlertMessage)
-        }
+        syncIdleTimer(for: scenePhase)
     }
 
     private var privacyLockOverlay: some View {

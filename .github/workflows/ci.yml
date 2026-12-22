@@ -125,8 +125,24 @@ jobs:
           printf 'iphone_udid=%s\n' "$IPHONE_UDID" >> "$GITHUB_OUTPUT"
           printf 'ipad_udid=%s\n' "$IPAD_UDID" >> "$GITHUB_OUTPUT"
 
+      - name: Build for testing (iOS 27 iPhone Simulator)
+        shell: sh
+        timeout-minutes: 10
+        env:
+          IPHONE_UDID: ${{ steps.sims.outputs.iphone_udid }}
+        run: |
+          set -eu
+          xcodebuild build-for-testing \
+            -project scratchbuf.xcodeproj \
+            -scheme ScratchbufApp \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${IPHONE_UDID}" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
+
       - name: Run Swift Testing suite on iOS 27 iPhone Simulator
         shell: sh
+        timeout-minutes: 10
         env:
           IPHONE_UDID: ${{ steps.sims.outputs.iphone_udid }}
         run: |
@@ -134,7 +150,7 @@ jobs:
           xcrun simctl shutdown all || true
           xcrun simctl boot "$IPHONE_UDID" || true
           xcrun simctl bootstatus "$IPHONE_UDID" -b
-          xcodebuild test \
+          xcodebuild test-without-building \
             -project scratchbuf.xcodeproj \
             -scheme ScratchbufApp \
             -configuration Debug \
