@@ -16,7 +16,7 @@ use math::MarkupMode;
 use types::{
     AnalyzeError, AnalyzeOptions, AnalyzeResponse, BufferStats, CheckboxToken, HighlightSpan,
     LineSlice, MAX_BUFFER_BYTES, MAX_CHECKBOXES, MAX_SPANS, SpanKind, scan_bare_attachment_end,
-    split_lines_verbatim, utf16_len,
+    split_lines_and_stats, utf16_len,
 };
 
 /// Lightweight plain-text scan for bare `attachments/<name>` (and `file:attachments/<name>`)
@@ -67,52 +67,6 @@ fn scan_plain_text_attachments(lines: &[LineSlice<'_>]) -> (Vec<HighlightSpan>, 
     (spans, truncated)
 }
 
-/// Compute buffer statistics (`lines`, `words`, `chars`, `utf16_len`) in a single linear pass.
-fn compute_stats(text: &str, line_count: usize) -> BufferStats {
-    if text.is_ascii() {
-        let mut words: u32 = 0;
-        let mut in_word = false;
-        for &b in text.as_bytes() {
-            if b.is_ascii_whitespace() {
-                in_word = false;
-            } else if !in_word {
-                in_word = true;
-                words = words.saturating_add(1);
-            }
-        }
-        let len = text.len() as u32;
-        return BufferStats {
-            lines: line_count as u32,
-            words,
-            chars: len,
-            utf16_len: len,
-        };
-    }
-
-    let mut words: u32 = 0;
-    let mut chars: u32 = 0;
-    let mut utf16_total: u32 = 0;
-    let mut in_word = false;
-
-    for ch in text.chars() {
-        chars = chars.saturating_add(1);
-        utf16_total = utf16_total.saturating_add(ch.len_utf16() as u32);
-        if ch.is_whitespace() {
-            in_word = false;
-        } else if !in_word {
-            in_word = true;
-            words = words.saturating_add(1);
-        }
-    }
-
-    BufferStats {
-        lines: line_count as u32,
-        words,
-        chars,
-        utf16_len: utf16_total,
-    }
-}
-
 /// Analyze a scratch buffer according to `options`.
 pub fn analyze(text: &str, options: &AnalyzeOptions) -> AnalyzeResponse {
     if text.len() > MAX_BUFFER_BYTES {
@@ -127,8 +81,7 @@ pub fn analyze(text: &str, options: &AnalyzeOptions) -> AnalyzeResponse {
         return resp;
     }
 
-    let (lines, lines_truncated) = split_lines_verbatim(text);
-    let stats = compute_stats(text, lines.len());
+    let (lines, stats, lines_truncated) = split_lines_and_stats(text);
     let mut response = AnalyzeResponse::empty(stats);
     response.truncated = lines_truncated;
 
@@ -150,7 +103,7 @@ pub fn analyze(text: &str, options: &AnalyzeOptions) -> AnalyzeResponse {
             math_ghost_lines = ghosts.iter().map(|g| g.line).collect();
         }
         response.ghosts = ghosts;
-        spans.extend(math_spans);
+        spans = math_spans;
         response.truncated |= math_trunc;
     }
 
@@ -160,20 +113,32 @@ pub fn analyze(text: &str, options: &AnalyzeOptions) -> AnalyzeResponse {
             let (org_headings, org_spans, org_boxes, org_trunc) =
                 org::scan_org(&lines, &math_ghost_lines);
             response.headings = org_headings;
-            spans.extend(org_spans);
-            checkboxes.extend(org_boxes);
+            if spans.is_empty() {
+                spans = org_spans;
+            } else {
+                spans.extend(org_spans);
+            }
+            checkboxes = org_boxes;
             response.truncated |= org_trunc;
         }
         MarkupMode::Markdown => {
             let (md_headings, md_spans, md_boxes, md_trunc) = markup::scan_markdown(&lines);
             response.headings = md_headings;
-            spans.extend(md_spans);
-            checkboxes.extend(md_boxes);
+            if spans.is_empty() {
+                spans = md_spans;
+            } else {
+                spans.extend(md_spans);
+            }
+            checkboxes = md_boxes;
             response.truncated |= md_trunc;
         }
         MarkupMode::Plain => {
             let (plain_spans, plain_trunc) = scan_plain_text_attachments(&lines);
-            spans.extend(plain_spans);
+            if spans.is_empty() {
+                spans = plain_spans;
+            } else {
+                spans.extend(plain_spans);
+            }
             response.truncated |= plain_trunc;
         }
     }
@@ -212,7 +177,7 @@ mod tests {
     use super::*;
     use types::{
         HeadingKind, MAX_ATTACHMENT_FILENAME_BYTES, MAX_LINES, MAX_ORG_HEADINGS, OPT_MARKDOWN,
-        OPT_MATH, OPT_ORG, SpanKind,
+        OPT_MATH, OPT_ORG, SpanKind, split_lines_verbatim,
     };
 
     #[test]
@@ -1674,5 +1639,115 @@ ans / 4 * 2=
         let org = analyze("- [-]\t20 * 3=\n", &org_opts);
         assert_eq!(org.ghosts.len(), 1);
         assert_eq!(org.ghosts[0].formatted_result, "60");
+    }
+
+    #[test]
+    fn regression_audit_422_iso_date_subtraction_in_assignment_and_invalid_bare_date() {
+        let opts = AnalyzeOptions {
+            markdown_enabled: false,
+            org_mode_enabled: false,
+            ghost_math_enabled: true,
+        };
+
+        // 1. Single-line assign+eval ISO date subtraction emits `10d` (never arithmetic `-76`)
+        let r1 = analyze("diff = 2026-12-31 - 2026-12-21=\n", &opts);
+        assert_eq!(r1.ghosts.len(), 1);
+        assert_eq!(r1.ghosts[0].formatted_result, "10d");
+        assert!(
+            r1.spans
+                .iter()
+                .any(|s| s.kind == SpanKind::MathAssignment && s.utf16_start == 0 && s.utf16_len == 4),
+            "expected MathAssignment span on `diff`: {:?}",
+            r1.spans
+        );
+
+        // 2. Multi-line assignment then recall emits `10d` and works with duration arithmetic
+        let r2 = analyze("diff = 2026-12-31 - 2026-12-21\ndiff=\ndiff + 2d=\n", &opts);
+        let r2_ghosts: Vec<(u32, &str)> = r2
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(r2_ghosts, vec![(1, "10d"), (2, "12d")]);
+
+        // 3. Committed `diff = 2026-12-31 - 2026-12-21 = 10 days` binds Duration, never poisons `sum=` with `-76`
+        let r3 = analyze("100\ndiff = 2026-12-31 - 2026-12-21 = 10 days\nsum=\n", &opts);
+        let r3_ghosts: Vec<(u32, &str)> = r3
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(r3_ghosts, vec![(2, "100")]);
+
+        // 4. Invalid bare ISO calendar date (`2026-02-29=`) never falls through to arithmetic (`1,995`)
+        let r4 = analyze("2026-02-29=\n2026-13-01=\nx = 2026-02-29\nx=\n", &opts);
+        assert!(
+            r4.ghosts.is_empty(),
+            "invalid ISO date should not emit arithmetic ghost: {:?}",
+            r4.ghosts
+        );
+        assert!(
+            !r4.spans.iter().any(|s| s.kind == SpanKind::MathAssignment),
+            "invalid ISO date assignment should not bind variable: {:?}",
+            r4.spans
+        );
+    }
+
+    #[test]
+    fn regression_audit_422_fused_stats_unicode_crlf_truncation_and_wire_roundtrip() {
+        // Mixed ASCII + Unicode + surrogate pairs (emoji) + CRLF + URL + nested/reused links + checkboxes
+        let sample = "# Heading — 🚀\r\n- [x] [pre](https://pre.dev/(0)) **bold [mid](https://mid.dev/(1))** [post](https://post.dev/(2))\r\n- [ ] [next](https://next.dev/(3))\r\n100\r\nhttps://example.com/item 42\r\nsum=\r\nPlain ASCII line.\r\n";
+        let resp = analyze(sample, &AnalyzeOptions::default());
+        assert!(resp.error.is_none());
+        assert!(!resp.truncated);
+
+        // Verify stats & branchless utf16_len match reference char/word/utf16 counts exactly
+        let ref_chars = sample.chars().count() as u32;
+        let ref_utf16: u32 = sample.chars().map(|c| c.len_utf16() as u32).sum();
+        let ref_words = sample.split_whitespace().count() as u32;
+        assert_eq!(resp.stats.chars, ref_chars);
+        assert_eq!(resp.stats.utf16_len, ref_utf16);
+        assert_eq!(utf16_len(sample), ref_utf16);
+        assert_eq!(resp.stats.words, ref_words);
+        assert_eq!(resp.stats.lines, 8);
+
+        // Verify ParenIndex reuse across lines & nested emphasis extracts all 4 links accurately
+        let urls: Vec<&str> = resp
+            .spans
+            .iter()
+            .filter_map(|s| s.target_url.as_deref())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://pre.dev/(0)",
+                "https://mid.dev/(1)",
+                "https://post.dev/(2)",
+                "https://next.dev/(3)",
+                "https://example.com/item",
+            ]
+        );
+
+        // Verify URL line did not poison `sum=`
+        let ghosts: Vec<&str> = resp
+            .ghosts
+            .iter()
+            .map(|g| g.formatted_result.as_str())
+            .collect();
+        assert_eq!(ghosts, vec!["100"]);
+
+        // Verify direct-encoded SBW1 wire roundtrip is lossless
+        let encoded = wire::encode(&resp);
+        let decoded = wire::decode(&encoded).expect("wire decode");
+        assert_eq!(decoded, resp);
+
+        // Verify truncated >MAX_LINES still reports exact total words/chars/utf16_len
+        let over_lines = "a\n".repeat(MAX_LINES + 5);
+        let trunc_resp = analyze(&over_lines, &AnalyzeOptions::default());
+        assert!(trunc_resp.truncated);
+        assert_eq!(trunc_resp.stats.lines, MAX_LINES as u32);
+        assert_eq!(trunc_resp.stats.words, (MAX_LINES + 5) as u32);
+        assert_eq!(trunc_resp.stats.chars, ((MAX_LINES + 5) * 2) as u32);
+        assert_eq!(trunc_resp.stats.utf16_len, ((MAX_LINES + 5) * 2) as u32);
     }
 }

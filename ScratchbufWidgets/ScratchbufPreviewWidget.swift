@@ -77,12 +77,6 @@ private struct ScratchbufPreviewWidgetView: View {
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
 
     @ScaledMetric(relativeTo: .title2) private var circularGlyphSize: CGFloat = 24
-    @ScaledMetric(relativeTo: .caption2) private var accessoryLineSize: CGFloat = 11
-    @ScaledMetric(relativeTo: .caption) private var headerSize: CGFloat = 12
-    @ScaledMetric(relativeTo: .caption) private var headerSizeXL: CGFloat = 13
-    @ScaledMetric(relativeTo: .caption) private var smallLineSize: CGFloat = 11.5
-    @ScaledMetric(relativeTo: .caption) private var regularLineSize: CGFloat = 12.5
-    @ScaledMetric(relativeTo: .caption) private var checkboxIconSize: CGFloat = 12
 
     private var palette: ScratchbufWidgetPalette {
         ScratchbufWidgetPalette.resolve(
@@ -123,26 +117,6 @@ private struct ScratchbufPreviewWidgetView: View {
         return false
     }
 
-    private var supportsInteractiveCheckboxes: Bool {
-        family == .systemMedium || family == .systemLarge || isExtraLargePortrait
-    }
-
-    private var maxVisibleLines: Int {
-        if isExtraLargePortrait {
-            return 18
-        }
-        switch family {
-        case .systemSmall: return 4
-        case .systemMedium: return 5
-        case .systemLarge: return 12
-        default: return 3
-        }
-    }
-
-    private var latestVisibleItems: [SharedPreviewLine] {
-        Array(entry.items.suffix(maxVisibleLines))
-    }
-
     var body: some View {
         Group {
             switch family {
@@ -153,6 +127,7 @@ private struct ScratchbufPreviewWidgetView: View {
                         .font(.system(size: circularGlyphSize * 0.85, weight: .bold, design: .monospaced))
                         .minimumScaleFactor(0.7)
                         .widgetAccentable()
+                        .accessibilityLabel("Open *scratch*")
                 }
 
             case .accessoryInline:
@@ -166,38 +141,8 @@ private struct ScratchbufPreviewWidgetView: View {
                 }
 
             case .accessoryRectangular:
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("*scratch*")
-                        .font(.system(size: accessoryLineSize, weight: .bold, design: .monospaced))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .widgetAccentable()
-                    if entry.isPrivacyLocked {
-                        Label("*scratch* Locked", systemImage: "lock.fill")
-                            .font(.system(size: accessoryLineSize, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else {
-                        Group {
-                            if entry.lines.isEmpty {
-                                Text("Tap to jot a note…")
-                                    .font(.system(size: accessoryLineSize, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            } else {
-                                ForEach(Array(entry.lines.suffix(2).enumerated()), id: \.offset) { _, line in
-                                    Text(line)
-                                        .font(.system(size: accessoryLineSize, design: .monospaced))
-                                        .monospacedDigit()
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                }
-                            }
-                        }
-                        .privacySensitive()
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                AccessoryRectangularContentView(entry: entry)
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
 
             default:
                 homeScreenBody
@@ -214,6 +159,113 @@ private struct ScratchbufPreviewWidgetView: View {
     }
 
     private var homeScreenBody: some View {
+        HomeScreenWidgetBodyView(
+            entry: entry,
+            family: family,
+            isExtraLargePortrait: isExtraLargePortrait,
+            effectivePrimaryColor: effectivePrimaryColor,
+            effectiveMutedColor: effectiveMutedColor,
+            effectiveAccentColor: effectiveAccentColor
+        )
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+}
+
+private struct AccessoryRectangularContentView: View {
+    let entry: ScratchbufPreviewEntry
+
+    @ScaledMetric(relativeTo: .caption2) private var accessoryLineSize: CGFloat = 11
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("*scratch*")
+                .font(.system(size: accessoryLineSize, weight: .bold, design: .monospaced))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .widgetAccentable()
+            if entry.isPrivacyLocked {
+                Label("*scratch* Locked", systemImage: "lock.fill")
+                    .font(.system(size: accessoryLineSize, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                Group {
+                    if entry.lines.isEmpty {
+                        Text("Tap to jot a note…")
+                            .font(.system(size: accessoryLineSize, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        ForEach(Array(entry.lines.suffix(2).enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: accessoryLineSize, design: .monospaced))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                }
+                .privacySensitive()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct HomeScreenWidgetBodyView: View {
+    let entry: ScratchbufPreviewEntry
+    let family: WidgetFamily
+    let isExtraLargePortrait: Bool
+    let effectivePrimaryColor: Color
+    let effectiveMutedColor: Color
+    let effectiveAccentColor: Color
+
+    @ScaledMetric(relativeTo: .caption) private var headerSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .caption) private var headerSizeXL: CGFloat = 13
+    @ScaledMetric(relativeTo: .caption) private var smallLineSize: CGFloat = 11.5
+    @ScaledMetric(relativeTo: .caption) private var regularLineSize: CGFloat = 12.5
+    @ScaledMetric(relativeTo: .caption) private var checkboxIconSize: CGFloat = 12
+
+    private var supportsInteractiveCheckboxes: Bool {
+        family == .systemMedium || family == .systemLarge || isExtraLargePortrait
+    }
+
+    private var defaultMaxVisibleLines: Int {
+        if isExtraLargePortrait {
+            return 18
+        }
+        switch family {
+        case .systemSmall: return 4
+        case .systemMedium: return 5
+        case .systemLarge: return 12
+        default: return 3
+        }
+    }
+
+    private var hasVisibleInteractiveCheckboxes: Bool {
+        supportsInteractiveCheckboxes
+            && entry.items.suffix(defaultMaxVisibleLines).contains { $0.checkboxState != nil }
+    }
+
+    private var maxVisibleLines: Int {
+        guard hasVisibleInteractiveCheckboxes else {
+            return defaultMaxVisibleLines
+        }
+        if isExtraLargePortrait {
+            return 15
+        }
+        switch family {
+        case .systemMedium: return 4
+        case .systemLarge: return 10
+        default: return defaultMaxVisibleLines
+        }
+    }
+
+    private var latestVisibleItems: [SharedPreviewLine] {
+        Array(entry.items.suffix(maxVisibleLines))
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: isExtraLargePortrait ? 8 : 6) {
             Text("*scratch*")
                 .font(.system(size: isExtraLargePortrait ? headerSizeXL : headerSize, weight: .bold, design: .monospaced))
@@ -291,7 +343,7 @@ private struct ScratchbufPreviewWidgetView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

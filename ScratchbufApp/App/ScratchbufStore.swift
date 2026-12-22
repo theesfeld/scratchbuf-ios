@@ -266,6 +266,9 @@ public final class ScratchbufStore {
     @ObservationIgnored private var importTask: Task<Void, Never>?
     @ObservationIgnored private var linkSetupTask: Task<Void, Never>?
     @ObservationIgnored private var attachmentTask: Task<Void, Never>?
+    @ObservationIgnored private var quickLookCleanupTask: Task<Void, Never>?
+    @ObservationIgnored private var activeAttachmentStageID: UInt64 = 0
+    @ObservationIgnored private var isStagingAttachment: Bool = false
     @ObservationIgnored private var orphanScanTask: Task<Void, Never>?
     @ObservationIgnored private var unlinkPreserveTask: Task<Void, Never>?
     @ObservationIgnored private var attachmentDrainTask: Task<Void, Never>?
@@ -344,7 +347,8 @@ public final class ScratchbufStore {
         }
 
         if documentIO.isDefaultStorage {
-            documentIO.sweepStaleTemporaryFilesOnLaunch()
+            scheduleQuickLookStagingCacheCleanupIfIdle()
+            documentIO.sweepStaleTemporaryFilesOnLaunch(includeQuickLookCache: false)
         }
     }
 
@@ -2582,7 +2586,12 @@ public final class ScratchbufStore {
         let folderBookmark = activeSyncFolderBookmark(preferences: preferences)
         let refreshHandler = makeBookmarkRefreshHandler()
 
+        quickLookCleanupTask?.cancel()
+        quickLookCleanupTask = nil
         attachmentTask?.cancel()
+        activeAttachmentStageID &+= 1
+        let stageID = activeAttachmentStageID
+        isStagingAttachment = true
         attachmentTask = Task { @MainActor [weak self] in
             let downloadingMessage = "Downloading \(filename)…"
             let slowToastTask = Task { @MainActor [weak self] in
@@ -2590,7 +2599,12 @@ public final class ScratchbufStore {
                 guard !Task.isCancelled, let self else { return }
                 self.showToast(downloadingMessage)
             }
-            defer { slowToastTask.cancel() }
+            defer {
+                slowToastTask.cancel()
+                if let self, self.activeAttachmentStageID == stageID {
+                    self.isStagingAttachment = false
+                }
+            }
 
             do {
                 let stagedURL = try await io.stageAttachmentForPreviewAsync(
@@ -2620,15 +2634,24 @@ public final class ScratchbufStore {
 
     public func dismissAttachmentPreview() {
         previewAttachmentURL = nil
-        if shareAttachmentURL == nil {
-            documentIO.clearQuickLookStagingCache()
-        }
+        scheduleQuickLookStagingCacheCleanupIfIdle()
     }
 
     public func dismissAttachmentShare() {
         shareAttachmentURL = nil
-        if previewAttachmentURL == nil {
-            documentIO.clearQuickLookStagingCache()
+        scheduleQuickLookStagingCacheCleanupIfIdle()
+    }
+
+    private func scheduleQuickLookStagingCacheCleanupIfIdle() {
+        guard previewAttachmentURL == nil, shareAttachmentURL == nil, !isStagingAttachment else { return }
+        quickLookCleanupTask?.cancel()
+        quickLookCleanupTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled,
+                  let self,
+                  self.previewAttachmentURL == nil,
+                  self.shareAttachmentURL == nil,
+                  !self.isStagingAttachment else { return }
+            await self.documentIO.clearQuickLookStagingCacheAsync()
         }
     }
 
@@ -2643,6 +2666,8 @@ public final class ScratchbufStore {
 
     public func confirmDeleteAttachment(preferences: ScratchbufPreferences) {
         guard pendingDeleteAttachmentFilename != nil else { return }
+        activeAttachmentStageID &+= 1
+        isStagingAttachment = false
         attachmentTask?.cancel()
         attachmentTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -3742,7 +3767,10 @@ public final class ScratchbufStore {
         #else
         let voActive = false
         #endif
-        let delay: Duration = canUndo ? (voActive ? .seconds(10) : .seconds(6)) : .seconds(3.5)
+        let isVoiceOverError = isError && !canUndo && voActive
+        let delay: Duration = isVoiceOverError
+            ? .seconds(9)
+            : (canUndo ? (voActive ? .seconds(10) : .seconds(6)) : .seconds(3.5))
         toastTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }

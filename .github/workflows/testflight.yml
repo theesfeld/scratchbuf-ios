@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       marketing_version:
-        description: "Optional SemVer marketing version (defaults to tag or 1.0.0)"
+        description: "Optional SemVer marketing version (defaults to tag or project.yml MARKETING_VERSION)"
         required: false
         type: string
         default: ""
@@ -202,12 +202,10 @@ jobs:
           sed "s|\$(AppIdentifierPrefix)|${CLEAN_TEAM}.|g" ScratchbufApp/Scratchbuf.entitlements > "${RUNNER_TEMP}/Scratchbuf.entitlements"
           sed "s|\$(AppIdentifierPrefix)|${CLEAN_TEAM}.|g" ScratchbufWidgets/ScratchbufWidgets.entitlements > "${RUNNER_TEMP}/ScratchbufWidgets.entitlements"
           sed "s|\$(AppIdentifierPrefix)|${CLEAN_TEAM}.|g" ScratchbufShareExtension/ScratchbufShareExtension.entitlements > "${RUNNER_TEMP}/ScratchbufShareExtension.entitlements"
-          if [ -d "$APP_BUNDLE/PlugIns/ScratchbufWidgets.appex" ]; then
-            codesign --entitlements "${RUNNER_TEMP}/ScratchbufWidgets.entitlements" --force --sign "-" "$APP_BUNDLE/PlugIns/ScratchbufWidgets.appex"
-          fi
-          if [ -d "$APP_BUNDLE/PlugIns/ScratchbufShareExtension.appex" ]; then
-            codesign --entitlements "${RUNNER_TEMP}/ScratchbufShareExtension.entitlements" --force --sign "-" "$APP_BUNDLE/PlugIns/ScratchbufShareExtension.appex"
-          fi
+          test -d "$APP_BUNDLE/PlugIns/ScratchbufWidgets.appex"
+          codesign --entitlements "${RUNNER_TEMP}/ScratchbufWidgets.entitlements" --force --sign "-" "$APP_BUNDLE/PlugIns/ScratchbufWidgets.appex"
+          test -d "$APP_BUNDLE/PlugIns/ScratchbufShareExtension.appex"
+          codesign --entitlements "${RUNNER_TEMP}/ScratchbufShareExtension.entitlements" --force --sign "-" "$APP_BUNDLE/PlugIns/ScratchbufShareExtension.appex"
           codesign --entitlements "${RUNNER_TEMP}/Scratchbuf.entitlements" --force --sign "-" "$APP_BUNDLE"
 
           EXPORT_PLIST="${RUNNER_TEMP}/ExportOptions.plist"

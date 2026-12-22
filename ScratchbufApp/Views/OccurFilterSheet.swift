@@ -16,6 +16,7 @@ public struct OccurFilterSheet: View {
     let palette: ScratchbufPalette
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var query = ""
     @State private var selectedChip: OccurFilterChip?
 
@@ -66,20 +67,38 @@ public struct OccurFilterSheet: View {
                         Button {
                             jump(to: match)
                         } label: {
-                            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                Text(verbatim: "L\(match.lineNumber)")
-                                    .font(.caption2)
-                                    .monospacedDigit()
-                                    .foregroundStyle(palette.fgSecondary)
-                                    .frame(minWidth: 36, alignment: .trailing)
+                            Group {
+                                if dynamicTypeSize.isAccessibilitySize {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(verbatim: "L\(match.lineNumber)")
+                                            .font(.caption2)
+                                            .monospacedDigit()
+                                            .foregroundStyle(palette.fgSecondary)
 
-                                Text(verbatim: match.text.isEmpty ? " " : match.text)
-                                    .font(.system(.subheadline, design: .monospaced))
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
+                                        Text(verbatim: match.text.isEmpty ? " " : match.text)
+                                            .font(.system(.subheadline, design: .monospaced))
+                                            .foregroundStyle(palette.fgPrimary)
+                                            .lineLimit(3)
+                                            .multilineTextAlignment(.leading)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                } else {
+                                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                        Text(verbatim: "L\(match.lineNumber)")
+                                            .font(.caption2)
+                                            .monospacedDigit()
+                                            .foregroundStyle(palette.fgSecondary)
+                                            .frame(minWidth: 36, alignment: .trailing)
 
-                                Spacer(minLength: 0)
+                                        Text(verbatim: match.text.isEmpty ? " " : match.text)
+                                            .font(.system(.subheadline, design: .monospaced))
+                                            .foregroundStyle(palette.fgPrimary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+
+                                        Spacer(minLength: 0)
+                                    }
+                                }
                             }
                             .padding(.vertical, 3)
                             .contentShape(Rectangle())
@@ -102,7 +121,7 @@ public struct OccurFilterSheet: View {
                     .disabled(currentMatches.isEmpty)
                 }
 
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                         .fontWeight(.semibold)
                 }
@@ -138,6 +157,7 @@ public struct OccurFilterSheet: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(chip == .openTasks ? "Open tasks" : chip.title)
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }

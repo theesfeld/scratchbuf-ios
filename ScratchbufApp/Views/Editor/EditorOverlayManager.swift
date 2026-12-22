@@ -372,6 +372,8 @@ final class EditorOverlayManager: NSObject {
         if foldingEnabled && !store.analysis.headings.isEmpty {
             let gutterCenterX = max(unobscuredLeft + 22, tv.textContainerInset.left - 22)
             let summaryFont = resolvedSummaryFont(contentSizeCategory: contentSizeCategory)
+            let chevronPointSize = min(18, UIFontMetrics(forTextStyle: .caption1).scaledValue(for: 11))
+            let chevronSymbolCfg = UIImage.SymbolConfiguration(pointSize: chevronPointSize, weight: .semibold)
             let themeKey = "\(preferences.themeID.rawValue)|\(palette.isDark)|\(palette.isHighContrast)|\(preferences.oledBlack)|\(contentSizeCategory.rawValue)"
 
             for heading in store.analysis.headings where heading.subtreeUtf16Len > 0 {
@@ -395,7 +397,7 @@ final class EditorOverlayManager: NSObject {
                 let gutterSig = "\(symName)|\(vis.rawValue)|\(themeKey)"
                 if gutterBtn.lastStyleSignature != gutterSig {
                     gutterBtn.setImage(
-                        UIImage(systemName: symName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)),
+                        UIImage(systemName: symName, withConfiguration: chevronSymbolCfg),
                         for: .normal
                     )
                     gutterBtn.tintColor = vis == .folded ? palette.uiAccent : palette.uiFgSyntaxDim

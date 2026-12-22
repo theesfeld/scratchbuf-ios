@@ -749,7 +749,6 @@ public final class EditorStyler {
         let storageLen = storage.length
         let targetStart = targetRange.location
         let targetEnd = targetRange.location + targetRange.length
-        let ruleColor = palette.isHighContrast ? palette.uiFgSyntaxDim : palette.uiAccent.withAlphaComponent(0.55)
         let timestampColor = palette.isHighContrast ? palette.uiAccent : palette.uiAccent.withAlphaComponent(0.88)
 
         let startIdx = Self.lowerBoundSpanIndex(
@@ -825,7 +824,7 @@ public final class EditorStyler {
                 }
                 storage.addAttributes(linkAttrs, range: r)
             case .mdRule:
-                storage.addAttribute(.foregroundColor, value: ruleColor, range: r)
+                storage.addAttribute(.foregroundColor, value: palette.uiFgSyntaxDim, range: r)
             case .mdBullet:
                 storage.addAttribute(.foregroundColor, value: palette.uiFgSyntaxDim, range: r)
             case .mdCheckboxOpen:

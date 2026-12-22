@@ -75,6 +75,7 @@ public final class KeyboardAccessoryBar: UIInputView {
         let contentSizeCategory: UIContentSizeCategory
         let bgCanvasRGBA: UInt32
         let bgElevatedRGBA: UInt32
+        let borderSubtleRGBA: UInt32
         let fgPrimaryRGBA: UInt32
         let ghostFGRGBA: UInt32
         let pillBGRGBA: UInt32
@@ -84,7 +85,7 @@ public final class KeyboardAccessoryBar: UIInputView {
     private let scrollView = UIScrollView()
     private let leftStack = UIStackView()
     private let rightStack = UIStackView()
-    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let glassView = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
     private let topHairline = UIView()
 
     private var pasteControl: UIPasteControl
@@ -168,7 +169,7 @@ public final class KeyboardAccessoryBar: UIInputView {
 
     private func handleDynamicTypeChanged() {
         updateDynamicTypeFonts()
-        pasteHeightConstraint?.constant = max(40, computedBarHeight - 8)
+        pasteHeightConstraint?.constant = max(44, computedBarHeight - 4)
         invalidateIntrinsicContentSize()
         setNeedsLayout()
         reapplyLastStyleIfAvailable()
@@ -219,15 +220,15 @@ public final class KeyboardAccessoryBar: UIInputView {
         old.removeFromSuperview()
         pasteControl = replacement
         leftStack.insertArrangedSubview(replacement, at: 0)
-        let heightConstraint = replacement.heightAnchor.constraint(equalToConstant: max(40, computedBarHeight - 8))
+        let heightConstraint = replacement.heightAnchor.constraint(equalToConstant: max(44, computedBarHeight - 4))
         heightConstraint.isActive = true
         replacement.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         pasteHeightConstraint = heightConstraint
     }
 
     private func setupHierarchy() {
-        blurView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(blurView)
+        glassView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glassView)
 
         topHairline.translatesAutoresizingMaskIntoConstraints = false
         addSubview(topHairline)
@@ -249,7 +250,7 @@ public final class KeyboardAccessoryBar: UIInputView {
         rightStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(rightStack)
 
-        let pasteHeight = pasteControl.heightAnchor.constraint(equalToConstant: max(40, computedBarHeight - 8))
+        let pasteHeight = pasteControl.heightAnchor.constraint(equalToConstant: max(44, computedBarHeight - 4))
         pasteHeight.isActive = true
         pasteHeightConstraint = pasteHeight
         pasteControl.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
@@ -305,10 +306,10 @@ public final class KeyboardAccessoryBar: UIInputView {
         }
 
         NSLayoutConstraint.activate([
-            blurView.topAnchor.constraint(equalTo: topAnchor),
-            blurView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            blurView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            blurView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            glassView.topAnchor.constraint(equalTo: topAnchor),
+            glassView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glassView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            glassView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
             topHairline.topAnchor.constraint(equalTo: topAnchor),
             topHairline.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -531,6 +532,7 @@ public final class KeyboardAccessoryBar: UIInputView {
             contentSizeCategory: traitCollection.preferredContentSizeCategory,
             bgCanvasRGBA: rgbaFingerprint(palette.uiBgCanvas),
             bgElevatedRGBA: rgbaFingerprint(palette.uiBgElevated),
+            borderSubtleRGBA: rgbaFingerprint(palette.uiBorderSubtle),
             fgPrimaryRGBA: fgPrimaryRGBA,
             ghostFGRGBA: rgbaFingerprint(palette.uiGhostFG),
             pillBGRGBA: pillBGRGBA
@@ -539,12 +541,15 @@ public final class KeyboardAccessoryBar: UIInputView {
         let previousCache = lastStyleCache
         lastStyleCache = nextCache
 
-        blurView.isHidden = isMatte
-        if !isMatte {
-            let style: UIBlurEffect.Style = palette.isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight
-            blurView.effect = UIBlurEffect(style: style)
+        overrideUserInterfaceStyle = palette.isDark ? .dark : .light
+
+        glassView.isHidden = isMatte
+        if isMatte {
+            glassView.effect = nil
+        } else if !(glassView.effect is UIGlassEffect) {
+            glassView.effect = UIGlassEffect(style: .regular)
         }
-        backgroundColor = isMatte ? palette.uiBgElevated : palette.uiBgCanvas.withAlphaComponent(0.35)
+        backgroundColor = isMatte ? palette.uiBgCanvas : .clear
         topHairline.backgroundColor = palette.uiBorderSubtle
 
         equalsButton.isHidden = !ghostMathEnabled
@@ -567,9 +572,19 @@ public final class KeyboardAccessoryBar: UIInputView {
             rebuildPasteControl(backgroundColor: pillBG, foregroundColor: palette.uiFgPrimary)
         }
 
+        let pillStrokeWidth: CGFloat = isMatte ? (palette.isHighContrast ? 1.0 : 0.75) : 0
+        let pillStrokeColor: UIColor? = isMatte ? palette.uiBorderSubtle : nil
+
+        pasteControl.layer.cornerCurve = .continuous
+        pasteControl.layer.cornerRadius = 10
+        pasteControl.layer.borderWidth = pillStrokeWidth
+        pasteControl.layer.borderColor = pillStrokeColor?.cgColor
+
         for btn in [equalsButton, tabButton, outdentButton, orgHeadingButton, orgTodoButton, checkboxButton] {
             var cfg = btn.configuration ?? UIButton.Configuration.plain()
             cfg.background.backgroundColor = pillBG
+            cfg.background.strokeColor = pillStrokeColor
+            cfg.background.strokeWidth = pillStrokeWidth
             if btn === equalsButton {
                 cfg.baseForegroundColor = palette.uiGhostFG
             } else if btn === orgTodoButton {
@@ -579,8 +594,6 @@ public final class KeyboardAccessoryBar: UIInputView {
             }
             btn.configuration = cfg
         }
-
-        overrideUserInterfaceStyle = palette.isDark ? .dark : .light
 
         undoButton.tintColor = palette.uiFgPrimary
         redoButton.tintColor = palette.uiFgPrimary

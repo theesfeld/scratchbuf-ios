@@ -122,6 +122,7 @@ impl BacktickIndex {
 struct ParenIndex {
     built: bool,
     matching_rparen: Vec<u32>,
+    stack: Vec<usize>,
 }
 
 impl ParenIndex {
@@ -129,21 +130,27 @@ impl ParenIndex {
         Self {
             built: false,
             matching_rparen: Vec::new(),
+            stack: Vec::new(),
         }
+    }
+
+    fn reset(&mut self) {
+        self.built = false;
     }
 
     fn match_for(&mut self, bytes: &[u8], open_paren: usize) -> Option<usize> {
         if !self.built {
             self.built = true;
-            self.matching_rparen = vec![u32::MAX; bytes.len()];
-            let mut stack: Vec<usize> = Vec::new();
+            self.matching_rparen.clear();
+            self.matching_rparen.resize(bytes.len(), u32::MAX);
+            self.stack.clear();
             for (idx, &b) in bytes.iter().enumerate() {
                 if b.is_ascii_whitespace() {
-                    stack.clear();
+                    self.stack.clear();
                 } else if b == b'(' {
-                    stack.push(idx);
+                    self.stack.push(idx);
                 } else if b == b')'
-                    && let Some(open) = stack.pop()
+                    && let Some(open) = self.stack.pop()
                 {
                     self.matching_rparen[open] = idx as u32;
                 }
@@ -165,17 +172,18 @@ const FAIL_DOUBLE_UNDER: u8 = 1 << 3;
 const FAIL_SINGLE_STAR: u8 = 1 << 4;
 const FAIL_SINGLE_UNDER: u8 = 1 << 5;
 
-struct InlineState {
+struct InlineState<'p> {
     backticks: BacktickIndex,
-    parens: ParenIndex,
+    parens: &'p mut ParenIndex,
     failed_mask: u8,
 }
 
-impl InlineState {
-    fn new() -> Self {
+impl<'p> InlineState<'p> {
+    fn new(parens: &'p mut ParenIndex) -> Self {
+        parens.reset();
         Self {
             backticks: BacktickIndex::new(),
-            parens: ParenIndex::new(),
+            parens,
             failed_mask: 0,
         }
     }
@@ -272,7 +280,7 @@ fn try_scan_backticks(
     s: &str,
     i: usize,
     u16_cur: u32,
-    state: &mut InlineState,
+    state: &mut InlineState<'_>,
     spans: &mut Vec<HighlightSpan>,
 ) -> (usize, u32, bool) {
     let bytes = s.as_bytes();
@@ -331,7 +339,15 @@ fn emit_delimited_span(
         *truncated |= push_span(spans, inner_start, inner_u16, kind, None);
     }
     if spec.recurse && depth < 3 {
-        scan_inline_range(inner, inner_start, spans, depth + 1, truncated);
+        let mut inner_parens = ParenIndex::new();
+        scan_inline_range(
+            inner,
+            inner_start,
+            spans,
+            depth + 1,
+            truncated,
+            &mut inner_parens,
+        );
     }
     *truncated |= push_span(
         spans,
@@ -409,7 +425,7 @@ fn try_scan_emphasis(
     i: usize,
     u16_cur: u32,
     depth: usize,
-    state: &mut InlineState,
+    state: &mut InlineState<'_>,
     spans: &mut Vec<HighlightSpan>,
     truncated: &mut bool,
 ) -> Option<(usize, u32)> {
@@ -496,12 +512,13 @@ fn scan_inline_range(
     spans: &mut Vec<HighlightSpan>,
     depth: usize,
     truncated: &mut bool,
+    parens: &mut ParenIndex,
 ) {
     if *truncated && spans.len() >= MAX_SPANS {
         return;
     }
     let bytes = s.as_bytes();
-    let mut state = InlineState::new();
+    let mut state = InlineState::new(parens);
     let mut i = 0usize;
     let mut u16_cur = base_utf16;
 
@@ -523,7 +540,7 @@ fn scan_inline_range(
             // 2. Markdown link or image: [label](url) or ![alt](url)
             b'!' | b'[' => {
                 if let Some((next_i, next_u16, trunc)) =
-                    try_scan_md_link(s, i, u16_cur, &mut state.parens, spans)
+                    try_scan_md_link(s, i, u16_cur, state.parens, spans)
                 {
                     *truncated |= trunc;
                     i = next_i;
@@ -590,6 +607,7 @@ fn scan_markdown_heading_line(
     headings: &mut Vec<OrgHeading>,
     spans: &mut Vec<HighlightSpan>,
     truncated_boundary: &mut Option<(u32, u8)>,
+    parens: &mut ParenIndex,
 ) -> bool {
     let s = line.content;
     let level = hashes as u8;
@@ -616,7 +634,7 @@ fn scan_markdown_heading_line(
         kind,
         None,
     );
-    scan_inline_range(body, body_start_u16, spans, 0, &mut truncated);
+    scan_inline_range(body, body_start_u16, spans, 0, &mut truncated, parens);
 
     if headings.len() >= MAX_ORG_HEADINGS {
         truncated_boundary.get_or_insert((line.index, level));
@@ -650,6 +668,7 @@ fn scan_markdown_list_line(
     trimmed_u16_start: u32,
     spans: &mut Vec<HighlightSpan>,
     checkboxes: &mut Vec<CheckboxToken>,
+    parens: &mut ParenIndex,
 ) -> bool {
     let mut truncated = push_span(spans, trimmed_u16_start, 1, SpanKind::MdBullet, None);
 
@@ -687,6 +706,7 @@ fn scan_markdown_list_line(
         spans,
         0,
         &mut truncated,
+        parens,
     );
     truncated
 }
@@ -697,6 +717,7 @@ fn scan_markdown_block_line(
     spans: &mut Vec<HighlightSpan>,
     checkboxes: &mut Vec<CheckboxToken>,
     truncated: &mut bool,
+    parens: &mut ParenIndex,
 ) {
     let s = line.content;
     let indent_bytes = s.len().saturating_sub(trimmed.len());
@@ -712,13 +733,21 @@ fn scan_markdown_block_line(
                 spans,
                 0,
                 truncated,
+                parens,
             );
         }
         return;
     }
 
     if trimmed.starts_with("- ") || trimmed.starts_with("+ ") || trimmed.starts_with("* ") {
-        *truncated |= scan_markdown_list_line(line, trimmed, trimmed_u16_start, spans, checkboxes);
+        *truncated |= scan_markdown_list_line(
+            line,
+            trimmed,
+            trimmed_u16_start,
+            spans,
+            checkboxes,
+            parens,
+        );
         return;
     }
 
@@ -737,11 +766,12 @@ fn scan_markdown_block_line(
             spans,
             0,
             truncated,
+            parens,
         );
         return;
     }
 
-    scan_inline_range(s, line.utf16_start, spans, 0, truncated);
+    scan_inline_range(s, line.utf16_start, spans, 0, truncated, parens);
 }
 
 /// Scan lines for Markdown headings (F4 fold tree), rules, blockquotes, fenced code,
@@ -755,6 +785,7 @@ pub fn scan_markdown(
     let mut truncated = false;
     let mut active_fence: Option<(u8, usize)> = None;
     let mut truncated_boundary: Option<(u32, u8)> = None;
+    let mut parens = ParenIndex::new();
 
     for line in lines {
         let s = line.content;
@@ -799,11 +830,19 @@ pub fn scan_markdown(
                 &mut headings,
                 &mut spans,
                 &mut truncated_boundary,
+                &mut parens,
             );
             continue;
         }
 
-        scan_markdown_block_line(line, trimmed, &mut spans, &mut checkboxes, &mut truncated);
+        scan_markdown_block_line(
+            line,
+            trimmed,
+            &mut spans,
+            &mut checkboxes,
+            &mut truncated,
+            &mut parens,
+        );
     }
 
     build_heading_tree(&mut headings, lines, &checkboxes, truncated_boundary);

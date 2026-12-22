@@ -131,14 +131,42 @@ jobs:
           IPHONE_UDID: ${{ steps.sims.outputs.iphone_udid }}
         run: |
           set -eu
+          xcrun simctl shutdown all || true
+          xcrun simctl boot "$IPHONE_UDID" || true
+          xcrun simctl bootstatus "$IPHONE_UDID" -b
           xcodebuild test \
             -project scratchbuf.xcodeproj \
             -scheme ScratchbufApp \
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${IPHONE_UDID}" \
+            -parallel-testing-enabled NO \
+            -destination-timeout 180 \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 \
+            -maximum-test-execution-time-allowance 120 \
             -resultBundlePath "${RUNNER_TEMP}/ScratchbufTests-iPhone.xcresult" \
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO
+
+      - name: Upload test xcresult on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scratchbuf-tests-iphone-xcresult
+          path: ${{ runner.temp }}/ScratchbufTests-iPhone.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Shutdown iOS Simulator
+        if: always()
+        shell: sh
+        env:
+          IPHONE_UDID: ${{ steps.sims.outputs.iphone_udid }}
+        run: |
+          set -eu
+          if [ -n "$IPHONE_UDID" ]; then
+            xcrun simctl shutdown "$IPHONE_UDID" || true
+          fi
 
       - name: Build Universal targets for iPad Simulator
         shell: sh

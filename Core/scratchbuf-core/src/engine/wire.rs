@@ -121,160 +121,24 @@ fn push_u32(buf: &mut Vec<u8>, v: u32) {
 }
 
 #[inline]
-fn intern_str(pool: &mut Vec<u8>, s: &str) -> (u32, u32) {
+const fn reserve_str(pool_off: &mut u32, s: &str) -> (u32, u32) {
     if s.is_empty() {
         return (0, 0);
     }
-    let off = pool.len() as u32;
-    pool.extend_from_slice(s.as_bytes());
-    (off, s.len() as u32)
+    let off = *pool_off;
+    let len = s.len() as u32;
+    *pool_off += len;
+    (off, len)
 }
 
-fn pack_headings(
-    headings: &[OrgHeading],
-    child_lines: &mut Vec<u32>,
-    string_pool: &mut Vec<u8>,
-) -> Vec<WireHeading> {
-    headings
-        .iter()
-        .map(|h| {
-            let ch_off = child_lines.len() as u32;
-            child_lines.extend_from_slice(&h.direct_children_lines);
-            let (fo, fl) = intern_str(string_pool, &h.heading_fingerprint);
-            let level_and_flags = u32::from(h.level)
-                | if h.kind == HeadingKind::Markdown {
-                    HEADING_FLAG_IS_MARKDOWN
-                } else {
-                    0
-                };
-            let boxes_packed = u32::from(h.done_boxes) | (u32::from(h.total_boxes) << 16);
-            WireHeading {
-                line: h.line,
-                level_and_flags,
-                line_utf16_start: h.line_utf16_start,
-                line_utf16_len: h.line_utf16_len,
-                gutter_utf16_len: h.gutter_utf16_len,
-                title_utf16_start: h.title_utf16_start,
-                subtree_end_line: h.subtree_end_line,
-                subtree_utf16_start: h.subtree_utf16_start,
-                subtree_utf16_len: h.subtree_utf16_len,
-                children_off: ch_off,
-                children_len: h.direct_children_lines.len() as u32,
-                boxes_packed,
-                fingerprint_off: fo,
-                fingerprint_len: fl,
-            }
-        })
-        .collect()
+#[inline]
+fn write_u32_at(dst: &mut [u8], slot: usize, val: u32) {
+    let off = slot * 4;
+    dst[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
-/// Encode `AnalyzeResponse` into a flat packed little-endian binary buffer.
-pub fn encode(resp: &AnalyzeResponse) -> Vec<u8> {
-    let mut string_pool: Vec<u8> = Vec::new();
-    let mut child_lines: Vec<u32> = Vec::new();
-
-    let mut header_flags = if resp.truncated { HEADER_FLAG_TRUNCATED } else { 0 };
-    let (err_code_off, err_code_len, err_msg_off, err_msg_len) =
-        if let Some(ref err) = resp.error {
-            header_flags |= HEADER_FLAG_HAS_ERROR;
-            let (co, cl) = intern_str(&mut string_pool, &err.code);
-            let (mo, ml) = intern_str(&mut string_pool, &err.message);
-            (co, cl, mo, ml)
-        } else {
-            (0, 0, 0, 0)
-        };
-
-    let wire_ghosts: Vec<WireGhost> = resp
-        .ghosts
-        .iter()
-        .map(|g| {
-            let (ro, rl) = intern_str(&mut string_pool, &g.formatted_result);
-            WireGhost {
-                line: g.line,
-                utf16_offset: g.utf16_offset,
-                utf16_replace_len: g.utf16_replace_len,
-                result_off: ro,
-                result_len: rl,
-                flags: u32::from(g.is_approximate) * GHOST_FLAG_APPROXIMATE,
-            }
-        })
-        .collect();
-
-    let wire_spans: Vec<WireSpan> = resp
-        .spans
-        .iter()
-        .map(|s| {
-            let (uo, ul) = s
-                .target_url
-                .as_deref()
-                .map_or((0, 0), |u| intern_str(&mut string_pool, u));
-            WireSpan {
-                utf16_start: s.utf16_start,
-                utf16_len: s.utf16_len,
-                kind: u32::from(s.kind as u8),
-                url_off: uo,
-                url_len: ul,
-            }
-        })
-        .collect();
-
-    let wire_headings = pack_headings(&resp.headings, &mut child_lines, &mut string_pool);
-    let wire_checkboxes: Vec<WireCheckbox> = resp
-        .checkboxes
-        .iter()
-        .map(|c| WireCheckbox {
-            line: c.line,
-            utf16_start: c.utf16_start,
-            utf16_len: c.utf16_len,
-            source_and_flags: u32::from(c.source as u8)
-                | if c.checked { CHECKBOX_FLAG_CHECKED } else { 0 },
-        })
-        .collect();
-
-    let total_bytes = HEADER_BYTES
-        + wire_ghosts.len() * GHOST_BYTES
-        + wire_spans.len() * SPAN_BYTES
-        + wire_headings.len() * HEADING_BYTES
-        + wire_checkboxes.len() * CHECKBOX_BYTES
-        + child_lines.len() * 4
-        + string_pool.len();
-    let mut out = Vec::with_capacity(total_bytes);
-
-    let header = WireHeader {
-        magic: WIRE_MAGIC,
-        version: WIRE_VERSION,
-        flags: header_flags,
-        error_code_off: err_code_off,
-        error_code_len: err_code_len,
-        error_msg_off: err_msg_off,
-        error_msg_len: err_msg_len,
-        stats_lines: resp.stats.lines,
-        stats_words: resp.stats.words,
-        stats_chars: resp.stats.chars,
-        stats_utf16_len: resp.stats.utf16_len,
-        ghost_count: wire_ghosts.len() as u32,
-        span_count: wire_spans.len() as u32,
-        heading_count: wire_headings.len() as u32,
-        checkbox_count: wire_checkboxes.len() as u32,
-        child_lines_count: child_lines.len() as u32,
-        string_pool_len: string_pool.len() as u32,
-    };
-
-    write_header(&mut out, &header);
-    write_records(
-        &mut out,
-        &wire_ghosts,
-        &wire_spans,
-        &wire_headings,
-        &wire_checkboxes,
-        &child_lines,
-        &string_pool,
-    );
-    out
-}
-
-fn write_header(out: &mut Vec<u8>, h: &WireHeader) {
-    for v in [
+fn write_header_into(dst: &mut [u8], h: &WireHeader) {
+    for (slot, v) in [
         h.magic,
         h.version,
         h.flags,
@@ -292,66 +156,196 @@ fn write_header(out: &mut Vec<u8>, h: &WireHeader) {
         h.checkbox_count,
         h.child_lines_count,
         h.string_pool_len,
-    ] {
-        push_u32(out, v);
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write_u32_at(dst, slot, v);
     }
 }
 
-fn write_records(
-    out: &mut Vec<u8>,
-    ghosts: &[WireGhost],
-    spans: &[WireSpan],
-    headings: &[WireHeading],
-    checkboxes: &[WireCheckbox],
-    child_lines: &[u32],
-    string_pool: &[u8],
-) {
+fn write_ghosts(out: &mut Vec<u8>, ghosts: &[MathGhost], pool_off: &mut u32) {
     for g in ghosts {
-        for v in [
-            g.line,
-            g.utf16_offset,
-            g.utf16_replace_len,
-            g.result_off,
-            g.result_len,
-            g.flags,
-        ] {
-            push_u32(out, v);
-        }
+        let (ro, rl) = reserve_str(pool_off, &g.formatted_result);
+        let flags = u32::from(g.is_approximate) * GHOST_FLAG_APPROXIMATE;
+        let mut rec = [0u8; GHOST_BYTES];
+        write_u32_at(&mut rec, 0, g.line);
+        write_u32_at(&mut rec, 1, g.utf16_offset);
+        write_u32_at(&mut rec, 2, g.utf16_replace_len);
+        write_u32_at(&mut rec, 3, ro);
+        write_u32_at(&mut rec, 4, rl);
+        write_u32_at(&mut rec, 5, flags);
+        out.extend_from_slice(&rec);
     }
+}
+
+fn write_spans(out: &mut Vec<u8>, spans: &[HighlightSpan], pool_off: &mut u32) {
     for s in spans {
-        for v in [s.utf16_start, s.utf16_len, s.kind, s.url_off, s.url_len] {
-            push_u32(out, v);
-        }
+        let (uo, ul) = s
+            .target_url
+            .as_deref()
+            .map_or((0, 0), |u| reserve_str(pool_off, u));
+        let mut rec = [0u8; SPAN_BYTES];
+        write_u32_at(&mut rec, 0, s.utf16_start);
+        write_u32_at(&mut rec, 1, s.utf16_len);
+        write_u32_at(&mut rec, 2, u32::from(s.kind as u8));
+        write_u32_at(&mut rec, 3, uo);
+        write_u32_at(&mut rec, 4, ul);
+        out.extend_from_slice(&rec);
     }
+}
+
+fn write_headings(out: &mut Vec<u8>, headings: &[OrgHeading], pool_off: &mut u32) -> u32 {
+    let mut children_off = 0u32;
     for h in headings {
-        for v in [
-            h.line,
-            h.level_and_flags,
-            h.line_utf16_start,
-            h.line_utf16_len,
-            h.gutter_utf16_len,
-            h.title_utf16_start,
-            h.subtree_end_line,
-            h.subtree_utf16_start,
-            h.subtree_utf16_len,
-            h.children_off,
-            h.children_len,
-            h.boxes_packed,
-            h.fingerprint_off,
-            h.fingerprint_len,
-        ] {
-            push_u32(out, v);
-        }
+        let ch_len = h.direct_children_lines.len() as u32;
+        let (fo, fl) = reserve_str(pool_off, &h.heading_fingerprint);
+        let level_and_flags = u32::from(h.level)
+            | if h.kind == HeadingKind::Markdown {
+                HEADING_FLAG_IS_MARKDOWN
+            } else {
+                0
+            };
+        let boxes_packed = u32::from(h.done_boxes) | (u32::from(h.total_boxes) << 16);
+        let mut rec = [0u8; HEADING_BYTES];
+        write_u32_at(&mut rec, 0, h.line);
+        write_u32_at(&mut rec, 1, level_and_flags);
+        write_u32_at(&mut rec, 2, h.line_utf16_start);
+        write_u32_at(&mut rec, 3, h.line_utf16_len);
+        write_u32_at(&mut rec, 4, h.gutter_utf16_len);
+        write_u32_at(&mut rec, 5, h.title_utf16_start);
+        write_u32_at(&mut rec, 6, h.subtree_end_line);
+        write_u32_at(&mut rec, 7, h.subtree_utf16_start);
+        write_u32_at(&mut rec, 8, h.subtree_utf16_len);
+        write_u32_at(&mut rec, 9, children_off);
+        write_u32_at(&mut rec, 10, ch_len);
+        write_u32_at(&mut rec, 11, boxes_packed);
+        write_u32_at(&mut rec, 12, fo);
+        write_u32_at(&mut rec, 13, fl);
+        out.extend_from_slice(&rec);
+        children_off += ch_len;
     }
+    children_off
+}
+
+fn write_checkboxes(out: &mut Vec<u8>, checkboxes: &[CheckboxToken]) {
     for c in checkboxes {
-        for v in [c.line, c.utf16_start, c.utf16_len, c.source_and_flags] {
-            push_u32(out, v);
+        let source_and_flags = u32::from(c.source as u8)
+            | if c.checked { CHECKBOX_FLAG_CHECKED } else { 0 };
+        let mut rec = [0u8; CHECKBOX_BYTES];
+        write_u32_at(&mut rec, 0, c.line);
+        write_u32_at(&mut rec, 1, c.utf16_start);
+        write_u32_at(&mut rec, 2, c.utf16_len);
+        write_u32_at(&mut rec, 3, source_and_flags);
+        out.extend_from_slice(&rec);
+    }
+}
+
+/// Encode `AnalyzeResponse` into a flat packed little-endian binary buffer.
+pub fn encode(resp: &AnalyzeResponse) -> Vec<u8> {
+    let child_lines_count: usize = resp
+        .headings
+        .iter()
+        .map(|h| h.direct_children_lines.len())
+        .sum();
+    let err_pool_bytes = resp
+        .error
+        .as_ref()
+        .map_or(0, |e| e.code.len() + e.message.len());
+    let ghost_pool_bytes: usize = resp.ghosts.iter().map(|g| g.formatted_result.len()).sum();
+    let span_url_bytes: usize = resp
+        .spans
+        .iter()
+        .map(|s| s.target_url.as_deref().map_or(0, str::len))
+        .sum();
+    let heading_fp_bytes: usize = resp
+        .headings
+        .iter()
+        .map(|h| h.heading_fingerprint.len())
+        .sum();
+    let pool_bytes = err_pool_bytes + ghost_pool_bytes + span_url_bytes + heading_fp_bytes;
+
+    let total_bytes = HEADER_BYTES
+        + resp.ghosts.len() * GHOST_BYTES
+        + resp.spans.len() * SPAN_BYTES
+        + resp.headings.len() * HEADING_BYTES
+        + resp.checkboxes.len() * CHECKBOX_BYTES
+        + child_lines_count * 4
+        + pool_bytes;
+
+    let mut out = Vec::new();
+    out.reserve_exact(total_bytes);
+    out.resize(HEADER_BYTES, 0);
+
+    let mut pool_off = 0u32;
+    let mut header_flags = if resp.truncated {
+        HEADER_FLAG_TRUNCATED
+    } else {
+        0
+    };
+    let (err_code_off, err_code_len, err_msg_off, err_msg_len) =
+        if let Some(ref err) = resp.error {
+            header_flags |= HEADER_FLAG_HAS_ERROR;
+            let (co, cl) = reserve_str(&mut pool_off, &err.code);
+            let (mo, ml) = reserve_str(&mut pool_off, &err.message);
+            (co, cl, mo, ml)
+        } else {
+            (0, 0, 0, 0)
+        };
+
+    write_ghosts(&mut out, &resp.ghosts, &mut pool_off);
+    write_spans(&mut out, &resp.spans, &mut pool_off);
+    let written_children = write_headings(&mut out, &resp.headings, &mut pool_off);
+    write_checkboxes(&mut out, &resp.checkboxes);
+
+    if child_lines_count > 0 {
+        for h in &resp.headings {
+            for &child_line in &h.direct_children_lines {
+                push_u32(&mut out, child_line);
+            }
         }
     }
-    for &line in child_lines {
-        push_u32(out, line);
+
+    if let Some(ref err) = resp.error {
+        out.extend_from_slice(err.code.as_bytes());
+        out.extend_from_slice(err.message.as_bytes());
     }
-    out.extend_from_slice(string_pool);
+    for g in &resp.ghosts {
+        out.extend_from_slice(g.formatted_result.as_bytes());
+    }
+    if span_url_bytes > 0 {
+        for s in &resp.spans {
+            if let Some(url) = s.target_url.as_deref() {
+                out.extend_from_slice(url.as_bytes());
+            }
+        }
+    }
+    for h in &resp.headings {
+        out.extend_from_slice(h.heading_fingerprint.as_bytes());
+    }
+
+    let header = WireHeader {
+        magic: WIRE_MAGIC,
+        version: WIRE_VERSION,
+        flags: header_flags,
+        error_code_off: err_code_off,
+        error_code_len: err_code_len,
+        error_msg_off: err_msg_off,
+        error_msg_len: err_msg_len,
+        stats_lines: resp.stats.lines,
+        stats_words: resp.stats.words,
+        stats_chars: resp.stats.chars,
+        stats_utf16_len: resp.stats.utf16_len,
+        ghost_count: resp.ghosts.len() as u32,
+        span_count: resp.spans.len() as u32,
+        heading_count: resp.headings.len() as u32,
+        checkbox_count: resp.checkboxes.len() as u32,
+        child_lines_count: written_children,
+        string_pool_len: pool_off,
+    };
+    write_header_into(&mut out[..HEADER_BYTES], &header);
+    debug_assert_eq!(out.len(), total_bytes);
+    out
 }
 
 struct Cursor<'a> {

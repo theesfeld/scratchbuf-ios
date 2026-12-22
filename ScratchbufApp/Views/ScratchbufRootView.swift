@@ -1085,6 +1085,8 @@ private struct TopChromeBar: View {
                         Text(verbatim: ScratchbufBranding.appDisplayName)
                             .font(.system(.subheadline, design: .monospaced, weight: .semibold))
                             .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                         Image(systemName: "chevron.down")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(palette.fgSecondary)
@@ -1118,7 +1120,8 @@ private struct TopChromeBar: View {
                         Image(systemName: store.isAnyHeadingExpanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(palette.fgPrimary)
-                            .frame(width: 44, height: 44)
+                            .padding(10)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Capsule())
                     }
                     .scratchbufGlassSurface(palette: palette)
@@ -1129,6 +1132,7 @@ private struct TopChromeBar: View {
         .padding(.horizontal, 16)
         .padding(.top, 6)
         .padding(.bottom, 4)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }
 }
 
@@ -1163,16 +1167,9 @@ private struct ToastBannerView: View {
     let palette: ScratchbufPalette
     let reduceMotion: Bool
 
-    @State private var retainedVoiceOverErrorToast: ScratchbufToastMessage?
-    @State private var voiceOverDismissTask: Task<Void, Never>?
-
-    private var displayedToast: ScratchbufToastMessage? {
-        store.toast ?? retainedVoiceOverErrorToast
-    }
-
     var body: some View {
         Group {
-            if let toast = displayedToast {
+            if let toast = store.toast {
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 8) {
                         Text(verbatim: toast.text)
@@ -1187,7 +1184,7 @@ private struct ToastBannerView: View {
                         if toast.canUndo {
                             Button {
                                 haptics.subtleTap()
-                                dismissAllToasts()
+                                store.dismissToast()
                                 store.undoLastClear(preferences: preferences)
                             } label: {
                                 Text("Undo")
@@ -1201,12 +1198,12 @@ private struct ToastBannerView: View {
                             .padding(.trailing, 4)
                         } else {
                             Button {
-                                dismissAllToasts()
+                                store.dismissToast()
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(palette.fgSecondary)
-                                    .frame(width: 36, height: 44)
+                                    .frame(minWidth: 44, minHeight: 44)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -1214,46 +1211,16 @@ private struct ToastBannerView: View {
                             .accessibilityLabel("Dismiss notification")
                         }
                     }
-                    .scratchbufGlassSurface(palette: palette, cornerRadius: 20, interactive: true)
+                    .scratchbufGlassSurface(palette: palette, cornerRadius: 20, interactive: false)
                     .padding(.horizontal, 20)
                     .accessibilityAction(named: "Dismiss") {
-                        dismissAllToasts()
+                        store.dismissToast()
                     }
                 }
                 .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(reduceMotion ? .easeInOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.86), value: displayedToast?.id)
-        .onChange(of: store.toast) { _, newToast in
-            voiceOverDismissTask?.cancel()
-            guard let newToast else { return }
-            #if canImport(UIKit)
-            let extendForVoiceOver = newToast.isError && UIAccessibility.isVoiceOverRunning
-            #else
-            let extendForVoiceOver = false
-            #endif
-            if extendForVoiceOver {
-                retainedVoiceOverErrorToast = newToast
-                voiceOverDismissTask = Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(9))
-                    guard !Task.isCancelled else { return }
-                    if retainedVoiceOverErrorToast?.id == newToast.id {
-                        retainedVoiceOverErrorToast = nil
-                    }
-                }
-            } else {
-                retainedVoiceOverErrorToast = nil
-            }
-        }
-        .onDisappear {
-            voiceOverDismissTask?.cancel()
-        }
-    }
-
-    private func dismissAllToasts() {
-        voiceOverDismissTask?.cancel()
-        retainedVoiceOverErrorToast = nil
-        store.dismissToast()
+        .animation(reduceMotion ? .easeInOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.86), value: store.toast?.id)
     }
 }
 
@@ -1266,6 +1233,7 @@ private struct HeadingJumperSheet: View {
     let palette: ScratchbufPalette
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var query = ""
 
     private struct HeadingRowItem: Identifiable {
@@ -1312,46 +1280,86 @@ private struct HeadingJumperSheet: View {
                     }
                 } else {
                     List(rows) { row in
+                        let isFolded = store.foldVisibility(for: row.heading) != .expanded
                         Button {
                             jump(to: row.heading)
                         } label: {
-                            HStack(spacing: 8) {
-                                Text(verbatim: headingBadge(for: row.heading))
-                                    .font(.system(.caption2, design: .monospaced, weight: .bold))
-                                    .foregroundStyle(palette.fgSyntaxDim)
-                                    .frame(minWidth: 22, alignment: .leading)
+                            Group {
+                                if dynamicTypeSize.isAccessibilitySize {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 8) {
+                                            Text(verbatim: headingBadge(for: row.heading))
+                                                .font(.system(.caption2, design: .monospaced, weight: .bold))
+                                                .foregroundStyle(palette.fgSyntaxDim)
 
-                                Text(verbatim: row.title)
-                                    .font(.system(.subheadline, design: .monospaced, weight: row.heading.level == 1 ? .semibold : .regular))
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
+                                            if row.heading.totalBoxes > 0 {
+                                                Text(verbatim: "[\(row.heading.doneBoxes)/\(row.heading.totalBoxes)]")
+                                                    .font(.system(.caption2, design: .monospaced))
+                                                    .foregroundStyle(palette.checkboxDone)
+                                            }
 
-                                Spacer(minLength: 8)
+                                            if isFolded {
+                                                Image(systemName: "chevron.right.circle")
+                                                    .font(.caption)
+                                                    .foregroundStyle(palette.fgSecondary)
+                                            }
 
-                                if row.heading.totalBoxes > 0 {
-                                    Text(verbatim: "[\(row.heading.doneBoxes)/\(row.heading.totalBoxes)]")
-                                        .font(.system(.caption2, design: .monospaced))
-                                        .foregroundStyle(palette.checkboxDone)
+                                            Spacer(minLength: 4)
+
+                                            Text(verbatim: "L\(row.heading.line + 1)")
+                                                .font(.caption2)
+                                                .monospacedDigit()
+                                                .foregroundStyle(palette.fgSecondary)
+                                        }
+
+                                        Text(verbatim: row.title)
+                                            .font(.system(.subheadline, design: .monospaced, weight: row.heading.level == 1 ? .semibold : .regular))
+                                            .foregroundStyle(palette.fgPrimary)
+                                            .lineLimit(3)
+                                            .multilineTextAlignment(.leading)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .padding(.leading, CGFloat(min(max(0, row.heading.level - 1), 3) * 8))
+                                } else {
+                                    HStack(spacing: 8) {
+                                        Text(verbatim: headingBadge(for: row.heading))
+                                            .font(.system(.caption2, design: .monospaced, weight: .bold))
+                                            .foregroundStyle(palette.fgSyntaxDim)
+                                            .frame(minWidth: 22, alignment: .leading)
+
+                                        Text(verbatim: row.title)
+                                            .font(.system(.subheadline, design: .monospaced, weight: row.heading.level == 1 ? .semibold : .regular))
+                                            .foregroundStyle(palette.fgPrimary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+
+                                        Spacer(minLength: 8)
+
+                                        if row.heading.totalBoxes > 0 {
+                                            Text(verbatim: "[\(row.heading.doneBoxes)/\(row.heading.totalBoxes)]")
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .foregroundStyle(palette.checkboxDone)
+                                        }
+
+                                        if isFolded {
+                                            Image(systemName: "chevron.right.circle")
+                                                .font(.caption)
+                                                .foregroundStyle(palette.fgSecondary)
+                                        }
+
+                                        Text(verbatim: "L\(row.heading.line + 1)")
+                                            .font(.caption2)
+                                            .monospacedDigit()
+                                            .foregroundStyle(palette.fgSecondary)
+                                    }
+                                    .padding(.leading, CGFloat(min(max(0, row.heading.level - 1), 5) * 14))
                                 }
-
-                                if store.foldVisibility(for: row.heading) != .expanded {
-                                    Image(systemName: "chevron.right.circle")
-                                        .font(.caption)
-                                        .foregroundStyle(palette.fgSecondary)
-                                        .accessibilityLabel("Collapsed")
-                                }
-
-                                Text(verbatim: "L\(row.heading.line + 1)")
-                                    .font(.caption2)
-                                    .monospacedDigit()
-                                    .foregroundStyle(palette.fgSecondary)
                             }
-                            .padding(.leading, CGFloat(min(max(0, row.heading.level - 1), 5) * 14))
                             .padding(.vertical, 3)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(rowAccessibilityLabel(for: row, isFolded: isFolded))
                         .listRowBackground(palette.bgElevated)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             if preferences.blockSectionActionsEnabled {
@@ -1362,7 +1370,7 @@ private struct HeadingJumperSheet: View {
                                 } label: {
                                     Label("Archive", systemImage: "archivebox")
                                 }
-                                .tint(palette.accent)
+                                .tint(palette.isDark ? Color(red: 29.0 / 255.0, green: 78.0 / 255.0, blue: 216.0 / 255.0) : palette.accent)
                             }
                         }
                     }
@@ -1374,12 +1382,27 @@ private struct HeadingJumperSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "Filter headings")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                         .fontWeight(.semibold)
                 }
             }
         }
+    }
+
+    private func rowAccessibilityLabel(for row: HeadingRowItem, isFolded: Bool) -> String {
+        var parts = [
+            "Heading level \(row.heading.level)",
+            row.title,
+            "line \(row.heading.line + 1)"
+        ]
+        if row.heading.totalBoxes > 0 {
+            parts.append("\(row.heading.doneBoxes) of \(row.heading.totalBoxes) tasks complete")
+        }
+        if isFolded {
+            parts.append("collapsed")
+        }
+        return parts.joined(separator: ", ")
     }
 
     private func headingBadge(for heading: ScratchbufOrgHeadingDTO) -> String {

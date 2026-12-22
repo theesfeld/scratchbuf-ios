@@ -441,33 +441,31 @@ public struct ScratchbufDocumentIO: Sendable {
     /// (`scratchbuf-{incoming,photo,scan}-*`) off `@MainActor` on app launch.
     public func sweepStaleTemporaryFilesOnLaunch(
         documentsDirectory: URL? = nil,
-        temporaryDirectory: URL? = nil
+        temporaryDirectory: URL? = nil,
+        includeQuickLookCache: Bool = true
     ) {
         let io = self
         Task(priority: .utility) {
             await io.sweepStaleTemporaryFilesOnLaunchAsync(
                 documentsDirectory: documentsDirectory,
-                temporaryDirectory: temporaryDirectory
+                temporaryDirectory: temporaryDirectory,
+                includeQuickLookCache: includeQuickLookCache
             )
         }
     }
 
     public func sweepStaleTemporaryFilesOnLaunchAsync(
         documentsDirectory: URL? = nil,
-        temporaryDirectory: URL? = nil
+        temporaryDirectory: URL? = nil,
+        includeQuickLookCache: Bool = true
     ) async {
+        // 1. Caches/ql-preview/ — serialize on externalActor alongside attachment staging & deletion
+        if includeQuickLookCache {
+            await clearQuickLookStagingCacheAsync()
+        }
+
         await localActor.perform {
             let fm = FileManager.default
-
-            // 1. Caches/ql-preview/
-            if let qlItems = try? fm.contentsOfDirectory(
-                at: self.quickLookStagingDirectory,
-                includingPropertiesForKeys: nil
-            ) {
-                for item in qlItems {
-                    try? fm.removeItem(at: item)
-                }
-            }
 
             // 2. Documents/Inbox/
             let docsDir = documentsDirectory
@@ -975,21 +973,17 @@ public struct ScratchbufDocumentIO: Sendable {
         }
     }
 
+    public func clearQuickLookStagingCacheAsync() async {
+        await externalActor.perform {
+            guard !Task.isCancelled else { return }
+            self.clearQuickLookStagingCacheSync()
+        }
+    }
+
     public func clearQuickLookStagingCache() {
         let io = self
         Task(priority: .utility) {
-            await io.localActor.perform {
-                let fm = FileManager.default
-                guard let items = try? fm.contentsOfDirectory(
-                    at: io.quickLookStagingDirectory,
-                    includingPropertiesForKeys: nil
-                ) else {
-                    return
-                }
-                for item in items {
-                    try? fm.removeItem(at: item)
-                }
-            }
+            await io.clearQuickLookStagingCacheAsync()
         }
     }
 
@@ -1264,6 +1258,19 @@ public struct ScratchbufDocumentIO: Sendable {
         }
         try atomicCopyLocal(from: localURL, to: stagedURL)
         return stagedURL
+    }
+
+    private func clearQuickLookStagingCacheSync() {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: quickLookStagingDirectory,
+            includingPropertiesForKeys: nil
+        ) else {
+            return
+        }
+        for item in items {
+            try? fm.removeItem(at: item)
+        }
     }
 
     private func deleteAttachmentSync(

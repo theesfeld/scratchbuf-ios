@@ -708,16 +708,21 @@ pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
     (y as i32, m as u32, d as u32)
 }
 
+/// Return `true` when `input` matches the syntactic `DDDD-DD-DD` shape of an ISO 8601 date,
+/// regardless of whether the calendar date is valid (e.g. `2026-02-29`).
+pub fn is_syntactic_iso_date(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
 /// Strictly parse an ISO 8601 civil date `YYYY-MM-DD`.
 pub fn parse_iso_date(input: &str) -> Option<i64> {
-    let bytes = input.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    if !bytes[0..4].iter().all(u8::is_ascii_digit)
-        || !bytes[5..7].iter().all(u8::is_ascii_digit)
-        || !bytes[8..10].iter().all(u8::is_ascii_digit)
-    {
+    if !is_syntactic_iso_date(input) {
         return None;
     }
     let year: i32 = input[0..4].parse().ok()?;

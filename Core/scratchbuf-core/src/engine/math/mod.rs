@@ -386,14 +386,19 @@ fn resolve_committed_with_dim(rhs: &str, mut committed: MathVal, lhs: CommittedL
     committed
 }
 
+#[inline]
+const fn is_line_item_tail_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' | b'k' | b'K' | b'M' | b'.' | b',' | b';'
+    )
+}
+
 /// Extract a standalone trailing line-item number from a list-prefix-stripped non-URL line.
 fn extract_line_item_number(stripped: &str) -> Option<(f64, Option<Currency>)> {
     let trimmed_end = stripped.trim_end();
     let last_b = *trimmed_end.as_bytes().last()?;
-    if !matches!(
-        last_b,
-        b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' | b'k' | b'K' | b'M' | b'.' | b',' | b';'
-    ) {
+    if !is_line_item_tail_byte(last_b) {
         return None;
     }
     let last_tok = trimmed_end.split_whitespace().next_back()?;
@@ -601,6 +606,11 @@ impl<'a> EvalState<'a> {
             return None;
         }
 
+        if let Some((_, val)) =
+            eval_date_expr(rhs, &self.vars, self.last_result, self.has_date_var)
+        {
+            return Some(val);
+        }
         if let Some(eval) = eval_arithmetic(rhs, &self.vars, self.last_result, &mut self.tok_buf) {
             return Some(eval.val);
         }
@@ -614,11 +624,6 @@ impl<'a> EvalState<'a> {
             })
         {
             return Some(MathVal::Duration(secs, has_days));
-        }
-        if let Some((_, val)) =
-            eval_date_expr(rhs, &self.vars, self.last_result, self.has_date_var)
-        {
-            return Some(val);
         }
         if let Some(days) = parse_iso_date(rhs) {
             return Some(MathVal::Date(days));
@@ -948,15 +953,26 @@ pub fn evaluate_lines(
             state.agg.reset();
             continue;
         }
-        if contains_url_scheme(raw) {
-            continue;
-        }
 
-        let trimmed_end = raw.trim_end_matches([' ', '\t']);
-        if let Some(lhs) = trimmed_end.strip_suffix('=') {
-            state.eval_trailing_eq_line(line, trimmed_end, lhs);
-        } else {
-            state.eval_non_trailing_eq_line(line);
+        if trimmed.as_bytes().contains(&b'=') {
+            if contains_url_scheme(raw) {
+                continue;
+            }
+            let trimmed_end = raw.trim_end_matches([' ', '\t']);
+            if let Some(lhs) = trimmed_end.strip_suffix('=') {
+                state.eval_trailing_eq_line(line, trimmed_end, lhs);
+            } else {
+                state.eval_non_trailing_eq_line(line);
+            }
+        } else if let Some(&last_b) = trimmed.as_bytes().last()
+            && is_line_item_tail_byte(last_b)
+        {
+            let (stripped_raw, _) = strip_list_prefix(raw, mode);
+            if let Some((v, c)) = extract_line_item_number(stripped_raw)
+                && !contains_url_scheme(raw)
+            {
+                state.agg.push(v, c);
+            }
         }
     }
 

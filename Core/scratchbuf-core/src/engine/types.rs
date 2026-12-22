@@ -283,17 +283,17 @@ pub struct LineSlice<'a> {
     pub full_utf16_len: u32,
 }
 
-/// Count UTF-16 code units in a UTF-8 slice (O(1) fast path for ASCII).
+/// Count UTF-16 code units in a UTF-8 slice (O(1) fast path for ASCII, branchless for UTF-8).
 #[inline]
 pub fn utf16_len(s: &str) -> u32 {
     if s.is_ascii() {
         return s.len() as u32;
     }
-    let mut count: u32 = 0;
-    for ch in s.chars() {
-        count = count.saturating_add(ch.len_utf16() as u32);
+    let mut count: usize = 0;
+    for &b in s.as_bytes() {
+        count += usize::from((b & 0xC0) != 0x80) + usize::from(b >= 0xF0);
     }
-    count
+    count.min(u32::MAX as usize) as u32
 }
 
 /// Convert a UTF-8 byte offset within `s` to a UTF-16 code-unit offset.
@@ -323,29 +323,66 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-/// Split `text` into verbatim `LineSlice`s bounded by `MAX_LINES`.
-pub fn split_lines_verbatim(text: &str) -> (Vec<LineSlice<'_>>, bool) {
-    let mut lines = Vec::new();
+/// Count `(words, chars, utf16_len)` for a single slice using a fast per-slice ASCII path.
+#[inline]
+fn count_slice_stats(s: &str) -> (u32, u32, u32) {
+    if s.is_ascii() {
+        let mut words: u32 = 0;
+        let mut in_word = false;
+        for &b in s.as_bytes() {
+            if b.is_ascii_whitespace() {
+                in_word = false;
+            } else if !in_word {
+                in_word = true;
+                words = words.saturating_add(1);
+            }
+        }
+        let len = s.len() as u32;
+        return (words, len, len);
+    }
+
+    let mut words: u32 = 0;
+    let mut chars: u32 = 0;
+    let mut utf16_total: u32 = 0;
+    let mut in_word = false;
+    for ch in s.chars() {
+        chars = chars.saturating_add(1);
+        utf16_total = utf16_total.saturating_add(ch.len_utf16() as u32);
+        if ch.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            in_word = true;
+            words = words.saturating_add(1);
+        }
+    }
+    (words, chars, utf16_total)
+}
+
+/// Split `text` into verbatim `LineSlice`s bounded by `MAX_LINES` while computing
+/// `BufferStats` (`lines`, `words`, `chars`, `utf16_len`) in a single linear pass.
+pub fn split_lines_and_stats(text: &str) -> (Vec<LineSlice<'_>>, BufferStats, bool) {
+    if text.is_empty() {
+        return (Vec::new(), BufferStats::default(), false);
+    }
+
     let bytes = text.as_bytes();
+    let mut lines = Vec::with_capacity((bytes.len() / 48 + 1).min(MAX_LINES));
     let mut start = 0usize;
     let mut utf16_cursor = 0u32;
     let mut line_idx = 0u32;
     let mut truncated = false;
-
-    if text.is_empty() {
-        return (lines, false);
-    }
+    let mut total_words = 0u32;
+    let mut total_chars = 0u32;
 
     while start <= bytes.len() {
         if lines.len() >= MAX_LINES {
             truncated = true;
             break;
         }
-        let mut pos = start;
-        while pos < bytes.len() && bytes[pos] != b'\n' {
-            pos += 1;
-        }
-        let has_lf = pos < bytes.len();
+        let (pos, has_lf) = match bytes[start..].iter().position(|&b| b == b'\n') {
+            Some(rel) => (start + rel, true),
+            None => (bytes.len(), false),
+        };
         let content_end = if pos > start && bytes[pos - 1] == b'\r' {
             pos - 1
         } else {
@@ -353,10 +390,16 @@ pub fn split_lines_verbatim(text: &str) -> (Vec<LineSlice<'_>>, bool) {
         };
         let next_start = if has_lf { pos + 1 } else { bytes.len() };
         let content = &text[start..content_end];
-        let content_u16 = utf16_len(content);
-        // `\r` and `\n` are ASCII (1 UTF-16 code unit each).
+
+        let (line_words, line_chars, content_u16) = count_slice_stats(content);
+        // `\r` and `\n` are ASCII (1 char, 1 UTF-16 code unit, whitespace).
         let eol_u16 = (next_start - content_end) as u32;
         let full_u16 = content_u16.saturating_add(eol_u16);
+
+        total_words = total_words.saturating_add(line_words);
+        total_chars = total_chars
+            .saturating_add(line_chars)
+            .saturating_add(eol_u16);
 
         lines.push(LineSlice {
             index: line_idx,
@@ -390,6 +433,26 @@ pub fn split_lines_verbatim(text: &str) -> (Vec<LineSlice<'_>>, bool) {
         }
     }
 
+    let mut total_utf16 = utf16_cursor;
+    if truncated && start < bytes.len() {
+        let (rem_words, rem_chars, rem_u16) = count_slice_stats(&text[start..]);
+        total_words = total_words.saturating_add(rem_words);
+        total_chars = total_chars.saturating_add(rem_chars);
+        total_utf16 = total_utf16.saturating_add(rem_u16);
+    }
+
+    let stats = BufferStats {
+        lines: lines.len() as u32,
+        words: total_words,
+        chars: total_chars,
+        utf16_len: total_utf16,
+    };
+    (lines, stats, truncated)
+}
+
+/// Split `text` into verbatim `LineSlice`s bounded by `MAX_LINES`.
+pub fn split_lines_verbatim(text: &str) -> (Vec<LineSlice<'_>>, bool) {
+    let (lines, _, truncated) = split_lines_and_stats(text);
     (lines, truncated)
 }
 

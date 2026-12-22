@@ -143,7 +143,7 @@ public struct ArchivesSheet: View {
                     .accessibilityLabel("Save manual snapshot of *scratch*")
                 }
 
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                         .fontWeight(.semibold)
                 }
@@ -237,7 +237,7 @@ private struct ArchiveDetailView: View {
             copyResetTask?.cancel()
         }
         .toolbar {
-            ToolbarItemGroup(placement: .bottomBar) {
+            ToolbarItem(placement: .bottomBar) {
                 Button {
                     #if canImport(UIKit)
                     UIPasteboard.general.string = resolvedContent
@@ -254,18 +254,21 @@ private struct ArchiveDetailView: View {
                     Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
                 }
                 .disabled(loadedContent == nil)
+            }
 
-                Spacer()
+            ToolbarSpacer(.flexible, placement: .bottomBar)
 
+            ToolbarItem(placement: .bottomBar) {
                 Button {
                     onAppend()
                 } label: {
                     Label("Append", systemImage: "text.append")
                 }
-                .buttonStyle(.bordered)
                 .disabled(loadedContent == nil)
                 .accessibilityLabel("Append snapshot to *scratch*")
+            }
 
+            ToolbarItem(placement: .bottomBar) {
                 Button {
                     onRestore()
                 } label: {
@@ -273,13 +276,15 @@ private struct ArchiveDetailView: View {
                         .fontWeight(.semibold)
                         .foregroundStyle(palette.isDark ? palette.bgCanvas : .white)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
                 .tint(palette.accent)
                 .disabled(loadedContent == nil)
                 .accessibilityLabel("Restore snapshot to *scratch*")
+            }
 
-                Spacer()
+            ToolbarSpacer(.flexible, placement: .bottomBar)
 
+            ToolbarItem(placement: .bottomBar) {
                 Button(role: .destructive) {
                     haptics.subtleTap()
                     showDeleteConfirm = true

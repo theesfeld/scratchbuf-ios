@@ -86,11 +86,11 @@ public struct ArrangeLinesSheet: View {
             .navigationTitle("Arrange Lines")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", role: .cancel) { dismiss() }
                 }
 
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Apply") {
                         applyReorder()
                     }
@@ -108,6 +108,7 @@ public struct ArrangeLinesSheet: View {
                 loadTargetBlock()
             }
         }
+        .interactiveDismissDisabled(hasUserReordered)
     }
 
     private func loadTargetBlock() {

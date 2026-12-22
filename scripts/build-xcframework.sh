@@ -13,8 +13,9 @@ REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)"
 CORE_DIR="$REPO_ROOT/Core/scratchbuf-core"
 OUT_DIR="$REPO_ROOT/Core/ScratchbufCore.xcframework"
 HEADERS_STAGE="$REPO_ROOT/build/xcframework-headers"
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}"
 
-echo "==> Building scratchbuf-core for aarch64-apple-ios & aarch64-apple-ios-sim"
+echo "==> Building scratchbuf-core for aarch64-apple-ios & aarch64-apple-ios-sim (iOS >= ${IPHONEOS_DEPLOYMENT_TARGET})"
 cd "$CORE_DIR"
 cargo build --release --target aarch64-apple-ios
 cargo build --release --target aarch64-apple-ios-sim

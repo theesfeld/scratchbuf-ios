@@ -670,8 +670,8 @@ pub fn eval_arithmetic<'a>(
     last_result: Option<MathVal>,
     tok_buf: &mut Vec<Tok<'a>>,
 ) -> Option<EvalOutput> {
-    // Do not misinterpret a bare ISO civil date (`2026-12-21`) as `2026 - 12 - 21`.
-    if super::units::parse_iso_date(expr.trim()).is_some() {
+    // Do not misinterpret a bare ISO civil date (`2026-12-21` or invalid `2026-02-29`) as subtraction.
+    if super::units::is_syntactic_iso_date(expr.trim()) {
         return None;
     }
     if !tokenize_into(expr, tok_buf) || tok_buf.is_empty() {

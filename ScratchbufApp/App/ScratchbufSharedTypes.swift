@@ -1132,7 +1132,9 @@ public enum ScratchbufIPCStore: Sendable {
             if let base = containerURL {
                 coordinatedDelete(at: fullBufferFileURL(in: base))
             }
-            keychainDelete(account: fullBufferMirrorAccount)
+            if testOverrideContainerURL == nil {
+                keychainDelete(account: fullBufferMirrorAccount)
+            }
         }
     }
 

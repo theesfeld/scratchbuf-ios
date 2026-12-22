@@ -113,11 +113,24 @@ private final class SceneBackgroundTaskBox: @unchecked Sendable {
 private final class PrivacyWindowShield {
     static let shared = PrivacyWindowShield()
 
-    private var shields: [ObjectIdentifier: UIVisualEffectView] = [:]
+    private struct ShieldEntry {
+        let blurView: UIVisualEffectView
+        let emblemLabel: UILabel
+        let titleLabel: UILabel
+    }
+
+    private var shields: [ObjectIdentifier: ShieldEntry] = [:]
 
     private init() {}
 
-    func setVisible(_ visible: Bool, accentColor: UIColor, primaryTextColor: UIColor) {
+    func setVisible(
+        _ visible: Bool,
+        accentColor: UIColor,
+        primaryTextColor: UIColor,
+        isDark: Bool,
+        bgCanvasColor: UIColor,
+        isHighContrast: Bool
+    ) {
         guard visible else {
             removeAll()
             return
@@ -133,42 +146,76 @@ private final class PrivacyWindowShield {
             let key = ObjectIdentifier(window)
             activeIDs.insert(key)
             if let existing = shields[key] {
-                existing.frame = window.bounds
-                if existing.superview !== window {
-                    window.addSubview(existing)
+                existing.blurView.frame = window.bounds
+                applyAppearance(
+                    to: existing,
+                    accentColor: accentColor,
+                    primaryTextColor: primaryTextColor,
+                    isDark: isDark,
+                    bgCanvasColor: bgCanvasColor,
+                    isHighContrast: isHighContrast
+                )
+                if existing.blurView.superview !== window {
+                    window.addSubview(existing.blurView)
                 }
-                window.bringSubviewToFront(existing)
+                window.bringSubviewToFront(existing.blurView)
             } else {
-                let shield = makeShieldView(
+                let entry = makeShieldEntry(
                     frame: window.bounds,
                     accentColor: accentColor,
-                    primaryTextColor: primaryTextColor
+                    primaryTextColor: primaryTextColor,
+                    isDark: isDark,
+                    bgCanvasColor: bgCanvasColor,
+                    isHighContrast: isHighContrast
                 )
-                window.addSubview(shield)
-                window.bringSubviewToFront(shield)
-                shields[key] = shield
+                window.addSubview(entry.blurView)
+                window.bringSubviewToFront(entry.blurView)
+                shields[key] = entry
             }
         }
 
-        for (key, shield) in shields where !activeIDs.contains(key) {
-            shield.removeFromSuperview()
+        for (key, entry) in shields where !activeIDs.contains(key) {
+            entry.blurView.removeFromSuperview()
             shields.removeValue(forKey: key)
         }
     }
 
     func removeAll() {
-        for shield in shields.values {
-            shield.removeFromSuperview()
+        for entry in shields.values {
+            entry.blurView.removeFromSuperview()
         }
         shields.removeAll()
     }
 
-    private func makeShieldView(
+    private func applyAppearance(
+        to entry: ShieldEntry,
+        accentColor: UIColor,
+        primaryTextColor: UIColor,
+        isDark: Bool,
+        bgCanvasColor: UIColor,
+        isHighContrast: Bool
+    ) {
+        entry.blurView.overrideUserInterfaceStyle = isDark ? .dark : .light
+        if UIAccessibility.isReduceTransparencyEnabled || isHighContrast {
+            entry.blurView.effect = nil
+            entry.blurView.backgroundColor = bgCanvasColor
+        } else {
+            entry.blurView.effect = UIBlurEffect(style: .systemUltraThinMaterial)
+            entry.blurView.backgroundColor = .clear
+        }
+        entry.emblemLabel.textColor = accentColor
+        entry.titleLabel.textColor = primaryTextColor
+    }
+
+    private func makeShieldEntry(
         frame: CGRect,
         accentColor: UIColor,
-        primaryTextColor: UIColor
-    ) -> UIVisualEffectView {
-        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+        primaryTextColor: UIColor,
+        isDark: Bool,
+        bgCanvasColor: UIColor,
+        isHighContrast: Bool
+    ) -> ShieldEntry {
+        let blurView = UIVisualEffectView(effect: nil)
         blurView.frame = frame
         blurView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         blurView.isUserInteractionEnabled = true
@@ -178,16 +225,17 @@ private final class PrivacyWindowShield {
 
         let emblemLabel = UILabel()
         emblemLabel.text = ";;"
-        emblemLabel.font = UIFont.monospacedSystemFont(ofSize: 44, weight: .bold)
-        emblemLabel.textColor = accentColor
+        emblemLabel.font = UIFontMetrics(forTextStyle: .largeTitle).scaledFont(
+            for: UIFont.monospacedSystemFont(ofSize: 44, weight: .bold)
+        )
         emblemLabel.textAlignment = .center
         emblemLabel.adjustsFontForContentSizeCategory = true
 
         let titleLabel = UILabel()
         titleLabel.text = "*scratch* Locked"
         titleLabel.font = UIFont.preferredFont(forTextStyle: .title3)
-        titleLabel.textColor = primaryTextColor
         titleLabel.textAlignment = .center
+        titleLabel.numberOfLines = 0
         titleLabel.adjustsFontForContentSizeCategory = true
 
         let stack = UIStackView(arrangedSubviews: [emblemLabel, titleLabel])
@@ -197,12 +245,28 @@ private final class PrivacyWindowShield {
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         blurView.contentView.addSubview(stack)
+        let safeArea = blurView.contentView.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: blurView.contentView.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: blurView.contentView.centerYAnchor),
+            stack.centerXAnchor.constraint(equalTo: safeArea.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: safeArea.centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: safeArea.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: safeArea.trailingAnchor, constant: -24),
         ])
 
-        return blurView
+        let entry = ShieldEntry(
+            blurView: blurView,
+            emblemLabel: emblemLabel,
+            titleLabel: titleLabel
+        )
+        applyAppearance(
+            to: entry,
+            accentColor: accentColor,
+            primaryTextColor: primaryTextColor,
+            isDark: isDark,
+            bgCanvasColor: bgCanvasColor,
+            isHighContrast: isHighContrast
+        )
+        return entry
     }
 }
 #endif
@@ -358,6 +422,7 @@ private struct ScratchbufSceneContainer: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.colorSchemeContrast) private var systemContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ScaledMetric(relativeTo: .largeTitle) private var lockEmblemSize: CGFloat = 44
 
     @State private var hasBootstrapped = false
@@ -464,6 +529,16 @@ private struct ScratchbufSceneContainer: View {
         .onChange(of: shouldShowWindowPrivacyShield, initial: true) { _, showShield in
             syncWindowPrivacyShield(showShield)
         }
+        .onChange(of: palette) { _, _ in
+            if shouldShowWindowPrivacyShield {
+                syncWindowPrivacyShield(true)
+            }
+        }
+        .onChange(of: reduceTransparency) { _, _ in
+            if shouldShowWindowPrivacyShield {
+                syncWindowPrivacyShield(true)
+            }
+        }
         .onChange(of: isUnlocked) { _, _ in
             syncIdleTimer(for: scenePhase)
         }
@@ -554,42 +629,55 @@ private struct ScratchbufSceneContainer: View {
 
     private var privacyLockOverlay: some View {
         ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .ignoresSafeArea()
-
-            VStack(spacing: 16) {
-                Text(";;")
-                    .font(.system(size: lockEmblemSize, weight: .bold, design: .monospaced))
-                    .foregroundStyle(palette.accent)
-                    .accessibilityHidden(true)
-
-                Text(verbatim: "*scratch* Locked")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(palette.fgPrimary)
-
-                if let errorMessage = lockErrorMessage, !errorMessage.isEmpty {
-                    Text(errorMessage)
-                        .font(.footnote)
-                        .foregroundStyle(lockErrorIsFailure ? palette.danger : palette.fgSecondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 28)
+            Group {
+                if reduceTransparency || palette.isHighContrast {
+                    palette.bgCanvas
+                } else {
+                    Rectangle().fill(.ultraThinMaterial)
                 }
-
-                Button {
-                    evaluateBiometricUnlock()
-                } label: {
-                    Label(isAuthenticating ? "Unlocking…" : "Unlock", systemImage: "lock.open.fill")
-                        .font(.headline)
-                        .frame(minWidth: 160, minHeight: 44)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(palette.accent)
-                .buttonBorderShape(.capsule)
-                .disabled(isAuthenticating)
-                .padding(.top, 4)
             }
-            .padding(24)
+            .ignoresSafeArea()
+
+            GeometryReader { proxy in
+                ScrollView {
+                    VStack(spacing: 16) {
+                        Text(";;")
+                            .font(.system(size: lockEmblemSize, weight: .bold, design: .monospaced))
+                            .foregroundStyle(palette.accent)
+                            .accessibilityHidden(true)
+
+                        Text(verbatim: "*scratch* Locked")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .multilineTextAlignment(.center)
+
+                        if let errorMessage = lockErrorMessage, !errorMessage.isEmpty {
+                            Text(errorMessage)
+                                .font(.footnote)
+                                .foregroundStyle(lockErrorIsFailure ? palette.danger : palette.fgSecondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 28)
+                        }
+
+                        Button {
+                            evaluateBiometricUnlock()
+                        } label: {
+                            Label(isAuthenticating ? "Unlocking…" : "Unlock", systemImage: "lock.open.fill")
+                                .font(.headline)
+                                .foregroundStyle(palette.isDark ? palette.bgCanvas : .white)
+                                .frame(minWidth: 160, minHeight: 44)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.accent)
+                        .buttonBorderShape(.capsule)
+                        .disabled(isAuthenticating)
+                        .padding(.top, 4)
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("*scratch* Locked")
@@ -605,8 +693,11 @@ private struct ScratchbufSceneContainer: View {
         #if canImport(UIKit)
         PrivacyWindowShield.shared.setVisible(
             visible,
-            accentColor: UIColor(palette.accent),
-            primaryTextColor: UIColor(palette.fgPrimary)
+            accentColor: palette.uiAccent,
+            primaryTextColor: palette.uiFgPrimary,
+            isDark: palette.isDark,
+            bgCanvasColor: palette.uiBgCanvas,
+            isHighContrast: palette.isHighContrast
         )
         #else
         _ = visible

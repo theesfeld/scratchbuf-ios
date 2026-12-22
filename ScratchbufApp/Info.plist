@@ -40,7 +40,7 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
-	<string>*scratch* uses the camera only when you choose Scan Document to save a PDF attachment.</string>
+	<string>*scratch* uses the camera only when you choose Scan Document to save a PDF attachment or Scan Text to insert text into your scratch buffer.</string>
 	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
 	<string>*scratch* uses Apple's Calendar sheet only when you explicitly choose Add to Calendar on a note. It never reads your calendars.</string>
 	<key>NSFaceIDUsageDescription</key>
@@ -119,6 +119,8 @@
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>Org-Mode Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Owner</string>
 			<key>LSItemContentTypes</key>
@@ -129,6 +131,8 @@
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>Plain Text &amp; Markdown Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
@@ -159,6 +163,31 @@
 				<key>public.mime-type</key>
 				<array>
 					<string>text/org</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.plain-text</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Markdown Document</string>
+			<key>UTTypeIdentifier</key>
+			<string>net.daringfireball.markdown</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>md</string>
+					<string>markdown</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>text/markdown</string>
 				</array>
 			</dict>
 		</dict>

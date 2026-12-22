@@ -968,6 +968,19 @@ private struct ShareAppendSheet: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 12) {
+                if !isLoaded {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Preparing…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .accessibilityElement(children: .combine)
+                }
+
                 if let saveErrorMessage {
                     Text(saveErrorMessage)
                         .font(.footnote.weight(.semibold))
@@ -994,6 +1007,7 @@ private struct ShareAppendSheet: View {
                                     Image(systemName: attachment.isImage ? "photo" : "doc.fill")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(attachment.displayLabel)
                                             .font(.caption.weight(.medium))
@@ -1007,6 +1021,7 @@ private struct ShareAppendSheet: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                                .accessibilityElement(children: .combine)
                             }
                         }
                         .padding(.horizontal, 16)
@@ -1017,20 +1032,22 @@ private struct ShareAppendSheet: View {
                 TextEditor(text: $text)
                     .font(.system(.body, design: .monospaced))
                     .scrollContentBackground(.hidden)
+                    .accessibilityLabel("Note to append to *scratch*")
                     .padding(12)
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
                     .overlay(alignment: .topLeading) {
                         if text.isEmpty && !attachments.isEmpty {
                             Text("Optional note to append with \(attachments.count == 1 ? "attachment" : "attachments")…")
                                 .font(.system(.body, design: .monospaced))
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                                 .padding(.horizontal, 17)
                                 .padding(.vertical, 20)
                                 .allowsHitTesting(false)
+                                .accessibilityHidden(true)
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.top, (attachments.isEmpty && saveErrorMessage == nil && skippedOversizedCount == 0) ? 12 : 0)
+                    .padding(.top, (isLoaded && attachments.isEmpty && saveErrorMessage == nil && skippedOversizedCount == 0) ? 12 : 0)
                     .padding(.bottom, 16)
             }
             .navigationTitle("Append to *scratch*")
