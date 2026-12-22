@@ -68,12 +68,17 @@ public struct ScratchbufExportDocument: Transferable, Sendable {
         DataRepresentation(exportedContentType: .scratchbufMarkdown) { document in
             Data(document.content.utf8)
         }
+        .exportingCondition { $0.format == .md }
+
         DataRepresentation(exportedContentType: .scratchbufOrg) { document in
             Data(document.content.utf8)
         }
+        .exportingCondition { $0.format == .org }
+
         DataRepresentation(exportedContentType: .plainText) { document in
             Data(document.content.utf8)
         }
+        .exportingCondition { $0.format == .txt }
     }
 }
 

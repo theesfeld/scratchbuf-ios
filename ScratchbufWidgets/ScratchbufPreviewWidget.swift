@@ -12,6 +12,7 @@ struct ScratchbufPreviewEntry: TimelineEntry {
     let items: [SharedPreviewLine]
     let themeID: ScratchbufThemeID
     let oledBlack: Bool
+    let isPrivacyLocked: Bool
 
     var lines: [String] {
         items.map(\.text)
@@ -33,13 +34,14 @@ struct ScratchbufPreviewProvider: TimelineProvider {
             date: Date(),
             items: sampleItems,
             themeID: .tokyoNight,
-            oledBlack: false
+            oledBlack: false,
+            isPrivacyLocked: false
         )
     }
 
     func getSnapshot(in context: Context, completion: @escaping (ScratchbufPreviewEntry) -> Void) {
         let entry = loadEntry()
-        if context.isPreview && entry.items.isEmpty {
+        if context.isPreview && entry.items.isEmpty && !entry.isPrivacyLocked {
             completion(placeholder(in: context))
         } else {
             completion(entry)
@@ -57,7 +59,8 @@ struct ScratchbufPreviewProvider: TimelineProvider {
             date: Date(),
             items: composed.items,
             themeID: composed.themeID,
-            oledBlack: composed.oledBlack
+            oledBlack: composed.oledBlack,
+            isPrivacyLocked: composed.isPrivacyLocked
         )
     }
 }
@@ -153,7 +156,9 @@ private struct ScratchbufPreviewWidgetView: View {
                 }
 
             case .accessoryInline:
-                if let lastLine = entry.lines.last {
+                if entry.isPrivacyLocked {
+                    Label("*scratch* Locked", systemImage: "lock.fill")
+                } else if let lastLine = entry.lines.last {
                     Label(lastLine, systemImage: "doc.plaintext")
                         .privacySensitive()
                 } else {
@@ -167,23 +172,30 @@ private struct ScratchbufPreviewWidgetView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                         .widgetAccentable()
-                    Group {
-                        if entry.lines.isEmpty {
-                            Text("Tap to jot a note…")
-                                .font(.system(size: accessoryLineSize, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        } else {
-                            ForEach(Array(entry.lines.suffix(2).enumerated()), id: \.offset) { _, line in
-                                Text(line)
+                    if entry.isPrivacyLocked {
+                        Label("*scratch* Locked", systemImage: "lock.fill")
+                            .font(.system(size: accessoryLineSize, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Group {
+                            if entry.lines.isEmpty {
+                                Text("Tap to jot a note…")
                                     .font(.system(size: accessoryLineSize, design: .monospaced))
-                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
                                     .lineLimit(1)
-                                    .truncationMode(.tail)
+                            } else {
+                                ForEach(Array(entry.lines.suffix(2).enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(size: accessoryLineSize, design: .monospaced))
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
                             }
                         }
+                        .privacySensitive()
                     }
-                    .privacySensitive()
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -210,7 +222,22 @@ private struct ScratchbufPreviewWidgetView: View {
                 .minimumScaleFactor(0.85)
                 .widgetAccentable()
 
-            if entry.items.isEmpty {
+            if entry.isPrivacyLocked {
+                Spacer(minLength: 0)
+                VStack(alignment: .center, spacing: 6) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: isExtraLargePortrait ? headerSizeXL + 4 : headerSize + 4, weight: .semibold))
+                        .foregroundStyle(effectiveAccentColor)
+                        .widgetAccentable()
+                    Text("*scratch* Locked")
+                        .font(.system(size: isExtraLargePortrait ? headerSizeXL : headerSize, weight: .medium, design: .monospaced))
+                        .foregroundStyle(effectiveMutedColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                .frame(maxWidth: .infinity)
+                Spacer(minLength: 0)
+            } else if entry.items.isEmpty {
                 Spacer(minLength: 0)
                 Text("Tap to open *scratch*…")
                     .font(.system(size: isExtraLargePortrait ? headerSizeXL : headerSize, design: .monospaced))

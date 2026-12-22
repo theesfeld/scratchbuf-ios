@@ -3,6 +3,32 @@
 All notable changes to `scratchbuf-ios` are documented here.  
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [1.3.0] - 2026-12-21
+
+### Added
+- **10 Settings-Toggled Daily-Driver & Privacy Features (`Editor & Tools`, `Privacy & Device`, `System Integrations`):**
+  - **Selection Text Transforms (`Transform ▸`):** 13 deterministic selection transforms (`Sort A → Z`, `Sort Z → A`, `Deduplicate Lines`, `Unwrap / Join Lines`, `Remove Blank Lines`, `UPPERCASE`, `lowercase`, `Title Case`, toggle `- ` bullet / `- [ ] ` checkbox / `> ` quote prefixes, and conditional `Pretty-Print JSON` / `Minify JSON`) with single-step Undo.
+  - **Block & Section Actions:** Cursor-scoped `Copy Block` and `Copy & Clear Block` in the collapsed-cursor edit menu, plus trailing `Archive` swipe action on `HeadingJumperSheet` sections with Undo.
+  - **Filter Lines (`Occur`, `⌘⇧F`):** Optional `OccurFilterSheet` with live substring search, `Open [ ]` / `URLs` / `Math` chips, one-tap `Copy Matches`, and unfold-aware jump-to-line.
+  - **Arrange Lines & Sweep Tasks:** Optional `ArrangeLinesSheet` drag-to-reorder modal, hardware keyboard `⌥↑`/`⌥↓` line moves, and `Clear Completed Tasks` with auto-archive and Undo.
+  - **Copy as Rich Text:** Optional `Copy as Rich Text` in `*scratch* ▾` and the text-selection menu exporting formatted Markdown/Org as RTF, HTML, and plain text for Mail or Slack.
+  - **Clean Tracking Links on Paste:** Optional URL cleaner stripping `utm_*`, `fbclid`, `gclid`, `si`, `igsh`, and related tracking query parameters while preserving functional params, fragments, and trailing punctuation.
+  - **Daily Date Divider:** Optional automatic dated heading (`## YYYY-MM-DD`, `* YYYY-MM-DD`, or `--- YYYY-MM-DD ---`) inserted on the first edit or capture of a new day.
+  - **Prepend Captures to Top:** Optional top-of-buffer placement for Share Sheet, Siri, and `Paste & Prepend` captures (inserting cleanly below today's daily date divider when both are enabled).
+  - **Camera Text Scan (`Live Text`):** Out-of-process Apple Live Text capture (`Attach → Scan Text…`) toggled in `System Integrations` and capability-gated via `ScratchEditorView.isLiveTextCameraScanSupported`.
+  - **Biometric / Passcode Lock & Keep Screen Awake:** Opt-in Face ID / Touch ID / Passcode lock (`LocalAuthentication` verification on enable) that blurs `*scratch*` in the App Switcher, redacts Home/Lock Screen widgets (`isPrivacyLocked`), and pauses CoreSpotlight indexing, paired with an active-scene `Keep Screen Awake` toggle.
+- **Unit Test Coverage (`ScratchbufTextUtilitiesTests.swift`):** Comprehensive Swift Testing suite covering all 13 selection transforms + JSON validation, URL tracking-link cleaner, block/section ranges, Occur filtering, task counting & sweeping, daily date dividers & prepend/append capture insertion, RTF/HTML rich-text export, and v1.3.0 preferences/presets/placeholder state.
+
+### Changed
+- **Reorganized `*scratch* ▾` Menu:** Streamlined `TopChromeBar` into 5 clearly delineated sections (Navigation & Search, Insert with `Attach ▸`, Share & Files with inline `Sync Now`, Buffer, and bottom-separated `Settings`).
+- **Reorganized `Settings` & `Editor & Tools`:** Consolidated `SettingsSheet` into 6 mutually exclusive sections (`Writing & Formatting`, `Appearance`, `iCloud / Files Sync & Storage` with conditional unused-attachment cleanup, `Privacy & Device`, `System Integrations`, and `About`) and structured `Editor & Tools` into 4 subsections (`Typing & Canvas`, `Text & Buffer Tools`, `Capture & Paste`, `Presets`).
+
+### Fixed
+- **21 Deep-Audit Fixes (Track A — Rust Core, UI/Editor, Store/Sync/IPC/Share Extension/Spotlight):**
+  - **Rust Core (7):** Rejected `==`/`===` and non-math `a = b = <num>` hijacking; rewrote duration arithmetic for proper PEMDAS and mixed-dimension rejection; fixed committed meter conversions (`10 ft to m = ≈ 3.05 m`) being misparsed as minutes; fixed `B`/`M`/`k`/`K` magnitude-suffix collisions in attached unit conversions; skipped Org `#+` directives and `:PROPERTIES:…:END:` drawers during math evaluation; added RFC 3986 bracketed bare IPv6 URL linkification; fixed Markdown nested `**bold *italic***` / `*italic **bold***` closing runs.
+  - **UI & TextKit 2 Editor (7):** Made `HeadingJumperSheet` read live `store.analysis.headings`; fixed Plain Text `.txt` export UTType via `.exportingCondition`; fixed IME/dictation placeholder overlap; coordinated `.fileExporter`/`.photosPicker` sheets cleanly; closed `Editor Behavior` toggle leaks (`KeyboardAccessoryBar` fold button, `Shift+Tab` outdent fallback, `inlinePredictionType` + `reloadInputViews`); prevented wrapped-line ghost pill occlusion; fixed upward `Jump to Heading…` scrolling behind `TopChromeBar`.
+  - **Store, Sync, IPC, Share Extension & Spotlight (7):** Fixed Share Extension non-image/non-PDF `UTType.fileURL` staging off-main-thread; fixed `ArchiveAndClearScratchIntent` stale widget reads and pre/post-clear append ordering; eliminated false sync conflicts on Spotlight open (`foldRevision` without bumping `bufferRevision`); fixed CoreSpotlight wipe on edit→undo during delete and error retry; fixed concurrent Share Extension attachment drain drops; eliminated `ipc/staged_attachments/` disk leaks on overflow/cancel/dismiss; fixed `NSFilePresenter` recovery after `.error` and protected folder-unlink preservation against concurrent syncs.
+
 ## [1.2.2] - 2026-12-21
 
 ### Changed

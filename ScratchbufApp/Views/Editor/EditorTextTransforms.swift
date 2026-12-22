@@ -690,6 +690,124 @@ public enum EditorTextTransforms: Sendable {
             targetRawCaret: clampedCaret + 6
         )
     }
+
+    // MARK: - Block Deletion Range & Move Lines Up/Down
+
+    /// Expands a blank-line-delimited block range to also consume its trailing line break and at most
+    /// one adjacent blank separator line so clearing a block never leaves orphaned double blank lines.
+    public static func expandedBlockDeletionRange(for blockRange: NSRange, in text: String) -> NSRange {
+        let ns = text as NSString
+        let totalLen = ns.length
+        guard blockRange.location >= 0,
+              blockRange.length > 0,
+              blockRange.location + blockRange.length <= totalLen else {
+            return blockRange
+        }
+        var start = blockRange.location
+        var end = blockRange.location + blockRange.length
+        let blockEndedWithLF = ns.character(at: end - 1) == 0x000A
+
+        if !blockEndedWithLF && end < totalLen {
+            if ns.character(at: end) == 0x000D && end + 1 < totalLen && ns.character(at: end + 1) == 0x000A {
+                end += 2
+            } else if ns.character(at: end) == 0x000A {
+                end += 1
+            }
+        }
+
+        var consumedTrailingBlankLine = false
+        if end < totalLen {
+            let nextLineRange = strictLFLineRange(in: ns, at: end)
+            let nextContent = strictLFLineContentRange(in: ns, lineRange: nextLineRange)
+            if ns.substring(with: nextContent).trimmingCharacters(in: .whitespaces).isEmpty {
+                end = nextLineRange.location + nextLineRange.length
+                consumedTrailingBlankLine = true
+            }
+        }
+
+        if !consumedTrailingBlankLine && end == totalLen && start > 0 {
+            let prevLineRange = strictLFLineRange(in: ns, at: start - 1)
+            let prevContent = strictLFLineContentRange(in: ns, lineRange: prevLineRange)
+            if ns.substring(with: prevContent).trimmingCharacters(in: .whitespaces).isEmpty {
+                start = prevLineRange.location
+                let originalHadTrailingLF = blockEndedWithLF || (blockRange.location + blockRange.length < totalLen)
+                if !originalHadTrailingLF && start > 0 && ns.character(at: start - 1) == 0x000A {
+                    start -= 1
+                    if start > 0 && ns.character(at: start - 1) == 0x000D {
+                        start -= 1
+                    }
+                }
+            }
+        }
+
+        return NSRange(location: start, length: end - start)
+    }
+
+    /// Moves the current line (or full span of selected lines) up (`direction < 0`) or down (`direction > 0`)
+    /// by one line, preserving line endings and adjusting the selection/caret cleanly.
+    public static func moveLines(in text: String, rawSelection: NSRange, direction: Int) -> EditorTextEdit? {
+        guard direction != 0 else { return nil }
+        let ns = text as NSString
+        let totalLen = ns.length
+        guard totalLen > 0,
+              rawSelection.location >= 0,
+              rawSelection.location + rawSelection.length <= totalLen else {
+            return nil
+        }
+
+        let firstLine = strictLFLineRange(in: ns, at: rawSelection.location)
+        let endAnchor = rawSelection.length > 0
+            ? max(rawSelection.location, rawSelection.location + rawSelection.length - 1)
+            : rawSelection.location
+        let lastLine = strictLFLineRange(in: ns, at: endAnchor)
+        let blockRange = NSRange(location: firstLine.location, length: (lastLine.location + lastLine.length) - firstLine.location)
+
+        let topRange: NSRange
+        let bottomRange: NSRange
+        let movingUp = direction < 0
+
+        if movingUp {
+            guard blockRange.location > 0 else { return nil }
+            topRange = strictLFLineRange(in: ns, at: blockRange.location - 1)
+            bottomRange = blockRange
+        } else {
+            let blockEnd = blockRange.location + blockRange.length
+            guard blockEnd < totalLen else { return nil }
+            topRange = blockRange
+            bottomRange = strictLFLineRange(in: ns, at: blockEnd)
+        }
+
+        guard topRange.length > 0 else { return nil }
+        let swapRange = NSRange(location: topRange.location, length: topRange.length + bottomRange.length)
+        let bottomHasLF = bottomRange.length > 0
+            && ns.character(at: bottomRange.location + bottomRange.length - 1) == 0x000A
+
+        let replacement: String
+        let selShift: Int
+        if bottomHasLF {
+            replacement = ns.substring(with: bottomRange) + ns.substring(with: topRange)
+            selShift = movingUp ? -topRange.length : bottomRange.length
+        } else {
+            let topEndsCRLF = topRange.length >= 2
+                && ns.character(at: topRange.location + topRange.length - 1) == 0x000A
+                && ns.character(at: topRange.location + topRange.length - 2) == 0x000D
+            let topEndingLen = topEndsCRLF ? 2 : 1
+            let topLineEnding = topEndsCRLF ? "\r\n" : "\n"
+            let topContent = ns.substring(with: NSRange(location: topRange.location, length: max(0, topRange.length - topEndingLen)))
+            let bottomText = ns.substring(with: bottomRange)
+            replacement = bottomText + topLineEnding + topContent
+            selShift = movingUp ? -topRange.length : (bottomRange.length + topEndingLen)
+        }
+
+        let swapEnd = swapRange.location + (replacement as NSString).length
+        let newSelStart = min(max(swapRange.location, rawSelection.location + selShift), swapEnd)
+        let newSelLen = min(rawSelection.length, max(0, swapEnd - newSelStart))
+        return EditorTextEdit(
+            rawRange: swapRange,
+            replacement: replacement,
+            targetRawSelection: NSRange(location: newSelStart, length: newSelLen)
+        )
+    }
 }
 
 #if canImport(UIKit)
@@ -752,10 +870,60 @@ extension ScratchEditorView.Coordinator {
         }
     }
 
-    func insertText(_ snippet: String, into tv: ScratchUITextView) {
+    @discardableResult
+    func insertText(_ snippet: String, into tv: ScratchUITextView) -> Bool {
         haptics.subtleTap()
         let rawRange = projection.visibleToRawRange(resolvedInsertionVisibleRange(dropVisibleOffset: nil, in: tv))
-        replaceRawRangeUndoably(rawRange, with: snippet, targetRawCaret: rawRange.location + (snippet as NSString).length, in: tv)
+        return replaceRawRangeUndoably(rawRange, with: snippet, targetRawCaret: rawRange.location + (snippet as NSString).length, in: tv)
+    }
+
+    func moveSelectedLines(direction: Int, in tv: ScratchUITextView) {
+        let rawSel = projection.visibleToRawRange(clampedVisibleSelection(in: tv))
+        guard let edit = EditorTextTransforms.moveLines(in: store.bufferText, rawSelection: rawSel, direction: direction) else {
+            return
+        }
+        haptics.subtleTap()
+        replaceRawRangeUndoably(edit.rawRange, with: edit.replacement, targetRawSelection: edit.targetRawSelection, in: tv)
+    }
+
+    func applySelectionTransform(_ transform: ScratchbufSelectionTransform, visibleRange: NSRange, in tv: ScratchUITextView) {
+        let storageLen = tv.textStorage.length
+        guard visibleRange.location >= 0,
+              visibleRange.length > 0,
+              visibleRange.location + visibleRange.length <= storageLen else {
+            return
+        }
+        let rawRange = projection.visibleToRawRange(visibleRange)
+        if unfoldIfMutationTouchesFolded(rawRange, in: tv) { return }
+        let selectedText = (tv.textStorage.string as NSString).substring(with: visibleRange)
+        let transformed = ScratchbufSelectionTransform.apply(transform, to: selectedText)
+        guard transformed != selectedText else {
+            haptics.subtleTap()
+            return
+        }
+        let targetSel = NSRange(location: rawRange.location, length: (transformed as NSString).length)
+        if replaceRawRangeUndoably(rawRange, with: transformed, targetRawSelection: targetSel, in: tv) {
+            haptics.subtleTap()
+        }
+    }
+
+    func copyAndClearBlock(visibleBlockRange: NSRange, in tv: ScratchUITextView) {
+        let visibleText = tv.textStorage.string
+        let ns = visibleText as NSString
+        guard visibleBlockRange.location >= 0,
+              visibleBlockRange.length > 0,
+              visibleBlockRange.location + visibleBlockRange.length <= ns.length else {
+            return
+        }
+        let blockText = ns.substring(with: visibleBlockRange)
+        let deleteVisRange = EditorTextTransforms.expandedBlockDeletionRange(for: visibleBlockRange, in: visibleText)
+        let rawDeleteRange = projection.visibleToRawRange(deleteVisRange)
+        if unfoldIfMutationTouchesFolded(rawDeleteRange, in: tv) { return }
+        UIPasteboard.general.string = blockText
+        if replaceRawRangeUndoably(rawDeleteRange, with: "", targetRawCaret: rawDeleteRange.location, in: tv) {
+            haptics.warning()
+            store.showToast("Copied & cleared block")
+        }
     }
 
     func indentSelectedLines(in tv: ScratchUITextView) {
@@ -870,8 +1038,7 @@ extension ScratchEditorView.Coordinator {
         case "outdent":
             outdentSelectedLines(in: textView)
         case "shift_tab":
-            if preferences.orgModeEnabled || preferences.markdownEnabled {
-                guard preferences.headingFoldingEnabled else { return }
+            if (preferences.orgModeEnabled || preferences.markdownEnabled) && preferences.headingFoldingEnabled {
                 if !store.analysis.headings.isEmpty {
                     cycleGlobalOutlineVisibility(in: textView)
                 } else {
@@ -901,6 +1068,19 @@ extension ScratchEditorView.Coordinator {
         case "cycle_todo":
             if preferences.orgModeEnabled {
                 cycleOrgTodoOnCurrentLine(in: textView)
+            }
+        case "occur_filter":
+            if preferences.occurFilterEnabled {
+                haptics.subtleTap()
+                store.requestOccurFilter()
+            }
+        case "move_line_up":
+            if preferences.arrangeAndSweepTasksEnabled {
+                moveSelectedLines(direction: -1, in: textView)
+            }
+        case "move_line_down":
+            if preferences.arrangeAndSweepTasksEnabled {
+                moveSelectedLines(direction: 1, in: textView)
             }
         default:
             onHardwareShortcut(action)

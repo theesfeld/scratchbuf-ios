@@ -756,14 +756,23 @@ enum EditorPasteAndDropHandler {
         _ items: [ScratchbufIncomingTransferItem],
         store: ScratchbufStore,
         preferences: ScratchbufPreferences
-    ) async -> (combinedText: String, attachmentCount: Int) {
+    ) async -> (combinedText: String, attachmentCount: Int, cleanedLinksCount: Int) {
         defer { for item in items { item.cleanupStagedFileIfNeeded() } }
         var chunks: [String] = []
         var attachmentCount = 0
+        var cleanedLinksCount = 0
         for item in items {
             switch item {
             case .plainText(let text):
-                if !text.isEmpty { chunks.append(text) }
+                if !text.isEmpty {
+                    if preferences.cleanTrackingLinksEnabled {
+                        let result = ScratchbufURLCleaner.cleanTrackingLinks(in: text)
+                        chunks.append(result.cleaned)
+                        cleanedLinksCount += result.strippedCount
+                    } else {
+                        chunks.append(text)
+                    }
+                }
             case .attachment(.stagedFile(let url, let suggested, let ext)):
                 if let link = await store.attachFromStagedFile(
                     url: url,
@@ -788,7 +797,7 @@ enum EditorPasteAndDropHandler {
                 }
             }
         }
-        return (chunks.joined(separator: "\n"), attachmentCount)
+        return (chunks.joined(separator: "\n"), attachmentCount, cleanedLinksCount)
     }
 }
 
@@ -838,8 +847,12 @@ public final class ScratchUITextView: UITextView {
             }
         }
     }
+    public var occurFilterEnabled: Bool = false
+    public var arrangeAndSweepTasksEnabled: Bool = false
+    public var cleanTrackingLinksEnabled: Bool = false
 
     public var onPlainTextPasteRequest: (@MainActor (String) -> Void)?
+    public var onCleanedTrackingLinks: (@MainActor (Int) -> Void)?
     public var onTransferItemsPasteRequest: (@MainActor ([ScratchbufIncomingTransferItem]) -> Void)?
     public var onAttachmentError: (@MainActor (String) -> Void)?
     public var onEmptyClipboardPaste: (@MainActor () -> Void)?
@@ -1045,10 +1058,23 @@ public final class ScratchUITextView: UITextView {
     }
 
     private func deliverPlainTextPaste(_ text: String) {
+        let finalText: String
+        let strippedCount: Int
+        if cleanTrackingLinksEnabled {
+            let result = ScratchbufURLCleaner.cleanTrackingLinks(in: text)
+            finalText = result.cleaned
+            strippedCount = result.strippedCount
+        } else {
+            finalText = text
+            strippedCount = 0
+        }
         if let handler = onPlainTextPasteRequest {
-            handler(text)
+            handler(finalText)
         } else if let range = selectedTextRange {
-            replace(range, withText: text)
+            replace(range, withText: finalText)
+        }
+        if strippedCount > 0 {
+            onCleanedTrackingLinks?(strippedCount)
         }
     }
 
@@ -1069,7 +1095,7 @@ public final class ScratchUITextView: UITextView {
         ]
         if (orgModeEnabled || markdownEnabled) && headingFoldingEnabled {
             cmds.append(Self.makePriorityKeyCommand(title: "Cycle Outline", action: #selector(cmdShiftTab), input: "\t", modifierFlags: .shift))
-        } else if !orgModeEnabled && !markdownEnabled {
+        } else {
             cmds.append(Self.makePriorityKeyCommand(title: "Outdent Line", action: #selector(cmdShiftTab), input: "\t", modifierFlags: .shift))
         }
         if markdownEnabled || orgModeEnabled {
@@ -1077,6 +1103,13 @@ public final class ScratchUITextView: UITextView {
         }
         if orgModeEnabled {
             cmds.append(Self.makePriorityKeyCommand(title: "Cycle Org Task State", action: #selector(cmdCycleTodo), input: "t", modifierFlags: [.command, .shift]))
+        }
+        if occurFilterEnabled {
+            cmds.append(Self.makePriorityKeyCommand(title: "Filter Lines…", action: #selector(cmdOccurFilter), input: "f", modifierFlags: [.command, .shift]))
+        }
+        if arrangeAndSweepTasksEnabled {
+            cmds.append(Self.makePriorityKeyCommand(title: "Move Line Up", action: #selector(cmdMoveLineUp), input: UIKeyCommand.inputUpArrow, modifierFlags: .alternate))
+            cmds.append(Self.makePriorityKeyCommand(title: "Move Line Down", action: #selector(cmdMoveLineDown), input: UIKeyCommand.inputDownArrow, modifierFlags: .alternate))
         }
         return cmds
     }
@@ -1090,6 +1123,9 @@ public final class ScratchUITextView: UITextView {
     @objc private func cmdShiftTab() { onHardwareShortcut?("shift_tab") }
     @objc private func cmdToggleCheckbox() { onHardwareShortcut?("toggle_checkbox") }
     @objc private func cmdCycleTodo() { onHardwareShortcut?("cycle_todo") }
+    @objc private func cmdOccurFilter() { onHardwareShortcut?("occur_filter") }
+    @objc private func cmdMoveLineUp() { onHardwareShortcut?("move_line_up") }
+    @objc private func cmdMoveLineDown() { onHardwareShortcut?("move_line_down") }
 }
 
 // MARK: - Coordinator Drag-and-Drop Conformance (`UITextDropDelegate`)
@@ -1109,8 +1145,22 @@ extension ScratchEditorView.Coordinator: UITextDropDelegate {
             if result.hasAttachments {
                 self.handleIncomingTransferItems(result.items, dropVisibleOffset: dropVisOffset, in: tv)
             } else if let text = result.combinedPlainText {
+                let finalText: String
+                let strippedCount: Int
+                if self.preferences.cleanTrackingLinksEnabled {
+                    let cleaned = ScratchbufURLCleaner.cleanTrackingLinks(in: text)
+                    finalText = cleaned.cleaned
+                    strippedCount = cleaned.strippedCount
+                } else {
+                    finalText = text
+                    strippedCount = 0
+                }
                 tv.selectedRange = NSRange(location: min(max(0, dropVisOffset), (tv.text as NSString).length), length: 0)
-                self.insertText(text, into: tv)
+                let didApply = self.insertText(finalText, into: tv)
+                if didApply && strippedCount > 0 {
+                    let noun = strippedCount == 1 ? "link" : "links"
+                    self.store.showToast("Cleaned \(strippedCount) tracking \(noun)")
+                }
             }
             if let err = result.firstError { self.store.showToast(err, isError: true) }
         }
@@ -1120,16 +1170,22 @@ extension ScratchEditorView.Coordinator: UITextDropDelegate {
         guard !items.isEmpty else { return }
         Task { @MainActor [weak self, weak tv] in
             guard let self, let tv else { items.forEach { $0.cleanupStagedFileIfNeeded() }; return }
-            let (combined, attachmentCount) = await EditorPasteAndDropHandler.resolveTransferItems(items, store: self.store, preferences: self.preferences)
+            let (combined, attachmentCount, cleanedLinksCount) = await EditorPasteAndDropHandler.resolveTransferItems(items, store: self.store, preferences: self.preferences)
             guard !combined.isEmpty else { return }
             self.haptics.subtleTap()
             let rawRange = self.projection.visibleToRawRange(self.resolvedInsertionVisibleRange(dropVisibleOffset: dropVisibleOffset, in: tv))
             let targetRawCaret = rawRange.location + (combined as NSString).length
-            self.replaceRawRangeUndoably(rawRange, with: combined, targetRawCaret: targetRawCaret, in: tv)
+            let didApply = self.replaceRawRangeUndoably(rawRange, with: combined, targetRawCaret: targetRawCaret, in: tv)
+            guard didApply else { return }
             let updatedMax = (tv.text as NSString).length
             let visLoc = self.mapRawToVisibleCaret(targetRawCaret, fallbackLength: updatedMax)
             EditorOverlayManager.scrollToRangeCleanly(NSRange(location: visLoc, length: 0), in: tv, toBottom: visLoc >= updatedMax)
-            if attachmentCount > 1 { self.store.showToast("Attached \(attachmentCount) items") }
+            if attachmentCount > 1 {
+                self.store.showToast("Attached \(attachmentCount) items")
+            } else if cleanedLinksCount > 0 {
+                let noun = cleanedLinksCount == 1 ? "link" : "links"
+                self.store.showToast("Cleaned \(cleanedLinksCount) tracking \(noun)")
+            }
         }
     }
 }

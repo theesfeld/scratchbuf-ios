@@ -2,6 +2,9 @@
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
 import CoreSpotlight
+#if canImport(LocalAuthentication)
+import LocalAuthentication
+#endif
 import Observation
 import os
 import SwiftUI
@@ -112,6 +115,7 @@ struct ScratchbufApp: App {
     @State private var preferences: ScratchbufPreferences
     @State private var store: ScratchbufStore
     @State private var importTriggerID: Int = 0
+    @State private var isAppPrivacyLocked: Bool
     private let haptics: HapticsEngine
 
     init() {
@@ -121,6 +125,7 @@ struct ScratchbufApp: App {
         bufferStore.reanalyze(preferences: prefs)
         _preferences = State(initialValue: prefs)
         _store = State(initialValue: bufferStore)
+        _isAppPrivacyLocked = State(initialValue: prefs.biometricLockEnabled)
         self.haptics = hapticsEngine
     }
 
@@ -131,85 +136,111 @@ struct ScratchbufApp: App {
                 preferences: preferences,
                 haptics: haptics,
                 quickActionRouter: ScratchbufQuickActionRouter.shared,
-                importTriggerID: importTriggerID
+                importTriggerID: importTriggerID,
+                isAppPrivacyLocked: $isAppPrivacyLocked
             )
         }
         .commands {
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") {
+                    guard !isAppPrivacyLocked else { return }
                     store.requestOpenSettings()
                 }
                 .keyboardShortcut(",", modifiers: .command)
+                .disabled(isAppPrivacyLocked)
             }
 
             CommandGroup(after: .newItem) {
                 Button("Archive Snapshots…") {
+                    guard !isAppPrivacyLocked else { return }
                     store.requestOpenArchives()
                 }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
+                .disabled(isAppPrivacyLocked)
 
                 Button("Import File…") {
+                    guard !isAppPrivacyLocked else { return }
                     importTriggerID &+= 1
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
+                .disabled(isAppPrivacyLocked)
 
                 Button("Export File…") {
+                    guard !isAppPrivacyLocked else { return }
                     store.requestExport()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(!store.hasBufferText)
+                .disabled(isAppPrivacyLocked || !store.hasBufferText)
             }
 
             CommandMenu(ScratchbufBranding.appDisplayName) {
                 Button("Find in Buffer…") {
+                    guard !isAppPrivacyLocked else { return }
                     store.requestFind()
                 }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(!store.hasBufferText)
+                .disabled(isAppPrivacyLocked || !store.hasBufferText)
+
+                if preferences.occurFilterEnabled {
+                    Button("Filter Lines…") {
+                        guard !isAppPrivacyLocked else { return }
+                        store.requestOccurFilter()
+                    }
+                    .keyboardShortcut("f", modifiers: [.command, .shift])
+                    .disabled(isAppPrivacyLocked || !store.hasBufferText)
+                }
 
                 Button("Jump to Bottom") {
+                    guard !isAppPrivacyLocked else { return }
                     store.requestJumpToBottom()
                 }
                 .keyboardShortcut(.downArrow, modifiers: .command)
-                .disabled(!store.hasBufferText)
+                .disabled(isAppPrivacyLocked || !store.hasBufferText)
 
                 Button("Insert Timestamp") {
+                    guard !isAppPrivacyLocked else { return }
                     haptics.subtleTap()
                     store.insertTimestamp(preferences: preferences)
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(isAppPrivacyLocked)
 
                 Divider()
 
                 Button("Collapse All Headings") {
+                    guard !isAppPrivacyLocked else { return }
                     haptics.foldCycle()
                     store.setAllFoldVisibilities(.folded, preferences: preferences)
                 }
-                .disabled(!store.hasFoldableHeadings || !store.isAnyHeadingExpanded)
+                .disabled(isAppPrivacyLocked || !store.hasFoldableHeadings || !store.isAnyHeadingExpanded)
 
                 Button("Expand All Headings") {
+                    guard !isAppPrivacyLocked else { return }
                     haptics.foldCycle()
                     store.setAllFoldVisibilities(.expanded, preferences: preferences)
                 }
-                .disabled(!store.hasFoldableHeadings || !store.hasFoldedHeadings)
+                .disabled(isAppPrivacyLocked || !store.hasFoldableHeadings || !store.hasFoldedHeadings)
 
                 if preferences.icloudSyncEnabled && store.syncState.bookmarkDataBase64 != nil {
                     Divider()
 
                     Button("Sync Now") {
+                        guard !isAppPrivacyLocked else { return }
                         haptics.subtleTap()
                         store.syncWithLinkedFile(preferences: preferences)
                     }
+                    .disabled(isAppPrivacyLocked)
                 }
 
                 Divider()
 
                 Button("Clear Buffer (Auto-Archives)", role: .destructive) {
+                    guard !isAppPrivacyLocked else { return }
                     haptics.warning()
                     store.clearBufferWithAutoArchive(preferences: preferences)
                 }
                 .keyboardShortcut(.delete, modifiers: [.command, .shift])
-                .disabled(!store.hasBufferText)
+                .disabled(isAppPrivacyLocked || !store.hasBufferText)
             }
         }
     }
@@ -221,11 +252,57 @@ private struct ScratchbufSceneContainer: View {
     let haptics: HapticsEngine
     let quickActionRouter: ScratchbufQuickActionRouter
     let importTriggerID: Int
+    @Binding var isAppPrivacyLocked: Bool
+
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .largeTitle) private var lockEmblemSize: CGFloat = 44
 
     @State private var hasBootstrapped = false
-    @State private var hasSeenActivePhase = false
+    @State private var didEnterBackground = false
     @State private var showQuarantineAlert = false
+    @State private var isUnlocked: Bool
+    @State private var isAuthenticating = false
+    @State private var shouldAutoPromptUnlock: Bool
+    @State private var lockErrorMessage: String?
+    @State private var lockErrorIsFailure = false
+    @State private var pendingDeepLinkURL: URL?
+    @State private var pendingSpotlightActivity: NSUserActivity?
+
+    init(
+        store: ScratchbufStore,
+        preferences: ScratchbufPreferences,
+        haptics: HapticsEngine,
+        quickActionRouter: ScratchbufQuickActionRouter,
+        importTriggerID: Int,
+        isAppPrivacyLocked: Binding<Bool>
+    ) {
+        self.store = store
+        self.preferences = preferences
+        self.haptics = haptics
+        self.quickActionRouter = quickActionRouter
+        self.importTriggerID = importTriggerID
+        self._isAppPrivacyLocked = isAppPrivacyLocked
+        self._isUnlocked = State(initialValue: !preferences.biometricLockEnabled)
+        self._shouldAutoPromptUnlock = State(initialValue: preferences.biometricLockEnabled)
+    }
+
+    private var palette: ScratchbufPalette {
+        preferences.resolvedPalette(
+            colorScheme: systemColorScheme,
+            contrast: systemContrast
+        )
+    }
+
+    private var isSessionLocked: Bool {
+        preferences.biometricLockEnabled && !isUnlocked
+    }
+
+    private var shouldShowPrivacyOverlay: Bool {
+        preferences.biometricLockEnabled && (scenePhase != .active || !isUnlocked)
+    }
 
     private var quarantineAlertMessage: String {
         let lines = store.startupQuarantineWarnings.map { warning in
@@ -235,54 +312,237 @@ private struct ScratchbufSceneContainer: View {
     }
 
     var body: some View {
-        ScratchbufRootView(
-            store: store,
-            preferences: preferences,
-            haptics: haptics,
-            importTriggerID: importTriggerID
+        ZStack {
+            ScratchbufRootView(
+                store: store,
+                preferences: preferences,
+                haptics: haptics,
+                importTriggerID: importTriggerID,
+                isPrivacyLocked: isSessionLocked
+            )
+            .allowsHitTesting(!shouldShowPrivacyOverlay)
+            .accessibilityHidden(shouldShowPrivacyOverlay)
+
+            if shouldShowPrivacyOverlay {
+                privacyLockOverlay
+                    .transition(reduceMotion ? .identity : .opacity)
+                    .zIndex(100)
+            }
+        }
+        .preferredColorScheme(preferences.preferredColorScheme)
+        .tint(palette.accent)
+        .animation(
+            (reduceMotion || shouldShowPrivacyOverlay) ? nil : .easeInOut(duration: 0.18),
+            value: shouldShowPrivacyOverlay
         )
         .onAppear {
             bootstrapIfNeeded()
-            if scenePhase == .active {
-                hasSeenActivePhase = true
+            syncIdleTimer(for: scenePhase)
+            if isAppPrivacyLocked != shouldShowPrivacyOverlay {
+                isAppPrivacyLocked = shouldShowPrivacyOverlay
+            }
+            if scenePhase == .active,
+               preferences.biometricLockEnabled,
+               !isUnlocked,
+               shouldAutoPromptUnlock {
+                evaluateBiometricUnlock()
+            }
+        }
+        .onChange(of: shouldShowPrivacyOverlay, initial: true) { _, locked in
+            if isAppPrivacyLocked != locked {
+                isAppPrivacyLocked = locked
+            }
+            if !locked {
+                flushDeferredActionsIfUnlocked()
             }
         }
         .onChange(of: scenePhase) { _, phase in
+            syncIdleTimer(for: phase)
             switch phase {
             case .active:
                 if !hasBootstrapped {
                     bootstrapIfNeeded()
-                    hasSeenActivePhase = true
-                } else if !hasSeenActivePhase {
-                    // Skip redundant first `.active` transition immediately following cold-launch `onAppear`.
-                    hasSeenActivePhase = true
-                } else {
+                } else if didEnterBackground {
+                    didEnterBackground = false
                     handleForegroundResume()
+                }
+                if preferences.biometricLockEnabled && !isUnlocked && shouldAutoPromptUnlock {
+                    evaluateBiometricUnlock()
                 }
             case .inactive:
                 // Avoid premature persistence flush & duplicate WidgetKit reload on transient interruptions.
                 break
             case .background:
-                hasSeenActivePhase = true
+                didEnterBackground = true
+                if preferences.biometricLockEnabled {
+                    isUnlocked = false
+                    shouldAutoPromptUnlock = true
+                    lockErrorMessage = nil
+                    lockErrorIsFailure = false
+                    #if canImport(UIKit)
+                    UIApplication.shared.sendAction(
+                        #selector(UIResponder.resignFirstResponder),
+                        to: nil,
+                        from: nil,
+                        for: nil
+                    )
+                    #endif
+                }
                 handleEnterBackground()
             @unknown default:
                 break
+            }
+        }
+        .onChange(of: preferences.keepScreenAwakeEnabled) { _, _ in
+            syncIdleTimer(for: scenePhase)
+        }
+        .onChange(of: preferences.biometricLockEnabled) { _, isEnabled in
+            if isEnabled {
+                // User just verified biometrics in Settings — keep current session unlocked.
+                isUnlocked = true
+                shouldAutoPromptUnlock = false
+                lockErrorMessage = nil
+                lockErrorIsFailure = false
+            } else {
+                isUnlocked = true
+                shouldAutoPromptUnlock = false
+                lockErrorMessage = nil
+                lockErrorIsFailure = false
+                flushDeferredActionsIfUnlocked()
             }
         }
         .onChange(of: quickActionRouter.pendingAction) { _, _ in
             dispatchPendingQuickActionIfNeeded()
         }
         .onContinueUserActivity(CSSearchableItemActionType) { activity in
-            store.openSpotlightActivity(activity)
+            if shouldShowPrivacyOverlay {
+                pendingSpotlightActivity = activity
+            } else {
+                store.openSpotlightActivity(activity)
+            }
         }
         .onOpenURL { url in
-            store.handleDeepLink(url, preferences: preferences)
+            if shouldShowPrivacyOverlay {
+                pendingDeepLinkURL = url
+            } else {
+                store.handleDeepLink(url, preferences: preferences)
+            }
         }
         .alert("Recovered From Corrupt File", isPresented: $showQuarantineAlert) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(verbatim: quarantineAlertMessage)
         }
+    }
+
+    private var privacyLockOverlay: some View {
+        ZStack {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .ignoresSafeArea()
+
+            VStack(spacing: 16) {
+                Text(";;")
+                    .font(.system(size: lockEmblemSize, weight: .bold, design: .monospaced))
+                    .foregroundStyle(palette.accent)
+                    .accessibilityHidden(true)
+
+                Text(verbatim: "*scratch* Locked")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(palette.fgPrimary)
+
+                if let errorMessage = lockErrorMessage, !errorMessage.isEmpty {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(lockErrorIsFailure ? palette.danger : palette.fgSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                }
+
+                Button {
+                    evaluateBiometricUnlock()
+                } label: {
+                    Label(isAuthenticating ? "Unlocking…" : "Unlock", systemImage: "lock.open.fill")
+                        .font(.headline)
+                        .frame(minWidth: 160, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+                .buttonBorderShape(.capsule)
+                .disabled(isAuthenticating)
+                .padding(.top, 4)
+            }
+            .padding(24)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("*scratch* Locked")
+    }
+
+    private func syncIdleTimer(for phase: ScenePhase) {
+        #if canImport(UIKit)
+        UIApplication.shared.isIdleTimerDisabled = (phase == .active && preferences.keepScreenAwakeEnabled)
+        #endif
+    }
+
+    private func evaluateBiometricUnlock() {
+        guard preferences.biometricLockEnabled, !isUnlocked, !isAuthenticating else { return }
+        shouldAutoPromptUnlock = false
+        #if canImport(LocalAuthentication)
+        isAuthenticating = true
+        lockErrorMessage = nil
+        lockErrorIsFailure = false
+        Task { @MainActor in
+            defer { isAuthenticating = false }
+            let outcome = await Task.detached(priority: .userInitiated) { () -> Result<Bool, Error> in
+                let context = LAContext()
+                var authError: NSError?
+                guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
+                    return .failure(authError ?? NSError(
+                        domain: LAErrorDomain,
+                        code: LAError.passcodeNotSet.rawValue,
+                        userInfo: [NSLocalizedDescriptionKey: "Device authentication is unavailable."]
+                    ))
+                }
+                do {
+                    let granted = try await context.evaluatePolicy(
+                        .deviceOwnerAuthentication,
+                        localizedReason: "Unlock *scratch*"
+                    )
+                    return .success(granted)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard preferences.biometricLockEnabled else { return }
+            switch outcome {
+            case .success(true):
+                isUnlocked = true
+                lockErrorMessage = nil
+                lockErrorIsFailure = false
+                haptics.commitSuccess()
+                flushDeferredActionsIfUnlocked()
+            case .success(false):
+                lockErrorIsFailure = true
+                lockErrorMessage = "Authentication did not complete. Tap Unlock to try again."
+            case .failure(let error):
+                let nsError = error as NSError
+                if nsError.domain == LAErrorDomain,
+                   nsError.code == LAError.userCancel.rawValue
+                    || nsError.code == LAError.systemCancel.rawValue
+                    || nsError.code == LAError.appCancel.rawValue {
+                    lockErrorIsFailure = false
+                    lockErrorMessage = "Tap Unlock to authenticate."
+                } else {
+                    lockErrorIsFailure = true
+                    lockErrorMessage = error.localizedDescription
+                }
+            }
+        }
+        #else
+        isUnlocked = true
+        flushDeferredActionsIfUnlocked()
+        #endif
     }
 
     private func bootstrapIfNeeded() {
@@ -293,7 +553,7 @@ private struct ScratchbufSceneContainer: View {
         store.activateIPCListeners(preferences: preferences)
         store.updateLinkedFilePresenter(preferences: preferences)
         store.syncWithLinkedFile(preferences: preferences)
-        dispatchPendingQuickActionIfNeeded()
+        flushDeferredActionsIfUnlocked()
 
         Task { @MainActor in
             // Load initial drained append IDs + drain pending IPC queues off `@MainActor`,
@@ -311,7 +571,7 @@ private struct ScratchbufSceneContainer: View {
         haptics.prepare()
         store.updateLinkedFilePresenter(preferences: preferences)
         store.syncWithLinkedFile(preferences: preferences)
-        dispatchPendingQuickActionIfNeeded()
+        flushDeferredActionsIfUnlocked()
         Task { @MainActor in
             _ = await store.drainPendingIPCQueuesAsync(preferences: preferences)
         }
@@ -330,7 +590,21 @@ private struct ScratchbufSceneContainer: View {
         #endif
     }
 
+    private func flushDeferredActionsIfUnlocked() {
+        guard hasBootstrapped, !shouldShowPrivacyOverlay else { return }
+        dispatchPendingQuickActionIfNeeded()
+        if let url = pendingDeepLinkURL {
+            pendingDeepLinkURL = nil
+            store.handleDeepLink(url, preferences: preferences)
+        }
+        if let activity = pendingSpotlightActivity {
+            pendingSpotlightActivity = nil
+            store.openSpotlightActivity(activity)
+        }
+    }
+
     private func dispatchPendingQuickActionIfNeeded() {
+        guard !shouldShowPrivacyOverlay else { return }
         guard let action = quickActionRouter.consumePendingAction() else {
             return
         }

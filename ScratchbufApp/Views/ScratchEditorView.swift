@@ -1,9 +1,39 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
+import Observation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
+
+@MainActor
+@Observable
+private final class LiveTextCapabilityMonitor {
+    static let shared = LiveTextCapabilityMonitor()
+
+    private(set) var isSupported: Bool
+    private var hasProbedWindowed = false
+
+    private init() {
+        self.isSupported = UITextView().canPerformAction(
+            #selector(UIResponder.captureTextFromCamera(_:)),
+            withSender: nil
+        )
+    }
+
+    func refresh(using textView: UITextView, force: Bool = false) {
+        guard textView.window != nil else { return }
+        guard force || !hasProbedWindowed else { return }
+        hasProbedWindowed = true
+        let supported = textView.canPerformAction(
+            #selector(UIResponder.captureTextFromCamera(_:)),
+            withSender: nil
+        )
+        if isSupported != supported {
+            isSupported = supported
+        }
+    }
+}
 
 /// Thin SwiftUI bridge (`UIViewRepresentable` + `Coordinator` shell) coordinating TextKit 2 editing,
 /// compact delta undo, centralized auto-unfold safety, and delegated Editor modules.
@@ -12,6 +42,7 @@ public struct ScratchEditorView: UIViewRepresentable {
     @Bindable var preferences: ScratchbufPreferences
     let palette: ScratchbufPalette
     let haptics: HapticsEngine
+    var isPrivacyLocked: Bool
     let onHardwareShortcut: @MainActor (String) -> Void
 
     public init(
@@ -19,17 +50,30 @@ public struct ScratchEditorView: UIViewRepresentable {
         preferences: ScratchbufPreferences,
         palette: ScratchbufPalette,
         haptics: HapticsEngine,
+        isPrivacyLocked: Bool = false,
         onHardwareShortcut: @escaping @MainActor (String) -> Void
     ) {
         self.store = store
         self.preferences = preferences
         self.palette = palette
         self.haptics = haptics
+        self.isPrivacyLocked = isPrivacyLocked
         self.onHardwareShortcut = onHardwareShortcut
     }
 
+    @MainActor
+    public static var isLiveTextCameraScanSupported: Bool {
+        LiveTextCapabilityMonitor.shared.isSupported
+    }
+
     public func makeCoordinator() -> Coordinator {
-        Coordinator(store: store, preferences: preferences, haptics: haptics, onHardwareShortcut: onHardwareShortcut)
+        Coordinator(
+            store: store,
+            preferences: preferences,
+            haptics: haptics,
+            isPrivacyLocked: isPrivacyLocked,
+            onHardwareShortcut: onHardwareShortcut
+        )
     }
 
     public func makeUIView(context: Context) -> ScratchUITextView {
@@ -40,7 +84,17 @@ public struct ScratchEditorView: UIViewRepresentable {
         tv.markdownEnabled = preferences.markdownEnabled
         tv.orgModeEnabled = preferences.orgModeEnabled
         tv.headingFoldingEnabled = preferences.headingFoldingEnabled
-        tv.onPlainTextPasteRequest = { [weak coord, weak tv] text in if let tv { coord?.insertText(text, into: tv) } }
+        tv.occurFilterEnabled = preferences.occurFilterEnabled
+        tv.arrangeAndSweepTasksEnabled = preferences.arrangeAndSweepTasksEnabled
+        tv.cleanTrackingLinksEnabled = preferences.cleanTrackingLinksEnabled
+        tv.onPlainTextPasteRequest = { [weak coord, weak tv] text in
+            if let tv { coord?.lastPasteDidApply = coord?.insertText(text, into: tv) ?? false }
+        }
+        tv.onCleanedTrackingLinks = { [weak coord, weak store] count in
+            guard coord?.lastPasteDidApply ?? true else { return }
+            let noun = count == 1 ? "link" : "links"
+            store?.showToast("Cleaned \(count) tracking \(noun)")
+        }
         tv.onTransferItemsPasteRequest = { [weak coord, weak tv] items in
             guard let tv else { items.forEach { $0.cleanupStagedFileIfNeeded() }; return }
             coord?.handleIncomingTransferItems(items, dropVisibleOffset: nil, in: tv)
@@ -50,7 +104,13 @@ public struct ScratchEditorView: UIViewRepresentable {
         tv.onHardwareShortcut = { [weak coord, weak tv] action in if let tv { coord?.handleHardwareShortcut(action, textView: tv) } }
         tv.onLayoutWidthChanged = { [weak coord, weak tv] in if let tv { coord?.refreshOverlays(in: tv, force: true) } }
         tv.onContentSizeCategoryChanged = { [weak coord, weak tv] in if let tv { coord?.handleContentSizeCategoryChanged(in: tv) } }
-        tv.onFirstValidLayout = { [weak coord, weak tv] in if let tv { coord?.handleFirstValidLayout(in: tv) } }
+        tv.onFirstValidLayout = { [weak coord, weak tv] in
+            guard let tv else { return }
+            Task { @MainActor in
+                LiveTextCapabilityMonitor.shared.refresh(using: tv, force: true)
+            }
+            coord?.handleFirstValidLayout(in: tv)
+        }
 
         let bar = KeyboardAccessoryBar(
             callbacks: KeyboardAccessoryBar.Callbacks(
@@ -81,10 +141,17 @@ public struct ScratchEditorView: UIViewRepresentable {
     }
 
     public func updateUIView(_ uiView: ScratchUITextView, context: Context) {
-        context.coordinator.store = store
-        context.coordinator.preferences = preferences
-        context.coordinator.palette = palette
-        context.coordinator.applyAll(to: uiView, palette: palette, forceTextSync: false, allowExternalUndoRegistration: true)
+        if uiView.window != nil {
+            Task { @MainActor in
+                LiveTextCapabilityMonitor.shared.refresh(using: uiView)
+            }
+        }
+        let coord = context.coordinator
+        coord.store = store
+        coord.preferences = preferences
+        coord.palette = palette
+        coord.updatePrivacyLockState(isPrivacyLocked, in: uiView)
+        coord.applyAll(to: uiView, palette: palette, forceTextSync: false, allowExternalUndoRegistration: true)
     }
 
     public static func dismantleUIView(_ uiView: ScratchUITextView, coordinator: Coordinator) {
@@ -116,6 +183,14 @@ public struct ScratchEditorView: UIViewRepresentable {
             let autocorrectEnabled: Bool
             let keyboardToolbarEnabled: Bool
             let calendarHandoffEnabled: Bool
+            let occurFilterEnabled: Bool
+            let arrangeAndSweepTasksEnabled: Bool
+            let copyRichTextEnabled: Bool
+            let cleanTrackingLinksEnabled: Bool
+            let dailyDateDividerEnabled: Bool
+            let prependCapturesEnabled: Bool
+            let biometricLockEnabled: Bool
+            let keepScreenAwakeEnabled: Bool
             let isSyncActive: Bool
             let contentSizeCategory: UIContentSizeCategory
             let spanCount: Int
@@ -127,6 +202,7 @@ public struct ScratchEditorView: UIViewRepresentable {
         var preferences: ScratchbufPreferences
         var palette: ScratchbufPalette = ScratchbufPalette.resolve(theme: .auto, colorScheme: .dark)
         let haptics: HapticsEngine
+        var isPrivacyLocked: Bool
         let onHardwareShortcut: @MainActor (String) -> Void
         weak var textView: ScratchUITextView?
         var ownedAccessoryBar: KeyboardAccessoryBar?
@@ -187,19 +263,83 @@ public struct ScratchEditorView: UIViewRepresentable {
         var lastHandledFindTriggerID = 0
         var lastHandledJumpToBottomTriggerID = 0
         var lastHandledQuickCaptureTriggerID = 0
+        var lastHandledLiveTextScanTriggerID = 0
         var lastHandledInsertSnippetID = -1
+        var lastPasteDidApply = true
+        var lastCheckedDayKey = ""
+        var lastCheckedDayStart: TimeInterval = 0
+        var lastCheckedDayEnd: TimeInterval = 0
         var hasCompletedInitialLayoutRestore = false
+        var didPerformInitialAutoFocus = false
+        var deferredInitialAutoFocus = false
+        var pendingQuickCaptureFocusAfterUnlock = false
         var didScrollToRequestedCursorOnLaunch = false
         var pendingFindPresentationOnLaunch = false
         var pendingLaunchScrollRequest: PendingLaunchScrollRequest?
 
-        init(store: ScratchbufStore, preferences: ScratchbufPreferences, haptics: HapticsEngine, onHardwareShortcut: @escaping @MainActor (String) -> Void) {
+        init(
+            store: ScratchbufStore,
+            preferences: ScratchbufPreferences,
+            haptics: HapticsEngine,
+            isPrivacyLocked: Bool = false,
+            onHardwareShortcut: @escaping @MainActor (String) -> Void
+        ) {
             self.store = store
             self.preferences = preferences
             self.haptics = haptics
+            self.isPrivacyLocked = isPrivacyLocked
             self.onHardwareShortcut = onHardwareShortcut
             self.lastSyncedRawText = store.bufferText
             self.lastSyncedRawCaret = store.liveCursorUTF16
+        }
+
+        func updatePrivacyLockState(_ locked: Bool, in tv: ScratchUITextView) {
+            let previous = isPrivacyLocked
+            isPrivacyLocked = locked
+            if locked {
+                if tv.isFirstResponder {
+                    tv.resignFirstResponder()
+                }
+            } else if previous {
+                let shouldFocusInitial = deferredInitialAutoFocus && !didPerformInitialAutoFocus && hasCompletedInitialLayoutRestore
+                let shouldFocusQuickCapture = pendingQuickCaptureFocusAfterUnlock
+                if (shouldFocusInitial || shouldFocusQuickCapture), tv.window != nil {
+                    deferredInitialAutoFocus = false
+                    pendingQuickCaptureFocusAfterUnlock = false
+                    didPerformInitialAutoFocus = true
+                    if !tv.isFirstResponder {
+                        tv.becomeFirstResponder()
+                    }
+                }
+            }
+        }
+
+        func requestInitialAutoFocus(in tv: ScratchUITextView) {
+            if isPrivacyLocked {
+                if !didPerformInitialAutoFocus {
+                    deferredInitialAutoFocus = true
+                }
+                return
+            }
+            didPerformInitialAutoFocus = true
+            deferredInitialAutoFocus = false
+            pendingQuickCaptureFocusAfterUnlock = false
+            if !tv.isFirstResponder {
+                tv.becomeFirstResponder()
+            }
+        }
+
+        func requestQuickCaptureFocus(in tv: ScratchUITextView) {
+            if isPrivacyLocked {
+                pendingQuickCaptureFocusAfterUnlock = true
+                return
+            }
+            didPerformInitialAutoFocus = true
+            deferredInitialAutoFocus = false
+            pendingQuickCaptureFocusAfterUnlock = false
+            if !tv.isFirstResponder {
+                tv.becomeFirstResponder()
+            }
         }
 
         func teardown(textView tv: ScratchUITextView) {
@@ -212,6 +352,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             ownedAccessoryBar?.pasteTarget = nil
             ownedAccessoryBar = nil
             tv.onPlainTextPasteRequest = nil
+            tv.onCleanedTrackingLinks = nil
             tv.onTransferItemsPasteRequest = nil
             tv.onAttachmentError = nil
             tv.onEmptyClipboardPaste = nil
@@ -244,6 +385,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             let currentFindTrigger = store.findTriggerID
             let currentJumpTrigger = store.jumpToBottomTriggerID
             let currentQuickCaptureTrigger = store.quickCaptureTriggerID
+            let currentLiveTextScanTrigger = store.liveTextScanTriggerID
             let pendingInsertSnippet = store.pendingInsertSnippet
             let currentRevision = store.bufferRevision
             let currentFoldRevision = store.foldRevision
@@ -267,6 +409,14 @@ public struct ScratchEditorView: UIViewRepresentable {
                 autocorrectEnabled: preferences.autocorrectEnabled,
                 keyboardToolbarEnabled: preferences.keyboardToolbarEnabled,
                 calendarHandoffEnabled: preferences.calendarHandoffEnabled,
+                occurFilterEnabled: preferences.occurFilterEnabled,
+                arrangeAndSweepTasksEnabled: preferences.arrangeAndSweepTasksEnabled,
+                copyRichTextEnabled: preferences.copyRichTextEnabled,
+                cleanTrackingLinksEnabled: preferences.cleanTrackingLinksEnabled,
+                dailyDateDividerEnabled: preferences.dailyDateDividerEnabled,
+                prependCapturesEnabled: preferences.prependCapturesEnabled,
+                biometricLockEnabled: preferences.biometricLockEnabled,
+                keepScreenAwakeEnabled: preferences.keepScreenAwakeEnabled,
                 isSyncActive: isSyncActive,
                 contentSizeCategory: contentSizeCategory,
                 spanCount: store.analysis.spans.count,
@@ -277,6 +427,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             let hasTriggers = (currentFindTrigger != lastHandledFindTriggerID)
                 || (currentJumpTrigger != lastHandledJumpToBottomTriggerID)
                 || (currentQuickCaptureTrigger != lastHandledQuickCaptureTriggerID)
+                || (currentLiveTextScanTrigger != lastHandledLiveTextScanTriggerID)
                 || (requestedRawCaret != nil)
                 || requestedScroll
                 || (pendingInsertSnippet != nil && pendingInsertSnippet?.id != lastHandledInsertSnippetID)
@@ -295,19 +446,45 @@ public struct ScratchEditorView: UIViewRepresentable {
                 tv.markdownEnabled = preferences.markdownEnabled
                 tv.orgModeEnabled = preferences.orgModeEnabled
                 tv.headingFoldingEnabled = preferences.headingFoldingEnabled
+                tv.occurFilterEnabled = preferences.occurFilterEnabled
+                tv.arrangeAndSweepTasksEnabled = preferences.arrangeAndSweepTasksEnabled
+                tv.cleanTrackingLinksEnabled = preferences.cleanTrackingLinksEnabled
                 tv.tintColor = palette.uiAccent
-                tv.keyboardAppearance = palette.isDark ? .dark : .light
                 tv.linkTextAttributes = [.foregroundColor: palette.uiLink, .underlineStyle: NSUnderlineStyle.single.rawValue]
+
+                var inputViewsChanged = false
+                let targetKeyboardAppearance: UIKeyboardAppearance = palette.isDark ? .dark : .light
+                if tv.keyboardAppearance != targetKeyboardAppearance {
+                    tv.keyboardAppearance = targetKeyboardAppearance
+                    inputViewsChanged = true
+                }
                 let targetAutocorrect: UITextAutocorrectionType = preferences.autocorrectEnabled ? .default : .no
-                if tv.autocorrectionType != targetAutocorrect { tv.autocorrectionType = targetAutocorrect }
+                if tv.autocorrectionType != targetAutocorrect {
+                    tv.autocorrectionType = targetAutocorrect
+                    inputViewsChanged = true
+                }
                 let targetSpellCheck: UITextSpellCheckingType = preferences.autocorrectEnabled ? .default : .no
-                if tv.spellCheckingType != targetSpellCheck { tv.spellCheckingType = targetSpellCheck }
+                if tv.spellCheckingType != targetSpellCheck {
+                    tv.spellCheckingType = targetSpellCheck
+                    inputViewsChanged = true
+                }
+                let targetInlinePrediction: UITextInlinePredictionType = preferences.autocorrectEnabled ? .default : .no
+                if tv.inlinePredictionType != targetInlinePrediction {
+                    tv.inlinePredictionType = targetInlinePrediction
+                    inputViewsChanged = true
+                }
                 let desiredAccessoryView: UIView? = preferences.keyboardToolbarEnabled ? ownedAccessoryBar : nil
                 if tv.inputAccessoryView !== desiredAccessoryView {
                     tv.inputAccessoryView = desiredAccessoryView
+                    inputViewsChanged = true
+                }
+                if inputViewsChanged && tv.isFirstResponder {
                     tv.reloadInputViews()
                 }
             }
+
+            // Keep placeholder hidden during active Voice Dictation / CJK IME preedit on an empty buffer.
+            tv.updatePlaceholder(isEmpty: tv.textStorage.length == 0)
 
             // Defer cursor/jump/rewrite triggers while IME markedTextRange is active (never drop them!)
             guard tv.markedTextRange == nil else {
@@ -316,6 +493,10 @@ public struct ScratchEditorView: UIViewRepresentable {
             }
 
             if currentFindTrigger != lastHandledFindTriggerID { lastHandledFindTriggerID = currentFindTrigger; triggerFindNavigator(in: tv) }
+            if currentLiveTextScanTrigger != lastHandledLiveTextScanTriggerID {
+                lastHandledLiveTextScanTriggerID = currentLiveTextScanTrigger
+                triggerLiveTextCameraScan(in: tv)
+            }
             let didTriggerQuickCapture = currentQuickCaptureTrigger != lastHandledQuickCaptureTriggerID
             if didTriggerQuickCapture { lastHandledQuickCaptureTriggerID = currentQuickCaptureTrigger }
             let didTriggerJumpToBottom = (currentJumpTrigger != lastHandledJumpToBottomTriggerID) || didTriggerQuickCapture
@@ -390,6 +571,14 @@ public struct ScratchEditorView: UIViewRepresentable {
                 autocorrectEnabled: styleConfig.autocorrectEnabled,
                 keyboardToolbarEnabled: styleConfig.keyboardToolbarEnabled,
                 calendarHandoffEnabled: styleConfig.calendarHandoffEnabled,
+                occurFilterEnabled: styleConfig.occurFilterEnabled,
+                arrangeAndSweepTasksEnabled: styleConfig.arrangeAndSweepTasksEnabled,
+                copyRichTextEnabled: styleConfig.copyRichTextEnabled,
+                cleanTrackingLinksEnabled: styleConfig.cleanTrackingLinksEnabled,
+                dailyDateDividerEnabled: styleConfig.dailyDateDividerEnabled,
+                prependCapturesEnabled: styleConfig.prependCapturesEnabled,
+                biometricLockEnabled: styleConfig.biometricLockEnabled,
+                keepScreenAwakeEnabled: styleConfig.keepScreenAwakeEnabled,
                 isSyncActive: styleConfig.isSyncActive,
                 contentSizeCategory: styleConfig.contentSizeCategory,
                 spanCount: styleConfig.spanCount,
@@ -451,7 +640,9 @@ public struct ScratchEditorView: UIViewRepresentable {
             lastSyncedRawCaret = projection.visibleToRawOffset(targetRange.location)
             isApplyingProgrammaticUpdate = false
 
-            if didTriggerQuickCapture && !tv.isFirstResponder { tv.becomeFirstResponder() }
+            if didTriggerQuickCapture {
+                requestQuickCaptureFocus(in: tv)
+            }
             if shouldScrollToCaret && (requestedRawCaret != nil || didTriggerJumpToBottom) {
                 didScrollToRequestedCursorOnLaunch = true
                 if let targetRaw = requestedRawCaret, !didTriggerJumpToBottom, scheduleUnfoldIfRawOffsetHidden(targetRaw, shouldScroll: true, in: tv) {
@@ -476,7 +667,15 @@ public struct ScratchEditorView: UIViewRepresentable {
 
         func refreshAccessoryBar(in tv: ScratchUITextView) {
             guard preferences.keyboardToolbarEnabled else { return }
-            ownedAccessoryBar?.applyStyle(palette: palette, markdownEnabled: preferences.markdownEnabled, orgModeEnabled: preferences.orgModeEnabled, ghostMathEnabled: preferences.ghostMathEnabled, canUndo: tv.undoManager?.canUndo ?? false, canRedo: tv.undoManager?.canRedo ?? false)
+            ownedAccessoryBar?.applyStyle(
+                palette: palette,
+                markdownEnabled: preferences.markdownEnabled,
+                orgModeEnabled: preferences.orgModeEnabled,
+                headingFoldingEnabled: preferences.headingFoldingEnabled,
+                ghostMathEnabled: preferences.ghostMathEnabled,
+                canUndo: tv.undoManager?.canUndo ?? false,
+                canRedo: tv.undoManager?.canRedo ?? false
+            )
         }
 
         func refreshOverlays(in tv: ScratchUITextView, force: Bool = false) {
@@ -601,9 +800,10 @@ public struct ScratchEditorView: UIViewRepresentable {
             applyAll(to: tv, palette: palette, forceTextSync: false, allowExternalUndoRegistration: false)
         }
 
-        func replaceRawRangeUndoably(_ rawRange: NSRange, with replacement: String, targetRawCaret: Int? = nil, targetRawSelection: NSRange? = nil, in tv: ScratchUITextView) {
-            if unfoldIfMutationTouchesFolded(rawRange, in: tv) { return }
-            if exceedsBufferLimit(replacing: rawRange, with: replacement) { store.showToast("Buffer reached the 1 MB limit.", isError: true); return }
+        @discardableResult
+        func replaceRawRangeUndoably(_ rawRange: NSRange, with replacement: String, targetRawCaret: Int? = nil, targetRawSelection: NSRange? = nil, in tv: ScratchUITextView) -> Bool {
+            if unfoldIfMutationTouchesFolded(rawRange, in: tv) { return false }
+            if exceedsBufferLimit(replacing: rawRange, with: replacement) { store.showToast("Buffer reached the 1 MB limit.", isError: true); return false }
             if projection.isIdentity,
                let startPos = tv.position(from: tv.beginningOfDocument, offset: rawRange.location),
                let endPos = tv.position(from: tv.beginningOfDocument, offset: rawRange.location + rawRange.length),
@@ -623,6 +823,121 @@ public struct ScratchEditorView: UIViewRepresentable {
                 let targetSel = targetRawSelection ?? NSRange(location: targetRawCaret ?? (rawRange.location + (replacement as NSString).length), length: 0)
                 applyCompactRawMutation(rawRange: rawRange, replacement: replacement, targetRawSelection: targetSel, in: tv)
             }
+            return true
+        }
+
+        func triggerLiveTextCameraScan(in tv: ScratchUITextView) {
+            guard !isPrivacyLocked else { return }
+            guard tv.window != nil else {
+                Task { @MainActor [weak self, weak tv] in
+                    guard let self, let tv, !self.isPrivacyLocked, tv.window != nil else { return }
+                    self.triggerLiveTextCameraScan(in: tv)
+                }
+                return
+            }
+            if !tv.isFirstResponder {
+                tv.becomeFirstResponder()
+            }
+            if tv.canPerformAction(#selector(UIResponder.captureTextFromCamera(_:)), withSender: nil) {
+                haptics.subtleTap()
+                tv.captureTextFromCamera(nil)
+            } else {
+                store.showToast("Camera Text Scan is unavailable on this device")
+            }
+        }
+
+        private func isDailyDividerAlreadyCheckedToday(now: Date = Date()) -> Bool {
+            let nowRef = now.timeIntervalSinceReferenceDate
+            return !lastCheckedDayKey.isEmpty && nowRef >= lastCheckedDayStart && nowRef < lastCheckedDayEnd
+        }
+
+        private func shouldCheckDailyDividerToday(now: Date = Date()) -> Bool {
+            guard preferences.dailyDateDividerEnabled else { return false }
+            if isDailyDividerAlreadyCheckedToday(now: now) {
+                return false
+            }
+            let calendar = Calendar.current
+            let startOfDay = calendar.startOfDay(for: now)
+            let endOfDay = calendar.date(byAdding: .day, value: 1, to: startOfDay) ?? startOfDay.addingTimeInterval(86_400)
+            let comps = calendar.dateComponents([.year, .month, .day], from: now)
+            let dayKey = String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+            lastCheckedDayStart = startOfDay.timeIntervalSinceReferenceDate
+            lastCheckedDayEnd = endOfDay.timeIntervalSinceReferenceDate
+            guard dayKey != lastCheckedDayKey else { return false }
+            lastCheckedDayKey = dayKey
+            return true
+        }
+
+        private func tryInsertDailyDateDividerBeforeEOFEdit(newVisibleText: String, in tv: ScratchUITextView) -> Bool {
+            guard preferences.dailyDateDividerEnabled,
+                  !isDailyDividerAlreadyCheckedToday(),
+                  projection.isIdentity,
+                  !(tv.undoManager?.isUndoing ?? false),
+                  !(tv.undoManager?.isRedoing ?? false),
+                  !newVisibleText.isEmpty else {
+                return false
+            }
+            let previousRaw = store.bufferText
+            let prevLen = (previousRaw as NSString).length
+            guard let diff = EditorTextTransforms.minimalUTF16Diff(from: previousRaw, to: newVisibleText),
+                  diff.range.length == 0,
+                  !diff.replacement.isEmpty,
+                  diff.range.location == prevLen else {
+                return false
+            }
+            let wasWhitespaceOnly = previousRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard wasWhitespaceOnly || !preferences.prependCapturesEnabled else { return false }
+
+            let now = Date()
+            guard shouldCheckDailyDividerToday(now: now) else { return false }
+            guard !ScratchbufBufferTools.bufferContainsDailyDivider(previousRaw, for: now) else { return false }
+
+            let heading = ScratchbufBufferTools.dailyDateHeading(for: now, formatMode: preferences.formatMode)
+            let sep = wasWhitespaceOnly ? "" : (previousRaw.hasSuffix("\n") ? "\n" : "\n\n")
+            let projectedBytes = (wasWhitespaceOnly ? 0 : previousRaw.utf8.count)
+                + sep.utf8.count
+                + heading.utf8.count
+                + 1
+                + diff.replacement.utf8.count
+            guard projectedBytes <= ScratchbufBranding.maxBufferBytes else { return false }
+
+            let dividedText = (wasWhitespaceOnly ? "" : (previousRaw + sep)) + heading + "\n" + diff.replacement
+            guard dividedText.utf8.count <= ScratchbufBranding.maxBufferBytes else { return false }
+            guard store.updateBufferText(dividedText, preferences: preferences) else { return false }
+
+            let endOffset = (dividedText as NSString).length
+            lastSyncedRawText = newVisibleText
+            lastSyncedRawCaret = (newVisibleText as NSString).length
+            store.requestedCursorLocation = endOffset
+            store.shouldScrollToRequestedCursor = true
+            applyAll(to: tv, palette: palette, forceTextSync: false, allowExternalUndoRegistration: true)
+            return true
+        }
+
+        private func maybeInsertDailyDateDividerOnFirstEdit(in tv: ScratchUITextView) {
+            guard preferences.dailyDateDividerEnabled else { return }
+            guard !(tv.undoManager?.isUndoing ?? false), !(tv.undoManager?.isRedoing ?? false) else { return }
+            guard !store.bufferText.isEmpty else { return }
+            guard shouldCheckDailyDividerToday() else { return }
+
+            let beforeText = store.bufferText
+            let beforeRawSel = projection.visibleToRawRange(clampedVisibleSelection(in: tv))
+            guard store.ensureDailyDateDividerIfNeeded(preferences: preferences) else { return }
+
+            let afterText = store.bufferText
+            var targetRawLoc = beforeRawSel.location
+            if let diff = EditorTextTransforms.minimalUTF16Diff(from: beforeText, to: afterText) {
+                let delta = (diff.replacement as NSString).length - diff.range.length
+                if diff.range.location < beforeRawSel.location
+                    || (diff.range.location == 0 && beforeRawSel.location == 0 && preferences.prependCapturesEnabled) {
+                    targetRawLoc = max(0, beforeRawSel.location + delta)
+                }
+            }
+            let afterLen = (afterText as NSString).length
+            targetRawLoc = min(max(0, targetRawLoc), afterLen)
+            store.requestedCursorLocation = targetRawLoc
+            store.shouldScrollToRequestedCursor = false
+            applyAll(to: tv, palette: palette, forceTextSync: false, allowExternalUndoRegistration: true)
         }
 
         // MARK: - UITextViewDelegate & F5.1 Non-Intrusive Checkbox Tap
@@ -646,27 +961,135 @@ public struct ScratchEditorView: UIViewRepresentable {
         }
 
         public func textView(_ textView: UITextView, editMenuForTextInRanges ranges: [NSValue], suggestedActions: [UIMenuElement]) -> UIMenu? {
-            guard preferences.calendarHandoffEnabled else { return UIMenu(children: suggestedActions) }
             let validRanges = ranges.map(\.rangeValue).filter { $0.location != NSNotFound }
             guard let firstRange = validRanges.first else { return UIMenu(children: suggestedActions) }
-            let range = validRanges.dropFirst().reduce(firstRange) { NSUnionRange($0, $1) }
+            let unionRange = validRanges.dropFirst().reduce(firstRange) { NSUnionRange($0, $1) }
+            return buildCustomEditMenu(for: unionRange, textView: textView, suggestedActions: suggestedActions)
+        }
+
+        private func buildCustomEditMenu(for range: NSRange, textView: UITextView, suggestedActions: [UIMenuElement]) -> UIMenu? {
             let storageLen = textView.textStorage.length
-            guard storageLen > 0 else { return UIMenu(children: suggestedActions) }
-            let ns = textView.textStorage.string as NSString
+            guard storageLen > 0, range.location != NSNotFound else { return UIMenu(children: suggestedActions) }
+            let visibleText = textView.textStorage.string
+            let ns = visibleText as NSString
             let clampedLoc = min(max(0, range.location), storageLen)
             let clampedLen = min(max(0, range.length), storageLen - clampedLoc)
-            let extractRange: NSRange = clampedLen > 0
-                ? NSRange(location: clampedLoc, length: clampedLen)
-                : EditorTextTransforms.strictLFLineContentRange(in: ns, lineRange: EditorTextTransforms.strictLFLineRange(in: ns, at: clampedLoc))
-            guard extractRange.length > 0 else { return UIMenu(children: suggestedActions) }
-            let extracted = ns.substring(with: extractRange).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !extracted.isEmpty else { return UIMenu(children: suggestedActions) }
-            let calendarAction = UIAction(title: "Add to Calendar…", image: UIImage(systemName: "calendar.badge.plus")) { [weak self] _ in
-                guard let self else { return }
-                self.haptics.subtleTap()
-                self.store.requestCalendarHandoff(for: extracted)
+            let clampedRange = NSRange(location: clampedLoc, length: clampedLen)
+            let scratchTV = textView as? ScratchUITextView
+            var customElements: [UIMenuElement] = []
+
+            if clampedRange.length > 0 {
+                let selectedText = ns.substring(with: clampedRange)
+
+                if preferences.textTransformsEnabled, let tv = scratchTV {
+                    func makeTransformAction(_ title: String, systemImage: String, transform: ScratchbufSelectionTransform) -> UIAction {
+                        UIAction(title: title, image: UIImage(systemName: systemImage)) { [weak self, weak tv] _ in
+                            guard let self, let tv else { return }
+                            self.applySelectionTransform(transform, visibleRange: clampedRange, in: tv)
+                        }
+                    }
+
+                    let caseMenu = UIMenu(
+                        title: "Case",
+                        image: UIImage(systemName: "textformat.size"),
+                        children: [
+                            makeTransformAction("UPPERCASE", systemImage: "textformat.size.larger", transform: .uppercase),
+                            makeTransformAction("lowercase", systemImage: "textformat.size.smaller", transform: .lowercase),
+                            makeTransformAction("Title Case", systemImage: "textformat.abc", transform: .titleCase),
+                        ]
+                    )
+
+                    let prefixMenu = UIMenu(
+                        title: "Toggle Prefix",
+                        image: UIImage(systemName: "list.bullet"),
+                        children: [
+                            makeTransformAction("Bullet (- )", systemImage: "list.bullet", transform: .toggleBulletPrefix),
+                            makeTransformAction("Checkbox (- [ ] )", systemImage: "checklist", transform: .toggleCheckboxPrefix),
+                            makeTransformAction("Quote (> )", systemImage: "text.quote", transform: .toggleQuotePrefix),
+                        ]
+                    )
+
+                    var transformChildren: [UIMenuElement] = [
+                        makeTransformAction("Sort A → Z", systemImage: "arrow.up.arrow.down", transform: .sortAscending),
+                        makeTransformAction("Sort Z → A", systemImage: "arrow.up.arrow.down", transform: .sortDescending),
+                        makeTransformAction("Deduplicate Lines", systemImage: "line.3.horizontal.decrease", transform: .deduplicateLines),
+                        makeTransformAction("Unwrap / Join Lines", systemImage: "text.justify.left", transform: .unwrapJoinLines),
+                        makeTransformAction("Remove Blank Lines", systemImage: "text.badge.minus", transform: .removeBlankLines),
+                        caseMenu,
+                        prefixMenu,
+                    ]
+
+                    if ScratchbufSelectionTransform.isValidJSON(selectedText) {
+                        transformChildren.append(makeTransformAction("Pretty-Print JSON", systemImage: "curlybraces", transform: .prettyPrintJSON))
+                        transformChildren.append(makeTransformAction("Minify JSON", systemImage: "curlybraces.square", transform: .minifyJSON))
+                    }
+
+                    customElements.append(UIMenu(
+                        title: "Transform",
+                        image: UIImage(systemName: "textformat"),
+                        children: transformChildren
+                    ))
+                }
+
+                if preferences.copyRichTextEnabled {
+                    let copyRichAction = UIAction(
+                        title: "Copy as Rich Text",
+                        image: UIImage(systemName: "doc.richtext")
+                    ) { [weak self] _ in
+                        guard let self else { return }
+                        self.haptics.subtleTap()
+                        self.store.copyAsRichText(selectedText, preferences: self.preferences)
+                    }
+                    customElements.append(copyRichAction)
+                }
+            } else if preferences.blockSectionActionsEnabled,
+                      let blockVisRange = ScratchbufBufferTools.blockRange(in: visibleText, around: clampedRange.location),
+                      blockVisRange.length > 0,
+                      blockVisRange.location + blockVisRange.length <= storageLen {
+                let blockText = ns.substring(with: blockVisRange)
+                let copyBlockAction = UIAction(
+                    title: "Copy Block",
+                    image: UIImage(systemName: "doc.on.doc")
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    UIPasteboard.general.string = blockText
+                    self.haptics.subtleTap()
+                    self.store.showToast("Copied block")
+                }
+                customElements.append(copyBlockAction)
+
+                if let tv = scratchTV {
+                    let copyAndClearBlockAction = UIAction(
+                        title: "Copy & Clear Block",
+                        image: UIImage(systemName: "scissors"),
+                        attributes: .destructive
+                    ) { [weak self, weak tv] _ in
+                        guard let self, let tv else { return }
+                        self.copyAndClearBlock(visibleBlockRange: blockVisRange, in: tv)
+                    }
+                    customElements.append(copyAndClearBlockAction)
+                }
             }
-            return UIMenu(children: suggestedActions + [calendarAction])
+
+            if preferences.calendarHandoffEnabled {
+                let extractRange: NSRange = clampedRange.length > 0
+                    ? clampedRange
+                    : EditorTextTransforms.strictLFLineContentRange(in: ns, lineRange: EditorTextTransforms.strictLFLineRange(in: ns, at: clampedRange.location))
+                if extractRange.length > 0 {
+                    let extracted = ns.substring(with: extractRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !extracted.isEmpty {
+                        let calendarAction = UIAction(title: "Add to Calendar…", image: UIImage(systemName: "calendar.badge.plus")) { [weak self] _ in
+                            guard let self else { return }
+                            self.haptics.subtleTap()
+                            self.store.requestCalendarHandoff(for: extracted)
+                        }
+                        customElements.append(calendarAction)
+                    }
+                }
+            }
+
+            guard !customElements.isEmpty else { return UIMenu(children: suggestedActions) }
+            return UIMenu(children: suggestedActions + customElements)
         }
 
         public func textViewWritingToolsWillBegin(_ textView: UITextView) {
@@ -750,6 +1173,9 @@ public struct ScratchEditorView: UIViewRepresentable {
             if exceedsBufferLimit(replacing: rawRange, with: text) { store.showToast("Buffer reached the 1 MB limit.", isError: true); return false }
             if !projection.isIdentity {
                 applyCompactRawMutation(rawRange: rawRange, replacement: text, allowCoalesce: true, in: scratchTV)
+                if !text.isEmpty {
+                    maybeInsertDailyDateDividerOnFirstEdit(in: scratchTV)
+                }
                 return false
             }
             pendingDirtyVisibleRange = NSRange(location: range.location, length: max(1, (text as NSString).length))
@@ -757,11 +1183,18 @@ public struct ScratchEditorView: UIViewRepresentable {
         }
 
         public func textViewDidChange(_ textView: UITextView) {
-            guard !isApplyingProgrammaticUpdate, !isWritingToolsActive, let scratchTV = textView as? ScratchUITextView, scratchTV.markedTextRange == nil else { return }
+            guard !isApplyingProgrammaticUpdate, !isWritingToolsActive, let scratchTV = textView as? ScratchUITextView else { return }
+            scratchTV.updatePlaceholder(isEmpty: scratchTV.textStorage.length == 0)
+            guard scratchTV.markedTextRange == nil else { return }
             let newVisibleText = scratchTV.text ?? ""
+            var didCommitEdit = false
             if projection.isIdentity {
+                if tryInsertDailyDateDividerBeforeEOFEdit(newVisibleText: newVisibleText, in: scratchTV) {
+                    return
+                }
                 if store.updateBufferText(newVisibleText, preferences: preferences) {
                     lastSyncedRawText = newVisibleText
+                    didCommitEdit = true
                     applyAll(to: scratchTV, palette: palette, forceTextSync: false, allowExternalUndoRegistration: false, fromTextViewDidChangeIdentity: true)
                 } else {
                     applyAll(to: scratchTV, palette: palette, forceTextSync: true, allowExternalUndoRegistration: false)
@@ -770,6 +1203,10 @@ public struct ScratchEditorView: UIViewRepresentable {
                 let rawRange = projection.visibleToRawRange(diff.range)
                 if unfoldIfMutationTouchesFolded(rawRange, in: scratchTV) { return }
                 applyCompactRawMutation(rawRange: rawRange, replacement: diff.replacement, allowCoalesce: false, in: scratchTV)
+                didCommitEdit = true
+            }
+            if didCommitEdit {
+                maybeInsertDailyDateDividerOnFirstEdit(in: scratchTV)
             }
         }
 

@@ -87,6 +87,39 @@ public final class ScratchbufPreferences {
     public var calendarHandoffEnabled: Bool {
         didSet { defaults.set(calendarHandoffEnabled, forKey: Keys.calendarHandoffEnabled) }
     }
+    public var textTransformsEnabled: Bool {
+        didSet { defaults.set(textTransformsEnabled, forKey: Keys.textTransformsEnabled) }
+    }
+    public var blockSectionActionsEnabled: Bool {
+        didSet { defaults.set(blockSectionActionsEnabled, forKey: Keys.blockSectionActionsEnabled) }
+    }
+    public var occurFilterEnabled: Bool {
+        didSet { defaults.set(occurFilterEnabled, forKey: Keys.occurFilterEnabled) }
+    }
+    public var arrangeAndSweepTasksEnabled: Bool {
+        didSet { defaults.set(arrangeAndSweepTasksEnabled, forKey: Keys.arrangeAndSweepTasksEnabled) }
+    }
+    public var copyRichTextEnabled: Bool {
+        didSet { defaults.set(copyRichTextEnabled, forKey: Keys.copyRichTextEnabled) }
+    }
+    public var cleanTrackingLinksEnabled: Bool {
+        didSet { defaults.set(cleanTrackingLinksEnabled, forKey: Keys.cleanTrackingLinksEnabled) }
+    }
+    public var dailyDateDividerEnabled: Bool {
+        didSet { defaults.set(dailyDateDividerEnabled, forKey: Keys.dailyDateDividerEnabled) }
+    }
+    public var prependCapturesEnabled: Bool {
+        didSet { defaults.set(prependCapturesEnabled, forKey: Keys.prependCapturesEnabled) }
+    }
+    public var cameraTextScanEnabled: Bool {
+        didSet { defaults.set(cameraTextScanEnabled, forKey: Keys.cameraTextScanEnabled) }
+    }
+    public var biometricLockEnabled: Bool {
+        didSet { defaults.set(biometricLockEnabled, forKey: Keys.biometricLockEnabled) }
+    }
+    public var keepScreenAwakeEnabled: Bool {
+        didSet { defaults.set(keepScreenAwakeEnabled, forKey: Keys.keepScreenAwakeEnabled) }
+    }
 
     private enum Keys {
         static let formatMode = "scratchbuf.formatMode"
@@ -106,6 +139,17 @@ public final class ScratchbufPreferences {
         static let autocorrectEnabled = "scratchbuf.autocorrectEnabled"
         static let keyboardToolbarEnabled = "scratchbuf.keyboardToolbarEnabled"
         static let calendarHandoffEnabled = "scratchbuf.calendarHandoffEnabled"
+        static let textTransformsEnabled = "scratchbuf.textTransformsEnabled"
+        static let blockSectionActionsEnabled = "scratchbuf.blockSectionActionsEnabled"
+        static let occurFilterEnabled = "scratchbuf.occurFilterEnabled"
+        static let arrangeAndSweepTasksEnabled = "scratchbuf.arrangeAndSweepTasksEnabled"
+        static let copyRichTextEnabled = "scratchbuf.copyRichTextEnabled"
+        static let cleanTrackingLinksEnabled = "scratchbuf.cleanTrackingLinksEnabled"
+        static let dailyDateDividerEnabled = "scratchbuf.dailyDateDividerEnabled"
+        static let prependCapturesEnabled = "scratchbuf.prependCapturesEnabled"
+        static let cameraTextScanEnabled = "scratchbuf.cameraTextScanEnabled"
+        static let biometricLockEnabled = "scratchbuf.biometricLockEnabled"
+        static let keepScreenAwakeEnabled = "scratchbuf.keepScreenAwakeEnabled"
     }
 
     public init(defaults: UserDefaults = .standard) {
@@ -141,6 +185,17 @@ public final class ScratchbufPreferences {
         self.autocorrectEnabled = defaults.object(forKey: Keys.autocorrectEnabled) as? Bool ?? true
         self.keyboardToolbarEnabled = defaults.object(forKey: Keys.keyboardToolbarEnabled) as? Bool ?? true
         self.calendarHandoffEnabled = defaults.object(forKey: Keys.calendarHandoffEnabled) as? Bool ?? false
+        self.textTransformsEnabled = defaults.object(forKey: Keys.textTransformsEnabled) as? Bool ?? true
+        self.blockSectionActionsEnabled = defaults.object(forKey: Keys.blockSectionActionsEnabled) as? Bool ?? true
+        self.occurFilterEnabled = defaults.object(forKey: Keys.occurFilterEnabled) as? Bool ?? false
+        self.arrangeAndSweepTasksEnabled = defaults.object(forKey: Keys.arrangeAndSweepTasksEnabled) as? Bool ?? false
+        self.copyRichTextEnabled = defaults.object(forKey: Keys.copyRichTextEnabled) as? Bool ?? false
+        self.cleanTrackingLinksEnabled = defaults.object(forKey: Keys.cleanTrackingLinksEnabled) as? Bool ?? false
+        self.dailyDateDividerEnabled = defaults.object(forKey: Keys.dailyDateDividerEnabled) as? Bool ?? false
+        self.prependCapturesEnabled = defaults.object(forKey: Keys.prependCapturesEnabled) as? Bool ?? false
+        self.cameraTextScanEnabled = defaults.object(forKey: Keys.cameraTextScanEnabled) as? Bool ?? true
+        self.biometricLockEnabled = defaults.object(forKey: Keys.biometricLockEnabled) as? Bool ?? false
+        self.keepScreenAwakeEnabled = defaults.object(forKey: Keys.keepScreenAwakeEnabled) as? Bool ?? false
     }
 
     public var isRawPlainTextMode: Bool {
@@ -150,6 +205,14 @@ public final class ScratchbufPreferences {
             && !dataDetectionEnabled
             && !autocorrectEnabled
             && !keyboardToolbarEnabled
+            && !textTransformsEnabled
+            && !blockSectionActionsEnabled
+            && !occurFilterEnabled
+            && !arrangeAndSweepTasksEnabled
+            && !copyRichTextEnabled
+            && !cleanTrackingLinksEnabled
+            && !dailyDateDividerEnabled
+            && !prependCapturesEnabled
     }
 
     public var editorBehaviorSummary: String {
@@ -160,7 +223,15 @@ public final class ScratchbufPreferences {
             && dataDetectionEnabled
             && headingFoldingEnabled
             && autocorrectEnabled
-            && keyboardToolbarEnabled {
+            && keyboardToolbarEnabled
+            && textTransformsEnabled
+            && blockSectionActionsEnabled
+            && !occurFilterEnabled
+            && !arrangeAndSweepTasksEnabled
+            && !copyRichTextEnabled
+            && !cleanTrackingLinksEnabled
+            && !dailyDateDividerEnabled
+            && !prependCapturesEnabled {
             return "Standard"
         }
         return "Custom"
@@ -174,6 +245,14 @@ public final class ScratchbufPreferences {
         headingFoldingEnabled = false
         autocorrectEnabled = false
         keyboardToolbarEnabled = false
+        textTransformsEnabled = false
+        blockSectionActionsEnabled = false
+        occurFilterEnabled = false
+        arrangeAndSweepTasksEnabled = false
+        copyRichTextEnabled = false
+        cleanTrackingLinksEnabled = false
+        dailyDateDividerEnabled = false
+        prependCapturesEnabled = false
     }
 
     public func restoreWritingDefaults() {
@@ -184,6 +263,14 @@ public final class ScratchbufPreferences {
         headingFoldingEnabled = true
         autocorrectEnabled = true
         keyboardToolbarEnabled = true
+        textTransformsEnabled = true
+        blockSectionActionsEnabled = true
+        occurFilterEnabled = false
+        arrangeAndSweepTasksEnabled = false
+        copyRichTextEnabled = false
+        cleanTrackingLinksEnabled = false
+        dailyDateDividerEnabled = false
+        prependCapturesEnabled = false
     }
 
     public func emptyBufferPlaceholderText(syncActive: Bool) -> String {
@@ -214,11 +301,35 @@ public final class ScratchbufPreferences {
         if keyboardToolbarEnabled {
             caps.append("Toolbar")
         }
+        if occurFilterEnabled {
+            caps.append("Occur")
+        }
+        if arrangeAndSweepTasksEnabled {
+            caps.append("Arrange")
+        }
+        if copyRichTextEnabled {
+            caps.append("Rich Copy")
+        }
+        if cleanTrackingLinksEnabled {
+            caps.append("Clean Links")
+        }
+        if dailyDateDividerEnabled {
+            caps.append("Daily Divider")
+        }
+        if prependCapturesEnabled {
+            caps.append("Prepend")
+        }
         if syncActive {
             caps.append("Sync")
         }
         if calendarHandoffEnabled {
             caps.append("Calendar")
+        }
+        if biometricLockEnabled {
+            caps.append("Locked")
+        }
+        if keepScreenAwakeEnabled {
+            caps.append("Awake")
         }
         return ";; This is an iOS scratch buffer.\n;; Active: \(caps.joined(separator: " · "))"
     }

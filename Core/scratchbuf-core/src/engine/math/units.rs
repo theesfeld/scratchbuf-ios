@@ -300,83 +300,167 @@ fn screen_duration_clause(clause: &str) -> Option<(bool, bool)> {
     }
 }
 
-/// Evaluate compound duration math: `1h 30m + 45m`, `ans - 15m`, `2 * 1h 30m`, `1h 30m * 2`, `3h / 2`.
+#[derive(Debug, Clone, Copy)]
+enum DurTermVal {
+    Dur(f64, bool),
+    Scalar(f64),
+}
+
+fn resolve_duration_factor<'a>(
+    seg: &'a str,
+    vars: &HashMap<String, MathVal>,
+    last_result: Option<MathVal>,
+    tok_buf: &mut Vec<Tok<'a>>,
+) -> Option<DurTermVal> {
+    if let Some((secs, has_days)) = resolve_duration_operand(seg, vars, last_result) {
+        return Some(DurTermVal::Dur(secs, has_days));
+    }
+    let eval = eval_arithmetic(seg, vars, last_result, tok_buf)?;
+    if eval.val.currency().is_some() {
+        return None;
+    }
+    eval.val.as_scalar().map(DurTermVal::Scalar)
+}
+
+fn combine_duration_factor(acc: DurTermVal, rhs: DurTermVal, is_div: bool) -> Option<DurTermVal> {
+    let out = match (acc, is_div, rhs) {
+        (DurTermVal::Dur(s, d), false, DurTermVal::Scalar(k))
+        | (DurTermVal::Scalar(k), false, DurTermVal::Dur(s, d)) => DurTermVal::Dur(s * k, d),
+        (DurTermVal::Scalar(a), false, DurTermVal::Scalar(b)) => DurTermVal::Scalar(a * b),
+        (DurTermVal::Dur(s, d), true, DurTermVal::Scalar(k)) if k != 0.0 => {
+            DurTermVal::Dur(s / k, d)
+        }
+        (DurTermVal::Scalar(a), true, DurTermVal::Scalar(b)) if b != 0.0 => {
+            DurTermVal::Scalar(a / b)
+        }
+        _ => return None,
+    };
+    match out {
+        DurTermVal::Dur(v, _) | DurTermVal::Scalar(v) if v.is_finite() => Some(out),
+        _ => None,
+    }
+}
+
+/// Evaluate a single duration multiplicative term left-to-right respecting parentheses.
+/// Returns `(seconds, has_days, used_mul_or_div)`.
+fn eval_duration_term<'a>(
+    term: &'a str,
+    vars: &HashMap<String, MathVal>,
+    last_result: Option<MathVal>,
+    tok_buf: &mut Vec<Tok<'a>>,
+) -> Option<(f64, bool, bool)> {
+    let mut paren_depth = 0usize;
+    let mut start = 0usize;
+    let mut acc: Option<DurTermVal> = None;
+    let mut pending_div = false;
+    let mut used_mul_div = false;
+
+    for (idx, ch) in term.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.checked_sub(1)?,
+            '*' | '×' | '/' | '÷' if paren_depth == 0 => {
+                let seg = term[start..idx].trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                let val = resolve_duration_factor(seg, vars, last_result, tok_buf)?;
+                acc = Some(match acc {
+                    None => val,
+                    Some(prev) => combine_duration_factor(prev, val, pending_div)?,
+                });
+                pending_div = matches!(ch, '/' | '÷');
+                used_mul_div = true;
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if paren_depth != 0 {
+        return None;
+    }
+    let tail = term[start..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    let val = resolve_duration_factor(tail, vars, last_result, tok_buf)?;
+    let final_val = match acc {
+        None => val,
+        Some(prev) => combine_duration_factor(prev, val, pending_div)?,
+    };
+    match final_val {
+        DurTermVal::Dur(secs, has_days) if secs.is_finite() => {
+            Some((secs, has_days, used_mul_div))
+        }
+        _ => None,
+    }
+}
+
+/// Evaluate compound duration math with full PEMDAS precedence:
+/// `1h 30m + 45m`, `ans - 15m`, `2 * 1h 30m`, `1h / 2 * 3`, `1h / (2 * 3)`, `3h / 2`.
 pub fn eval_duration_expr<'a>(
     clause: &'a str,
     vars: &HashMap<String, MathVal>,
     last_result: Option<MathVal>,
     tok_buf: &mut Vec<Tok<'a>>,
 ) -> Option<(f64, bool)> {
-    let (has_mul_div, has_add_sub) = screen_duration_clause(clause)?;
-
-    if has_mul_div {
-        for (op, is_div) in [('*', false), ('×', false), ('/', true), ('÷', true)] {
-            if let Some((lhs, rhs)) = clause.rsplit_once(op) {
-                let lhs_t = lhs.trim();
-                let rhs_t = rhs.trim();
-                if let Some((secs, has_days)) = resolve_duration_operand(lhs_t, vars, last_result)
-                    && let Some(eval) = eval_arithmetic(rhs_t, vars, last_result, tok_buf)
-                    && let Some(factor) = eval.val.as_scalar()
-                {
-                    if is_div && factor == 0.0 {
-                        return None;
-                    }
-                    let out = if is_div { secs / factor } else { secs * factor };
-                    if out.is_finite() {
-                        return Some((out, has_days));
-                    }
-                }
-                if !is_div
-                    && let Some((secs, has_days)) =
-                        resolve_duration_operand(rhs_t, vars, last_result)
-                    && let Some(eval) = eval_arithmetic(lhs_t, vars, last_result, tok_buf)
-                    && let Some(factor) = eval.val.as_scalar()
-                {
-                    let out = factor * secs;
-                    if out.is_finite() {
-                        return Some((out, has_days));
-                    }
-                }
-            }
-        }
-    }
-
-    if !has_add_sub {
-        return None;
-    }
+    let _ = screen_duration_clause(clause)?;
 
     let mut total_secs = 0.0f64;
     let mut has_days = false;
     let mut sign = 1.0f64;
     let mut start = 0usize;
-    let mut has_op = false;
+    let mut paren_depth = 0usize;
+    let mut prev_non_ws: Option<char> = None;
+    let mut has_add_op = false;
+    let mut has_mul_op = false;
 
     for (idx, ch) in clause.char_indices() {
-        if matches!(ch, '+' | '-' | '−') {
-            let segment = clause[start..idx].trim();
-            if segment.is_empty() && start == 0 {
+        if ch == '(' {
+            paren_depth += 1;
+        } else if ch == ')' {
+            paren_depth = paren_depth.checked_sub(1)?;
+        } else if paren_depth == 0 && matches!(ch, '+' | '-' | '−') {
+            if prev_non_ws.is_none() {
                 if ch != '+' {
                     sign = -1.0;
                 }
                 start = idx + ch.len_utf8();
+                prev_non_ws = Some(ch);
                 continue;
             }
+            if matches!(prev_non_ws, Some('*' | '×' | '/' | '÷')) {
+                prev_non_ws = Some(ch);
+                continue;
+            }
+            let segment = clause[start..idx].trim();
             if segment.is_empty() {
                 return None;
             }
-            let (secs, is_day) = resolve_duration_operand(segment, vars, last_result)?;
+            let (secs, is_day, used_mul) = eval_duration_term(segment, vars, last_result, tok_buf)?;
             total_secs += sign * secs;
             has_days |= is_day;
-            has_op = true;
+            has_add_op = true;
+            has_mul_op |= used_mul;
             sign = if ch == '+' { 1.0 } else { -1.0 };
             start = idx + ch.len_utf8();
         }
+        if !ch.is_whitespace() {
+            prev_non_ws = Some(ch);
+        }
     }
-    let tail = clause[start..].trim();
-    if tail.is_empty() || !has_op {
+    if paren_depth != 0 {
         return None;
     }
-    let (secs, is_day) = resolve_duration_operand(tail, vars, last_result)?;
+    let tail = clause[start..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    let (secs, is_day, used_mul) = eval_duration_term(tail, vars, last_result, tok_buf)?;
+    has_mul_op |= used_mul;
+    if !has_add_op && !has_mul_op {
+        return None;
+    }
     total_secs += sign * secs;
     has_days |= is_day;
     total_secs.is_finite().then_some((total_secs, has_days))
@@ -549,10 +633,16 @@ pub fn eval_conversion<'a>(
         && let Some(one_word) = lookup_unit(last_word)
     {
         (before_last, one_word)
-    } else if let Some((_, unit_part)) = split_attached_number_unit(last_word)
+    } else if before_last.is_empty()
+        && let Some((num_part, unit_part)) = split_attached_number_unit(last_word)
         && let Some(attached) = lookup_unit(unit_part)
     {
-        (&lhs[..lhs.len() - unit_part.len()], attached)
+        (num_part, attached)
+    } else if lhs.starts_with('(')
+        && let Some((num_part, unit_part)) = split_attached_number_unit(lhs)
+        && let Some(attached) = lookup_unit(unit_part)
+    {
+        (num_part, attached)
     } else {
         return None;
     };

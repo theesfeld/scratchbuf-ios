@@ -42,9 +42,10 @@ everything stays local on your device by default (zero accounts, zero tracking, 
 
 - **one persistent buffer**: saves automatically off the main thread, restores your cursor and scroll spot, and keeps searchable archive snapshots (automatic safety net plus manual checkpoints).
 - **inline `=` math**: type `5+5=`, `200 + 15%=`, `0xff to bin=`, `2026-12-31 - 2026-12-21=`, `1h 30m + 45m=`, or `60 mph to km/h=` right inside your notes to get a live ghost answer after `=`. tap it, press `Tab`, or hit `Return` to keep it.
-- **formatting & folding**: pick `None`, `Markdown` (default), or `Org-Mode` (`TODO`/`DONE` cycling + auto-synced progress cookies) in settings — mutually exclusive, with unified `#` / `*` heading folding and a quick heading jumper.
-- **clean pasting, attachments & live sync**: one-tap plain-text paste, share-sheet `"Append to *scratch*"` for text, links, photos, and PDFs, `.org`/`.md`/`.txt` import & export, and optional live two-way iCloud/Files file or folder sync (off by default).
-- **widgets, spotlight & shortcuts**: interactive checkbox Home/Lock Screen widgets, opt-out CoreSpotlight search, Control Center quick-capture, and Siri Shortcuts (append, read, search, math, archive & clear).
+- **formatting & folding**: pick `None`, `Markdown` (default), or `Org-Mode` (`TODO`/`DONE` cycling + auto-synced progress cookies) in settings — mutually exclusive, with unified `#` / `*` heading folding, a quick heading jumper, and swipe-to-archive sections.
+- **optional text & buffer tools**: selection transforms (`Transform ▸` for sort, deduplicate, unwrap, case, prefixes, and JSON), cursor-scoped block copy/clear, Emacs-style `Filter Lines…` (`Occur`, `⌘⇧F`), drag-to-reorder `Arrange Lines…` (`⌥↑`/`⌥↓`) + `Clear Completed Tasks`, and `Copy as Rich Text` (RTF/HTML).
+- **clean pasting, attachments & live sync**: one-tap plain-text paste (with optional tracking-link stripping, daily date dividers, and prepend-to-top capture), Live Text camera scan (`Attach → Scan Text…`), share-sheet `"Append to *scratch*"` for text, links, photos, and PDFs, `.org`/`.md`/`.txt` import & export, and optional live two-way iCloud/Files file or folder sync (off by default).
+- **privacy, widgets, spotlight & shortcuts**: opt-in Face ID / Touch ID / Passcode lock (blurs App Switcher, redacts widgets, pauses Spotlight), `Keep Screen Awake`, interactive checkbox Home/Lock Screen widgets, opt-out CoreSpotlight search, Control Center quick-capture, and Siri Shortcuts (append, read, search, math, archive & clear).
 
 ## building locally
 

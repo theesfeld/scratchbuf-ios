@@ -297,8 +297,9 @@ public struct ScratchbufDocumentIO: Sendable {
                 updatedAt: legacy.updatedAt ?? ScratchbufCodec.rfc3339UTC(),
                 snapshots: migratedSnapshots
             )
-            saveArchivesIndex(newDoc)
-            try? fm.removeItem(at: legacyArchivesURL)
+            if saveArchivesIndex(newDoc) {
+                try? fm.removeItem(at: legacyArchivesURL)
+            }
             return ScratchbufArchivesLoadResult(document: newDoc, warning: nil)
         } catch {
             let warning = quarantineFile(at: legacyArchivesURL, reason: "Failed to migrate legacy archives.json")
@@ -324,9 +325,15 @@ public struct ScratchbufDocumentIO: Sendable {
         }
     }
 
-    public func saveArchivesIndex(_ doc: ScratchbufArchiveStoreDocument) {
-        guard let data = try? ScratchbufCodec.makeSortedEncoder().encode(doc) else { return }
-        try? Self.writeProtected(data, to: archivesIndexURL)
+    @discardableResult
+    public func saveArchivesIndex(_ doc: ScratchbufArchiveStoreDocument) -> Bool {
+        do {
+            let data = try ScratchbufCodec.makeSortedEncoder().encode(doc)
+            try Self.writeProtected(data, to: archivesIndexURL)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Writes `archives/<snapshot.id>.txt` with file protection FIRST, removes any pruned body files,
@@ -481,6 +488,9 @@ public struct ScratchbufDocumentIO: Sendable {
                     }
                 }
             }
+
+            // 4. App Group ipc/staged_attachments/ orphans (> 5 minutes old and unreferenced by pending metadata)
+            _ = ScratchbufIPCStore.sweepOrphanedStagedAttachments(minAge: 300)
         }
     }
 

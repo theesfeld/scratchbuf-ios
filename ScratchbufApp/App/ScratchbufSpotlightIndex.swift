@@ -290,10 +290,10 @@ public enum ScratchbufSpotlightIndex: Sendable {
 
 /// Serializes Spotlight index updates with a depth-1 latest-value slot and 3-second debounce
 /// so rapid typing never chains tasks or pins multiple copies of a 1 MB buffer in RAM.
-private actor SpotlightIndexCoordinator {
+internal actor SpotlightIndexCoordinator {
     static let shared = SpotlightIndexCoordinator()
 
-    private static let debounceDuration: Duration = .seconds(3)
+    static let defaultDebounceDuration: Duration = .seconds(3)
     private static let clearedFingerprint = "__EMPTY__"
 
     private enum PendingRequest: Sendable {
@@ -301,10 +301,45 @@ private actor SpotlightIndexCoordinator {
         case clear
     }
 
+    private let debounceDuration: Duration
+    private let isIndexingAvailable: @Sendable () -> Bool
+    private let deleteDomain: @Sendable (String) async throws -> Void
+    private let indexChunks: @Sendable ([ScratchbufSpotlightIndex.SectionChunk]) async throws -> Void
+
     private var pendingRequest: PendingRequest?
     private var debounceTask: Task<Void, Never>?
+    private var drainTask: Task<Void, Never>?
     private var isDraining: Bool = false
-    private var lastIndexedFingerprint: String?
+    internal private(set) var lastIndexedFingerprint: String?
+
+    init(
+        debounceDuration: Duration = SpotlightIndexCoordinator.defaultDebounceDuration,
+        isIndexingAvailable: @escaping @Sendable () -> Bool = { CSSearchableIndex.isIndexingAvailable() },
+        deleteDomain: @escaping @Sendable (String) async throws -> Void = { domain in
+            try await CSSearchableIndex.default().deleteSearchableItems(withDomainIdentifiers: [domain])
+        },
+        indexChunks: @escaping @Sendable ([ScratchbufSpotlightIndex.SectionChunk]) async throws -> Void = { chunks in
+            let items: [CSSearchableItem] = chunks.map { chunk in
+                let attributeSet = CSSearchableItemAttributeSet(contentType: .plainText)
+                attributeSet.title = chunk.title
+                attributeSet.contentDescription = chunk.snippet
+                attributeSet.keywords = ["scratch", "notes"]
+                let item = CSSearchableItem(
+                    uniqueIdentifier: "\(ScratchbufSpotlightIndex.itemIDPrefix)\(chunk.utf16Offset)",
+                    domainIdentifier: ScratchbufSpotlightIndex.domainIdentifier,
+                    attributeSet: attributeSet
+                )
+                item.expirationDate = .distantFuture
+                return item
+            }
+            try await CSSearchableIndex.default().indexSearchableItems(items)
+        }
+    ) {
+        self.debounceDuration = debounceDuration
+        self.isIndexingAvailable = isIndexingAvailable
+        self.deleteDomain = deleteDomain
+        self.indexChunks = indexChunks
+    }
 
     func scheduleReindex(bufferText: String, immediate: Bool) {
         pendingRequest = .reindex(bufferText)
@@ -314,8 +349,9 @@ private actor SpotlightIndexCoordinator {
         if immediate {
             startDrainIfNeeded()
         } else {
+            let delay = debounceDuration
             debounceTask = Task {
-                try? await Task.sleep(for: Self.debounceDuration)
+                try? await Task.sleep(for: delay)
                 guard !Task.isCancelled else { return }
                 self.onDebounceElapsed()
             }
@@ -329,6 +365,15 @@ private actor SpotlightIndexCoordinator {
         startDrainIfNeeded()
     }
 
+    internal func waitForCurrentDrain() async {
+        while let current = drainTask {
+            await current.value
+            if drainTask == nil && pendingRequest == nil {
+                break
+            }
+        }
+    }
+
     private func onDebounceElapsed() {
         debounceTask = nil
         startDrainIfNeeded()
@@ -337,13 +382,16 @@ private actor SpotlightIndexCoordinator {
     private func startDrainIfNeeded() {
         guard !isDraining else { return }
         isDraining = true
-        Task(priority: .utility) {
+        drainTask = Task(priority: .utility) {
             await self.drainLoop()
         }
     }
 
     private func drainLoop() async {
-        defer { isDraining = false }
+        defer {
+            isDraining = false
+            drainTask = nil
+        }
         while let request = pendingRequest {
             pendingRequest = nil
             switch request {
@@ -356,16 +404,19 @@ private actor SpotlightIndexCoordinator {
     }
 
     private func performClear() async {
-        guard CSSearchableIndex.isIndexingAvailable() else { return }
+        guard isIndexingAvailable() else { return }
         guard lastIndexedFingerprint != Self.clearedFingerprint else { return }
-        try? await CSSearchableIndex.default().deleteSearchableItems(
-            withDomainIdentifiers: [ScratchbufSpotlightIndex.domainIdentifier]
-        )
-        lastIndexedFingerprint = Self.clearedFingerprint
+        lastIndexedFingerprint = nil
+        do {
+            try await deleteDomain(ScratchbufSpotlightIndex.domainIdentifier)
+            lastIndexedFingerprint = Self.clearedFingerprint
+        } catch {
+            lastIndexedFingerprint = nil
+        }
     }
 
     private func performReindex(bufferText: String) async {
-        guard CSSearchableIndex.isIndexingAvailable() else { return }
+        guard isIndexingAvailable() else { return }
 
         if bufferText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             await performClear()
@@ -381,28 +432,23 @@ private actor SpotlightIndexCoordinator {
         let fingerprint = ScratchbufSpotlightIndex.chunkFingerprint(chunks)
         guard fingerprint != lastIndexedFingerprint else { return }
 
-        try? await CSSearchableIndex.default().deleteSearchableItems(
-            withDomainIdentifiers: [ScratchbufSpotlightIndex.domainIdentifier]
-        )
+        // Invalidate cached fingerprint immediately as soon as we delete existing items so
+        // an edit -> undo arriving mid-delete never skips reindexing the restored text.
+        lastIndexedFingerprint = nil
+        do {
+            try await deleteDomain(ScratchbufSpotlightIndex.domainIdentifier)
+        } catch {
+            return
+        }
 
         // If a newer request arrived while deleting, let the loop process it immediately.
         guard pendingRequest == nil else { return }
 
-        let items: [CSSearchableItem] = chunks.map { chunk in
-            let attributeSet = CSSearchableItemAttributeSet(contentType: .plainText)
-            attributeSet.title = chunk.title
-            attributeSet.contentDescription = chunk.snippet
-            attributeSet.keywords = ["scratch", "notes"]
-            let item = CSSearchableItem(
-                uniqueIdentifier: "\(ScratchbufSpotlightIndex.itemIDPrefix)\(chunk.utf16Offset)",
-                domainIdentifier: ScratchbufSpotlightIndex.domainIdentifier,
-                attributeSet: attributeSet
-            )
-            item.expirationDate = .distantFuture
-            return item
+        do {
+            try await indexChunks(chunks)
+            lastIndexedFingerprint = fingerprint
+        } catch {
+            lastIndexedFingerprint = nil
         }
-
-        try? await CSSearchableIndex.default().indexSearchableItems(items)
-        lastIndexedFingerprint = fingerprint
     }
 }

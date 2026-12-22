@@ -55,6 +55,7 @@ public final class KeyboardAccessoryBar: UIInputView {
         let palette: ScratchbufPalette
         let markdownEnabled: Bool
         let orgModeEnabled: Bool
+        let headingFoldingEnabled: Bool
         let ghostMathEnabled: Bool
         let canUndo: Bool
         let canRedo: Bool
@@ -66,6 +67,7 @@ public final class KeyboardAccessoryBar: UIInputView {
         let isHighContrast: Bool
         let markdownEnabled: Bool
         let orgModeEnabled: Bool
+        let headingFoldingEnabled: Bool
         let ghostMathEnabled: Bool
         let canUndo: Bool
         let canRedo: Bool
@@ -182,6 +184,7 @@ public final class KeyboardAccessoryBar: UIInputView {
             palette: inputs.palette,
             markdownEnabled: inputs.markdownEnabled,
             orgModeEnabled: inputs.orgModeEnabled,
+            headingFoldingEnabled: inputs.headingFoldingEnabled,
             ghostMathEnabled: inputs.ghostMathEnabled,
             canUndo: inputs.canUndo,
             canRedo: inputs.canRedo
@@ -399,6 +402,7 @@ public final class KeyboardAccessoryBar: UIInputView {
         }
         tabButton.menu = UIMenu(children: actions)
         tabButton.accessibilityLabel = foldingEnabled ? "Indent line or fold heading" : "Indent line"
+        tabButton.accessibilityHint = foldingEnabled ? "Long press for outdent or fold heading" : "Long press for outdent"
     }
 
     private func configurePill(
@@ -492,6 +496,7 @@ public final class KeyboardAccessoryBar: UIInputView {
         palette: ScratchbufPalette,
         markdownEnabled: Bool,
         orgModeEnabled: Bool,
+        headingFoldingEnabled: Bool = true,
         ghostMathEnabled: Bool,
         canUndo: Bool,
         canRedo: Bool
@@ -500,6 +505,7 @@ public final class KeyboardAccessoryBar: UIInputView {
             palette: palette,
             markdownEnabled: markdownEnabled,
             orgModeEnabled: orgModeEnabled,
+            headingFoldingEnabled: headingFoldingEnabled,
             ghostMathEnabled: ghostMathEnabled,
             canUndo: canUndo,
             canRedo: canRedo
@@ -517,6 +523,7 @@ public final class KeyboardAccessoryBar: UIInputView {
             isHighContrast: palette.isHighContrast,
             markdownEnabled: markdownEnabled,
             orgModeEnabled: orgModeEnabled,
+            headingFoldingEnabled: headingFoldingEnabled,
             ghostMathEnabled: ghostMathEnabled,
             canUndo: canUndo,
             canRedo: canRedo,
@@ -546,8 +553,9 @@ public final class KeyboardAccessoryBar: UIInputView {
         orgTodoButton.isHidden = !orgModeEnabled
         checkboxButton.isHidden = !(markdownEnabled || orgModeEnabled)
 
-        let prevFolding = (previousCache?.orgModeEnabled ?? false) || (previousCache?.markdownEnabled ?? false)
-        let nextFolding = orgModeEnabled || markdownEnabled
+        let prevFolding = ((previousCache?.orgModeEnabled ?? false) || (previousCache?.markdownEnabled ?? false))
+            && (previousCache?.headingFoldingEnabled ?? false)
+        let nextFolding = (orgModeEnabled || markdownEnabled) && headingFoldingEnabled
         if previousCache == nil || prevFolding != nextFolding {
             rebuildTabContextMenu(foldingEnabled: nextFolding)
         }

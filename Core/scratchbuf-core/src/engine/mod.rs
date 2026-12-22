@@ -1126,4 +1126,245 @@ sum=
         assert_eq!(org_sat_resp.headings.len(), 1);
         assert_eq!(org_sat_resp.checkboxes.len(), 2); // OrgTodo + OrgCheckbox
     }
+
+    #[test]
+    fn regression_audit_348_eq_hijacking_and_non_math_chains() {
+        let opts = AnalyzeOptions::default();
+
+        // 1a. `==` and `===` in prose must NEVER bind variables, highlight assignments, or set ans
+        for op in ["==", "==="] {
+            let input = format!("status {op} 200\nstatus + 1=\nans + 1=\n");
+            let resp = analyze(&input, &opts);
+            assert!(resp.ghosts.is_empty(), "{op} must not emit ghosts: {:?}", resp.ghosts);
+            assert!(
+                !resp.spans.iter().any(|s| s.kind == SpanKind::MathAssignment),
+                "{op} must not emit MathAssignment"
+            );
+        }
+
+        // 1b. `if status == 200` must not pollute vertical `sum=` accumulator
+        let agg_resp = analyze("10\n20\nif status == 200\nsum=\n", &opts);
+        assert_eq!(agg_resp.ghosts.len(), 1);
+        assert_eq!(agg_resp.ghosts[0].formatted_result, "30");
+
+        // 1c. Non-math `env = prod = 1` must NOT bind `env` or pollute `ans`/`sum=`
+        let chain_resp = analyze("10\nenv = prod = 1\nenv + 1=\nsum=\n", &opts);
+        assert_eq!(chain_resp.ghosts.len(), 1);
+        assert_eq!(chain_resp.ghosts[0].line, 3);
+        assert_eq!(chain_resp.ghosts[0].formatted_result, "10");
+        assert!(!chain_resp.spans.iter().any(|s| s.kind == SpanKind::MathAssignment));
+
+        // 1d. Valid committed assign+eval (`total = 10 + 5 = 15`) MUST still bind, highlight, and feed ans/sum
+        let valid_resp = analyze("total = 10 + 5 = 15\ntotal * 2=\n", &opts);
+        assert_eq!(valid_resp.ghosts.len(), 1);
+        assert_eq!(valid_resp.ghosts[0].formatted_result, "30");
+        assert_eq!(
+            valid_resp
+                .spans
+                .iter()
+                .filter(|s| s.kind == SpanKind::MathAssignment)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn regression_audit_348_duration_pemdas_and_mixed_dimensions() {
+        let opts = AnalyzeOptions::default();
+        let input = "\
+1h / 2 * 3=
+d = 1h
+d / 2 * 3=
+1h + 1h=
+ans / 4 * 2=
+1h / (2 * 3)=
+(3 + 2) * 1h=
+1h / 2 + 30m=
+1h / 2 + 1=
+3 + 2 * 1h=
+";
+        let resp = analyze(input, &opts);
+        let results: Vec<(u32, &str)> = resp
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                (0, "1h 30m"),
+                (2, "1h 30m"),
+                (3, "2h"),
+                (4, "1h"),
+                (5, "10m"),
+                (6, "5h"),
+                (7, "1h"),
+                // lines 8 & 9: mixed Duration + Scalar rejected cleanly
+            ]
+        );
+    }
+
+    #[test]
+    fn regression_audit_348_committed_meter_conversions_not_minutes() {
+        let opts = AnalyzeOptions::default();
+
+        // 3a. `10 ft to m = ≈ 3.05 m` keeps `ans` as scalar 3.05, NOT Duration(183s)
+        let r1 = analyze("10 ft to m = ≈ 3.05 m\nans * 2=\nans + 5=\n", &opts);
+        let g1: Vec<(u32, &str)> = r1
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(g1, vec![(1, "6.1"), (2, "11.1")]);
+
+        let r1b = analyze("10 ft to m = ≈ 3.05 m\nans + 5=\n", &opts);
+        assert_eq!(r1b.ghosts.len(), 1);
+        assert_eq!(r1b.ghosts[0].formatted_result, "8.05");
+
+        // 3b. `100 cm to m = 1 m` must NOT become Duration(60s) on `ans to s=`
+        let r2 = analyze("100 cm to m = 1 m\nans to s=\n", &opts);
+        assert!(r2.ghosts.is_empty(), "meter conversion must not convert as minutes: {:?}", r2.ghosts);
+
+        // 3c. `100 cm to m = 1 m` MUST push scalar `1` into `sum=`
+        let r3 = analyze("100 cm to m = 1 m\n2\nsum=\n", &opts);
+        assert_eq!(r3.ghosts.len(), 1);
+        assert_eq!(r3.ghosts[0].formatted_result, "3");
+
+        // 3d. Committed real durations (`1h + 30m = 1h 30m`, `60 s to min = 1 min`) still chain as Duration
+        let r4 = analyze("60 s to min = 1 min\nans to s=\n", &opts);
+        assert_eq!(r4.ghosts.len(), 1);
+        assert_eq!(r4.ghosts[0].formatted_result, "60 s");
+    }
+
+    #[test]
+    fn regression_audit_348_unit_magnitude_suffix_collision() {
+        let opts = AnalyzeOptions::default();
+        let input = "\
+500B + 500B to KB=
+1024B + 1024B to KB=
+10M + 5M to km=
+100K + 100K to C=
+(500+500)B to KB=
+(500 + 500)B to KB=
+1024B to KB=
+";
+        let resp = analyze(input, &opts);
+        let results: Vec<(u32, &str)> = resp
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                // lines 0..=3 rejected instead of misinterpreting B/M/K as 10^9/10^6/10^3
+                (4, "0.976562 KB"),
+                (5, "0.976562 KB"),
+                (6, "1 KB"),
+            ]
+        );
+    }
+
+    #[test]
+    fn regression_audit_348_org_directives_and_properties_drawers_skipped() {
+        let org_opts = AnalyzeOptions {
+            markdown_enabled: false,
+            org_mode_enabled: true,
+            ghost_math_enabled: true,
+        };
+
+        // 5a. `#+TITLE: Budget 2026` must NOT poison `sum=` or drop `$`
+        let r1 = analyze("#+TITLE: Budget 2026\n$100\n$200\nsum=\n", &org_opts);
+        assert_eq!(r1.ghosts.len(), 1);
+        assert_eq!(r1.ghosts[0].formatted_result, "$300");
+
+        // 5b. `:PROPERTIES: ... :END:` numbers must NOT poison `sum=`
+        let r2 = analyze(
+            "* Budget\n:PROPERTIES:\n:ID: 42\n:END:\n$100\n$200\nsum=\n",
+            &org_opts,
+        );
+        assert_eq!(r2.ghosts.len(), 1);
+        assert_eq!(r2.ghosts[0].formatted_result, "$300");
+
+        // 5c. Trailing-`=` inside `:PROPERTIES:` must NOT fire a ghost
+        let r3 = analyze("* Task\n:PROPERTIES:\n:CALC: 2+2=\n:END:\n", &org_opts);
+        assert!(r3.ghosts.is_empty(), "math inside :PROPERTIES: must not fire: {:?}", r3.ghosts);
+
+        // 5d. Unclosed `:PROPERTIES:` auto-closes on next `* ` heading so math after heading works
+        let r4 = analyze("* Task\n:PROPERTIES:\n:CALC: 2+2=\n* Next\n3+3=\n", &org_opts);
+        assert_eq!(r4.ghosts.len(), 1);
+        assert_eq!(r4.ghosts[0].line, 4);
+        assert_eq!(r4.ghosts[0].formatted_result, "6");
+    }
+
+    #[test]
+    fn regression_audit_348_bare_ipv6_urls_linkify() {
+        let input = "Check http://[::1]:8080/api and https://[2001:db8::1]/test. Invalid: http://[] http://[not-v6] http://[::1\n";
+
+        let md_resp = analyze(input, &AnalyzeOptions::default());
+        let md_urls: Vec<&str> = md_resp
+            .spans
+            .iter()
+            .filter_map(|s| s.target_url.as_deref())
+            .collect();
+        assert_eq!(
+            md_urls,
+            vec!["http://[::1]:8080/api", "https://[2001:db8::1]/test"]
+        );
+
+        let org_resp = analyze(
+            input,
+            &AnalyzeOptions {
+                markdown_enabled: false,
+                org_mode_enabled: true,
+                ghost_math_enabled: false,
+            },
+        );
+        let org_urls: Vec<&str> = org_resp
+            .spans
+            .iter()
+            .filter_map(|s| s.target_url.as_deref())
+            .collect();
+        assert_eq!(
+            org_urls,
+            vec!["http://[::1]:8080/api", "https://[2001:db8::1]/test"]
+        );
+    }
+
+    #[test]
+    fn regression_audit_348_markdown_nested_bold_italic_triple_close() {
+        let opts = AnalyzeOptions {
+            markdown_enabled: true,
+            org_mode_enabled: false,
+            ghost_math_enabled: false,
+        };
+
+        // 7a. `**bold *italic***`: outer MdBold on `bold *italic*` (2..15), inner MdItalic on `italic` (8..14), closing `**` dimmed at 15..17
+        let r1 = analyze("**bold *italic***\n", &opts);
+        assert!(r1.spans.iter().any(|s| s.kind == SpanKind::MdBold && s.utf16_start == 2 && s.utf16_len == 13));
+        assert!(r1.spans.iter().any(|s| s.kind == SpanKind::MdItalic && s.utf16_start == 8 && s.utf16_len == 6));
+        assert!(r1.spans.iter().any(|s| s.kind == SpanKind::MdDimSyntax && s.utf16_start == 14 && s.utf16_len == 1));
+        assert!(r1.spans.iter().any(|s| s.kind == SpanKind::MdDimSyntax && s.utf16_start == 15 && s.utf16_len == 2));
+
+        // 7b. `*italic **bold***`: outer MdItalic on `italic **bold**` (1..16), inner MdBold on `bold` (10..14), closing `*` dimmed at 16..17
+        let r2 = analyze("*italic **bold***\n", &opts);
+        assert!(r2.spans.iter().any(|s| s.kind == SpanKind::MdItalic && s.utf16_start == 1 && s.utf16_len == 15));
+        assert!(r2.spans.iter().any(|s| s.kind == SpanKind::MdBold && s.utf16_start == 10 && s.utf16_len == 4));
+        assert!(r2.spans.iter().any(|s| s.kind == SpanKind::MdDimSyntax && s.utf16_start == 14 && s.utf16_len == 2));
+        assert!(r2.spans.iter().any(|s| s.kind == SpanKind::MdDimSyntax && s.utf16_start == 16 && s.utf16_len == 1));
+
+        // Verify spans stay strictly sorted and SBW1 wire roundtrip stays 100% lossless
+        for resp in [&r1, &r2] {
+            for w in resp.spans.windows(2) {
+                let ord = w[0]
+                    .utf16_start
+                    .cmp(&w[1].utf16_start)
+                    .then_with(|| w[1].utf16_len.cmp(&w[0].utf16_len));
+                assert!(ord.is_le(), "spans out of order: {:?} before {:?}", w[0], w[1]);
+            }
+            let encoded = wire::encode(resp);
+            let decoded = wire::decode(&encoded).expect("SBW1 wire roundtrip");
+            assert_eq!(&decoded, resp);
+        }
+    }
 }

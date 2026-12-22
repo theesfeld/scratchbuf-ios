@@ -43,6 +43,8 @@
 	<string>*scratch* uses the camera only when you choose Scan Document to save a PDF attachment.</string>
 	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
 	<string>*scratch* uses Apple's Calendar sheet only when you explicitly choose Add to Calendar on a note. It never reads your calendars.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>*scratch* uses Face ID only when you enable Require Face ID in Settings to protect your scratch buffer.</string>
 	<key>UIApplicationShortcutItems</key>
 	<array>
 		<dict>

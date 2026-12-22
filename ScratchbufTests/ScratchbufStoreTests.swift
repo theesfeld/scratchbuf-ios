@@ -4,6 +4,7 @@
 import CoreSpotlight
 import CoreTransferable
 import Foundation
+import os
 import Testing
 import UniformTypeIdentifiers
 @testable import ScratchbufApp
@@ -773,6 +774,7 @@ struct ScratchbufStoreTests {
         #expect(store.syncState.status == .active)
         #expect(store.syncState.lastErrorMessage == nil)
         #expect(store.bufferText == "Remote recovery update")
+        #expect(store.isLinkedFilePresenterRegisteredOrStarting == true)
 
         // 2. Concurrent local edit protection during conflict:
         //    Write a remote change with a FUTURE mtime, start sync, and edit locally while sync is in-flight.
@@ -938,16 +940,21 @@ struct ScratchbufStoreTests {
         #expect(prefs.spotlightIndexingEnabled == true)
 
         let targetOffset = (store.bufferText as NSString).range(of: "# Section").location
+        let revBeforeSpotlight = store.bufferRevision
+        let foldRevBeforeSpotlight = store.foldRevision
         let validActivity = NSUserActivity(activityType: CSSearchableItemActionType)
         validActivity.userInfo = [CSSearchableItemActivityIdentifier: "\(ScratchbufSpotlightIndex.itemIDPrefix)\(targetOffset)"]
         store.openSpotlightActivity(validActivity)
         #expect(store.requestedCursorLocation == targetOffset)
         #expect(store.shouldScrollToRequestedCursor == true)
+        #expect(store.bufferRevision == revBeforeSpotlight)
+        #expect(store.foldRevision == foldRevBeforeSpotlight + 1)
 
         let outOfBoundsActivity = NSUserActivity(activityType: CSSearchableItemActionType)
         outOfBoundsActivity.userInfo = [CSSearchableItemActivityIdentifier: "\(ScratchbufSpotlightIndex.itemIDPrefix)99999"]
         store.openSpotlightActivity(outOfBoundsActivity)
         #expect(store.requestedCursorLocation == (store.bufferText as NSString).length)
+        #expect(store.bufferRevision == revBeforeSpotlight)
 
         await store.waitForPendingLocalWrites()
     }
@@ -1082,22 +1089,48 @@ struct ScratchbufStoreTests {
         await store.waitForPendingLocalWrites()
     }
 
-    @Test("ScratchbufExportDocument conforms to Transferable across .plainText, .scratchbufMarkdown, and .scratchbufOrg")
+    @Test("ScratchbufExportDocument .exportingCondition matches .txt, .md, and .org cleanly")
     func exportDocumentTransfersUTF8AcrossSupportedContentTypes() async throws {
-        let sample = "# Heading\n- [ ] Ship v1.2.1 — €42\n"
+        let sample = "# Heading\n- [ ] Ship v1.2.2 — €42\n"
+        let expected = Data(sample.utf8)
+
         let mdDoc = ScratchbufExportDocument(text: sample, format: .md)
         #expect(mdDoc.content == sample)
         #expect(mdDoc.text == sample)
         #expect(mdDoc.format == .md)
-
-        let expected = Data(sample.utf8)
         #expect(try await mdDoc.exported(as: .scratchbufMarkdown) == expected)
-        #expect(try await mdDoc.exported(as: .scratchbufOrg) == expected)
-        #expect(try await mdDoc.exported(as: .plainText) == expected)
+        do {
+            _ = try await mdDoc.exported(as: .scratchbufOrg)
+            Issue.record("Expected .md export document to reject .scratchbufOrg")
+        } catch {
+            // Expected: exportingCondition gates .scratchbufOrg to format == .org
+        }
 
-        let compatDoc = ScratchbufExportDocument(content: sample)
-        #expect(compatDoc.format == .txt)
-        #expect(try await compatDoc.exported(as: .plainText) == expected)
+        let orgDoc = ScratchbufExportDocument(text: sample, format: .org)
+        #expect(orgDoc.format == .org)
+        #expect(try await orgDoc.exported(as: .scratchbufOrg) == expected)
+        do {
+            _ = try await orgDoc.exported(as: .scratchbufMarkdown)
+            Issue.record("Expected .org export document to reject .scratchbufMarkdown")
+        } catch {
+            // Expected: exportingCondition gates .scratchbufMarkdown to format == .md
+        }
+
+        let txtDoc = ScratchbufExportDocument(content: sample)
+        #expect(txtDoc.format == .txt)
+        #expect(try await txtDoc.exported(as: .plainText) == expected)
+        do {
+            _ = try await txtDoc.exported(as: .scratchbufMarkdown)
+            Issue.record("Expected .txt export document to reject .scratchbufMarkdown")
+        } catch {
+            // Expected: exportingCondition gates .scratchbufMarkdown to format == .md
+        }
+        do {
+            _ = try await txtDoc.exported(as: .scratchbufOrg)
+            Issue.record("Expected .txt export document to reject .scratchbufOrg")
+        } catch {
+            // Expected: exportingCondition gates .scratchbufOrg to format == .org
+        }
     }
 
     @Test("drainPendingIPCQueuesAsync drains appends and Quick Capture off MainActor without duplication")
@@ -1180,5 +1213,240 @@ struct ScratchbufStoreTests {
 
         await coldStore.flushPersistenceAsync(preferences: themedPrefs, reloadWidgets: true)
         #expect(coldStore.widgetTimelineReloadCount == 2)
+    }
+
+    // MARK: - Track A Hardening Regressions (Archive & Clear Ordering, Spotlight, Staged Cleanup)
+
+    @Test("ArchiveAndClearScratchIntent reflects clear while closed and partitions T1/T2/T3 appends in order")
+    func archiveAndClearOrdersPreAndPostClearAppendsAndComposedReads() async {
+        let (store, prefs, dir, _, _) = makeIsolatedStore()
+        defer {
+            ScratchbufIPCStore.testOverrideContainerURL = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        prefs.themeID = .nord
+        store.updateBufferText("Initial buffer note", preferences: prefs)
+        await store.flushPersistenceAsync(preferences: prefs, reloadWidgets: true)
+
+        let t1Append = PendingAppendItem(
+            text: "Buy milk",
+            source: .siriIntent,
+            createdAt: "2026-12-21T10:00:01.000Z"
+        )
+        let t2Clear = PendingArchiveAndClearCommand(
+            createdAt: "2026-12-21T10:00:02.000Z"
+        )
+        let t3Append = PendingAppendItem(
+            text: "Post-clear task",
+            source: .siriIntent,
+            createdAt: "2026-12-21T10:00:03.000Z"
+        )
+
+        #expect(ScratchbufIPCStore.enqueueAppend(t1Append) == true)
+        #expect(ScratchbufIPCStore.enqueueArchiveAndClear(t2Clear) == true)
+
+        // While app is closed after T2 clear (before T3), composed reads must reflect an empty buffer.
+        #expect(ScratchbufIPCStore.composedFullBufferText() == "")
+        let clearedPreview = ScratchbufIPCStore.composedPreviewItems()
+        #expect(clearedPreview.items.isEmpty)
+        #expect(clearedPreview.isEmpty == true)
+        #expect(clearedPreview.themeID == .nord)
+
+        // Enqueue T3 append after T2 clear: closed-app reads must show ONLY T3 (never pre-clear text or T1).
+        #expect(ScratchbufIPCStore.enqueueAppend(t3Append) == true)
+        #expect(ScratchbufIPCStore.composedFullBufferText() == "Post-clear task")
+        let postClearPreview = ScratchbufIPCStore.composedPreviewItems()
+        #expect(postClearPreview.items.map(\.text) == ["Post-clear task"])
+        #expect(postClearPreview.isEmpty == false)
+
+        // Async drain must archive ("Initial buffer note\n\nBuy milk"), clear, keep "Post-clear task",
+        // and delete archive_and_clear.json + pending appends after persistence completes.
+        let drained = await store.drainPendingIPCQueuesAsync(preferences: prefs)
+        await store.waitForPendingLocalWrites()
+
+        #expect(drained == 2)
+        #expect(store.bufferText == "Post-clear task")
+        #expect(store.archiveStore.snapshots.count == 1)
+        let archived = store.archiveStore.snapshots[0]
+        #expect(archived.reason == .clearBuffer)
+        #expect(store.loadArchiveText(id: archived.id) == "Initial buffer note\n\nBuy milk")
+        #expect(ScratchbufIPCStore.loadPendingArchiveAndClear() == nil)
+        #expect(ScratchbufIPCStore.loadPendingAppends().items.isEmpty)
+        #expect(ScratchbufIPCStore.composedFullBufferText() == "Post-clear task")
+
+        // Verify synchronous drainPendingIPCQueues obeys the exact same T1/T2/T3 ordering and idempotency.
+        let t4Append = PendingAppendItem(
+            text: "Sync pre-clear",
+            source: .shareExtension,
+            createdAt: "2026-12-21T11:00:01.000Z"
+        )
+        let t5Clear = PendingArchiveAndClearCommand(
+            createdAt: "2026-12-21T11:00:02.000Z"
+        )
+        let t6Append = PendingAppendItem(
+            text: "Sync post-clear",
+            source: .shareExtension,
+            createdAt: "2026-12-21T11:00:03.000Z"
+        )
+        #expect(ScratchbufIPCStore.enqueueAppend(t4Append) == true)
+        #expect(ScratchbufIPCStore.enqueueArchiveAndClear(t5Clear) == true)
+        #expect(ScratchbufIPCStore.enqueueAppend(t6Append) == true)
+
+        let syncDrainedFirst = store.drainPendingIPCQueues(preferences: prefs)
+        let syncDrainedSecond = store.drainPendingIPCQueues(preferences: prefs)
+        await store.waitForPendingLocalWrites()
+
+        #expect(syncDrainedFirst == 2)
+        #expect(syncDrainedSecond == 0)
+        #expect(store.bufferText == "Sync post-clear")
+        #expect(store.archiveStore.snapshots.count == 2)
+        #expect(store.loadArchiveText(id: store.archiveStore.snapshots[0].id) == "Post-clear task\n\nSync pre-clear")
+        #expect(ScratchbufIPCStore.loadPendingArchiveAndClear() == nil)
+    }
+
+    @Test("SpotlightIndexCoordinator clears lastIndexedFingerprint on mid-delete supersede and indexing errors")
+    func spotlightCoordinatorReindexesOnEditUndoDuringDeleteAndRetriesAfterError() async {
+        struct MockState: Sendable {
+            var deleteCalls = 0
+            var indexedBatches: [[ScratchbufSpotlightIndex.SectionChunk]] = []
+            var failNextIndex = false
+            var injectedUndo = false
+        }
+
+        struct MockSpotlightError: Error {}
+
+        let state = OSAllocatedUnfairLock<MockState>(initialState: MockState())
+        let coordinatorBox = OSAllocatedUnfairLock<SpotlightIndexCoordinator?>(initialState: nil)
+
+        let coordinator = SpotlightIndexCoordinator(
+            debounceDuration: .milliseconds(10),
+            isIndexingAvailable: { true },
+            deleteDomain: { _ in
+                let shouldInjectUndo: Bool = state.withLock { s in
+                    s.deleteCalls += 1
+                    if s.deleteCalls == 2 && !s.injectedUndo {
+                        s.injectedUndo = true
+                        return true
+                    }
+                    return false
+                }
+                if shouldInjectUndo, let coord = coordinatorBox.withLock({ $0 }) {
+                    // Simulate edit -> undo back to "alpha" while delete for "alpha\nbeta" is in-flight.
+                    await coord.scheduleReindex(bufferText: "alpha", immediate: true)
+                }
+            },
+            indexChunks: { chunks in
+                let shouldFail: Bool = state.withLock { s in
+                    if s.failNextIndex {
+                        s.failNextIndex = false
+                        return true
+                    }
+                    s.indexedBatches.append(chunks)
+                    return false
+                }
+                if shouldFail {
+                    throw MockSpotlightError()
+                }
+            }
+        )
+        coordinatorBox.withLock { $0 = coordinator }
+        defer { coordinatorBox.withLock { $0 = nil } }
+
+        // 1. Initial index of "alpha".
+        let alphaFP = ScratchbufSpotlightIndex.chunkFingerprint(ScratchbufSpotlightIndex.buildChunks(from: "alpha"))
+        await coordinator.scheduleReindex(bufferText: "alpha", immediate: true)
+        await coordinator.waitForCurrentDrain()
+        #expect(await coordinator.lastIndexedFingerprint == alphaFP)
+        #expect(state.withLock { $0.indexedBatches.count } == 1)
+
+        // 2. Edit to "alpha\nbeta" triggers delete #2, during which undo schedules "alpha".
+        //    Because lastIndexedFingerprint was cleared on delete, "alpha" MUST be re-indexed (not skipped!).
+        await coordinator.scheduleReindex(bufferText: "alpha\nbeta", immediate: true)
+        await coordinator.waitForCurrentDrain()
+        #expect(await coordinator.lastIndexedFingerprint == alphaFP)
+        let batchesAfterUndo = state.withLock { $0.indexedBatches }
+        #expect(batchesAfterUndo.count == 2)
+        #expect(batchesAfterUndo.last?.first?.snippet == "alpha")
+
+        // 3. Indexing error must leave lastIndexedFingerprint == nil so retrying the same text succeeds.
+        state.withLock { $0.failNextIndex = true }
+        await coordinator.scheduleReindex(bufferText: "gamma", immediate: true)
+        await coordinator.waitForCurrentDrain()
+        #expect(await coordinator.lastIndexedFingerprint == nil)
+
+        let gammaFP = ScratchbufSpotlightIndex.chunkFingerprint(ScratchbufSpotlightIndex.buildChunks(from: "gamma"))
+        await coordinator.scheduleReindex(bufferText: "gamma", immediate: true)
+        await coordinator.waitForCurrentDrain()
+        #expect(await coordinator.lastIndexedFingerprint == gammaFP)
+        #expect(state.withLock { $0.indexedBatches.last?.first?.snippet } == "gamma")
+    }
+
+    @Test("Staged attachment overflow pruning and launch sweep remove orphaned files without touching live items")
+    func stagedAttachmentPruningAndOrphanSweepCleanDiskCleanly() async throws {
+        let (_, _, dir, _, _) = makeIsolatedStore()
+        defer {
+            ScratchbufIPCStore.testOverrideContainerURL = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        guard let stagedDir = ScratchbufIPCStore.stagedAttachmentsDirectoryURL() else {
+            Issue.record("Expected stagedAttachmentsDirectoryURL")
+            return
+        }
+
+        // 1. Enqueue maxPendingAttachments + 2 items so the oldest 2 are pruned along with their staged binaries.
+        var stagedURLs: [URL] = []
+        let total = ScratchbufBranding.maxPendingAttachments + 2
+        for idx in 0..<total {
+            let stagedName = String(format: "staged-%02d.bin", idx)
+            let url = stagedDir.appendingPathComponent(stagedName)
+            try Data("payload-\(idx)".utf8).write(to: url)
+            stagedURLs.append(url)
+            let ts = String(format: "2026-12-21T12:00:%02d.000Z", idx)
+            let item = PendingAttachmentItem(
+                id: String(format: "att-%02d", idx),
+                stagedFilename: stagedName,
+                originalFilename: "file-\(idx).bin",
+                displayLabel: "file-\(idx).bin",
+                byteCount: 10,
+                createdAt: ts,
+                isImage: false
+            )
+            #expect(ScratchbufIPCStore.enqueuePendingAttachment(item) == true)
+        }
+
+        #expect(ScratchbufIPCStore.loadPendingAttachments().count == ScratchbufBranding.maxPendingAttachments)
+        #expect(!FileManager.default.fileExists(atPath: stagedURLs[0].path))
+        #expect(!FileManager.default.fileExists(atPath: stagedURLs[1].path))
+        #expect(FileManager.default.fileExists(atPath: stagedURLs[2].path))
+
+        // 2. Sweep removes stale (> 5 min) unreferenced orphan, preserves fresh (< 5 min) orphan & live items.
+        let now = Date()
+        let staleOrphanURL = stagedDir.appendingPathComponent("orphan-stale.bin")
+        try Data("stale".utf8).write(to: staleOrphanURL)
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-600)],
+            ofItemAtPath: staleOrphanURL.path
+        )
+
+        let freshOrphanURL = stagedDir.appendingPathComponent("orphan-fresh.bin")
+        try Data("fresh".utf8).write(to: freshOrphanURL)
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-30)],
+            ofItemAtPath: freshOrphanURL.path
+        )
+
+        // Backdate a live pending attachment binary to > 10 minutes ago — sweep must NOT delete it!
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-900)],
+            ofItemAtPath: stagedURLs[2].path
+        )
+
+        let removed = ScratchbufIPCStore.sweepOrphanedStagedAttachments(minAge: 300, now: now)
+        #expect(removed == 1)
+        #expect(!FileManager.default.fileExists(atPath: staleOrphanURL.path))
+        #expect(FileManager.default.fileExists(atPath: freshOrphanURL.path))
+        #expect(FileManager.default.fileExists(atPath: stagedURLs[2].path))
     }
 }

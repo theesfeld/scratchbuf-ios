@@ -303,7 +303,8 @@ fn parse_standalone_item_number(raw_tok: &str) -> Option<(f64, Option<Currency>)
 
 /// Parse a committed ghost RHS (`30%`, `2h 15m`, `96.56 km/h`, `0xff`, `2027-01-04`, `$1,870`)
 /// preserving `%`, `Duration`, `Date`, `Currency`, and unit-bearing results for `vars`/`ans`.
-fn parse_committed_value(rhs_raw: &str) -> Option<MathVal> {
+/// Never misparses space-separated `"<n> m"` (meters) as minutes; respects `expected_dim` when known.
+fn parse_committed_value(rhs_raw: &str, expected_dim: Option<Dim>) -> Option<MathVal> {
     let trimmed = rhs_raw
         .trim()
         .strip_prefix('≈')
@@ -320,13 +321,17 @@ fn parse_committed_value(rhs_raw: &str) -> Option<MathVal> {
     if let Some(days) = parse_iso_date(trimmed) {
         return Some(MathVal::Date(days));
     }
-    if let Some((secs, has_days)) = parse_duration_atom(trimmed) {
+    let allow_duration = expected_dim.is_none_or(|d| d == Dim::Time);
+    if allow_duration
+        && !trimmed.split_whitespace().any(|w| w == "m")
+        && let Some((secs, has_days)) = parse_duration_atom(trimmed)
+    {
         return Some(MathVal::Duration(secs, has_days));
     }
     if let Some((v, cur)) = parse_standalone_item_number(trimmed) {
         return Some(MathVal::Scalar(v, cur));
     }
-    // Number + unit result (e.g. `96.56 km/h`, `22.22 °C`, `8 fl oz`, `1,076.39 sq ft`)
+    // Number + unit result (e.g. `96.56 km/h`, `22.22 °C`, `8 fl oz`, `1,076.39 sq ft`, `3.05 m`)
     let mut words = [""; 3];
     let mut word_count = 0usize;
     for w in trimmed.split_whitespace() {
@@ -345,7 +350,7 @@ fn parse_committed_value(rhs_raw: &str) -> Option<MathVal> {
         if let Some((v, None)) = parse_standalone_item_number(words[0])
             && let Some(unit) = unit_opt
         {
-            if unit.dim == Dim::Time {
+            if unit.dim == Dim::Time && allow_duration {
                 return Some(MathVal::Duration(v * unit.to_base, unit.to_base >= 86_400.0));
             }
             return Some(MathVal::Scalar(v, None));
@@ -358,6 +363,24 @@ fn parse_committed_value(rhs_raw: &str) -> Option<MathVal> {
         return Some(MathVal::Scalar(v, None));
     }
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommittedLhs {
+    Invalid,
+    Math,
+    Unit(Dim),
+}
+
+fn resolve_committed_with_dim(rhs: &str, mut committed: MathVal, lhs: CommittedLhs) -> MathVal {
+    if let CommittedLhs::Unit(dim) = lhs
+        && dim != Dim::Time
+        && matches!(committed, MathVal::Duration(_, _))
+        && let Some(scalar) = parse_committed_value(rhs, Some(dim))
+    {
+        committed = scalar;
+    }
+    committed
 }
 
 /// Extract a standalone trailing line-item number from a list-prefix-stripped non-URL line.
@@ -425,6 +448,7 @@ struct EvalState<'a> {
     has_date_var: bool,
     md_fence: Option<(u8, usize)>,
     org_block_type: Option<&'a str>,
+    in_org_properties: bool,
     tok_buf: Vec<Tok<'a>>,
 }
 
@@ -441,6 +465,7 @@ impl<'a> EvalState<'a> {
             has_date_var: false,
             md_fence: None,
             org_block_type: None,
+            in_org_properties: false,
             tok_buf: Vec::new(),
         }
     }
@@ -472,7 +497,7 @@ impl<'a> EvalState<'a> {
         });
     }
 
-    fn try_track_code_block(&mut self, trimmed: &'a str) -> bool {
+    fn try_track_code_block(&mut self, raw: &'a str, trimmed: &'a str) -> bool {
         match self.mode {
             MarkupMode::Markdown => {
                 if let Some((f_byte, f_len)) = self.md_fence {
@@ -503,6 +528,27 @@ impl<'a> EvalState<'a> {
                         || block_type.eq_ignore_ascii_case("export"))
                 {
                     self.org_block_type = Some(block_type);
+                    self.agg.reset();
+                    return true;
+                }
+                if self.in_org_properties {
+                    let stars = raw.bytes().take_while(|&b| b == b'*').count();
+                    if (1..=12).contains(&stars) && raw.as_bytes().get(stars) == Some(&b' ') {
+                        self.in_org_properties = false;
+                    } else {
+                        if trimmed.eq_ignore_ascii_case(":end:") {
+                            self.in_org_properties = false;
+                        }
+                        self.agg.reset();
+                        return true;
+                    }
+                }
+                if trimmed.eq_ignore_ascii_case(":properties:") {
+                    self.in_org_properties = true;
+                    self.agg.reset();
+                    return true;
+                }
+                if trimmed.starts_with("#+") {
                     self.agg.reset();
                     return true;
                 }
@@ -718,14 +764,6 @@ impl<'a> EvalState<'a> {
             self.last_result = Some(val);
             return true;
         }
-        if let Some((secs, has_days)) =
-            eval_duration_expr(clause, &self.vars, self.last_result, &mut self.tok_buf)
-            && let Some((formatted, was_rounded)) = format_duration(secs, has_days)
-        {
-            self.push_ghost(line_index, utf16_offset, trailing_u16, &formatted, was_rounded);
-            self.last_result = Some(MathVal::Duration(secs, has_days));
-            return true;
-        }
         if let Some(eval) = eval_arithmetic(clause, &self.vars, self.last_result, &mut self.tok_buf)
             && eval.is_triggerable()
             && let Some((formatted, was_rounded)) = format_math_val(eval.val)
@@ -737,7 +775,42 @@ impl<'a> EvalState<'a> {
             }
             return true;
         }
+        if let Some((secs, has_days)) =
+            eval_duration_expr(clause, &self.vars, self.last_result, &mut self.tok_buf)
+            && let Some((formatted, was_rounded)) = format_duration(secs, has_days)
+        {
+            self.push_ghost(line_index, utf16_offset, trailing_u16, &formatted, was_rounded);
+            self.last_result = Some(MathVal::Duration(secs, has_days));
+            return true;
+        }
         false
+    }
+
+    fn classify_committed_lhs(&mut self, lhs: &'a str) -> CommittedLhs {
+        let (clauses, clause_len) = candidate_clauses_from_stripped(lhs);
+        for &c in &clauses[..clause_len] {
+            if let Some((l, r)) = split_to_or_in(c) {
+                if let Some((_, _, dim)) =
+                    eval_conversion(l, r, &self.vars, self.last_result, &mut self.tok_buf)
+                {
+                    return CommittedLhs::Unit(dim);
+                }
+                if eval_base_conversion(l, r, &self.vars, self.last_result, &mut self.tok_buf)
+                    .is_some()
+                {
+                    return CommittedLhs::Math;
+                }
+            }
+            if eval_arithmetic(c, &self.vars, self.last_result, &mut self.tok_buf).is_some()
+                || eval_date_expr(c, &self.vars, self.last_result, self.has_date_var).is_some()
+            {
+                return CommittedLhs::Math;
+            }
+            if eval_duration_expr(c, &self.vars, self.last_result, &mut self.tok_buf).is_some() {
+                return CommittedLhs::Unit(Dim::Time);
+            }
+        }
+        CommittedLhs::Invalid
     }
 
     fn eval_non_trailing_eq_line(&mut self, line: &LineSlice<'a>) {
@@ -748,30 +821,38 @@ impl<'a> EvalState<'a> {
             if !rhs_expr.contains('=') {
                 self.handle_single_eq_line(line, lhs_var, rhs_expr, strip_offset);
             } else if let Some((before_last, committed_rhs)) = stripped_raw.rsplit_once('=')
-                && let Some(committed) = parse_committed_value(committed_rhs)
+                && !before_last.trim_end().ends_with(['=', '!', '<', '>'])
+                && let Some(committed) = parse_committed_value(committed_rhs, None)
             {
                 // Committed assign+eval (`var = expr = result`): preserve %, Duration, Currency, Date.
-                let mut bound_val = committed;
-                if let Some((var_part, mid_expr)) = before_last.split_once('=') {
+                if let Some((var_part, mid_expr)) = before_last.split_once('=')
+                    && !mid_expr.contains('=')
+                    && is_valid_var_name(var_part.trim())
+                    && let Some(re_eval) = self.eval_assign_rhs(mid_expr.trim())
+                {
                     let name = var_part.trim();
-                    let mid = mid_expr.trim();
-                    if is_valid_var_name(name) {
-                        if let Some(re_eval) = self.eval_assign_rhs(mid) {
-                            bound_val = re_eval;
-                        }
-                        self.bind_var(name, bound_val);
-                        let var_lead_ws = var_part.len() - var_part.trim_start().len();
-                        self.truncated |= push_assignment_span(
-                            &mut self.spans,
-                            line,
-                            strip_offset + var_lead_ws,
-                            name.len(),
-                        );
+                    self.bind_var(name, re_eval);
+                    let var_lead_ws = var_part.len() - var_part.trim_start().len();
+                    self.truncated |= push_assignment_span(
+                        &mut self.spans,
+                        line,
+                        strip_offset + var_lead_ws,
+                        name.len(),
+                    );
+                    self.last_result = Some(re_eval);
+                    if let MathVal::Scalar(v, c) = re_eval {
+                        self.agg.push(v, c);
                     }
-                }
-                self.last_result = Some(bound_val);
-                if let MathVal::Scalar(v, c) = bound_val {
-                    self.agg.push(v, c);
+                } else {
+                    let lhs_kind = self.classify_committed_lhs(before_last);
+                    if lhs_kind != CommittedLhs::Invalid {
+                        let final_val =
+                            resolve_committed_with_dim(committed_rhs, committed, lhs_kind);
+                        self.last_result = Some(final_val);
+                        if let MathVal::Scalar(v, c) = final_val {
+                            self.agg.push(v, c);
+                        }
+                    }
                 }
             }
         } else if let Some((v, c)) = extract_line_item_number(stripped_raw) {
@@ -788,13 +869,13 @@ impl<'a> EvalState<'a> {
     ) {
         let name = lhs_var.trim();
         let rhs = rhs_expr.trim();
-        if rhs.is_empty() {
+        if rhs.is_empty() || name.ends_with(['=', '!', '<', '>']) {
             return;
         }
 
         // Check committed aggregation (`sum = 30`, `total = $1,870`, `avg = 31`) BEFORE var binding!
         if is_agg_keyword(name)
-            && let Some(committed) = parse_committed_value(rhs)
+            && let Some(committed) = parse_committed_value(rhs, None)
         {
             self.last_result = Some(committed);
             self.agg.reset();
@@ -820,34 +901,12 @@ impl<'a> EvalState<'a> {
         }
 
         // Committed calculation (`45 + 18 = 63`, `10% + 20% = 30%`, `1h 30m + 45m = 2h 15m`, `60mph to km/h = 96.56 km/h`)
-        if let Some(committed) = parse_committed_value(rhs) {
-            let (clauses, clause_len) = candidate_clauses_from_stripped(lhs_var);
-            let mut lhs_valid_math = false;
-            for &c in &clauses[..clause_len] {
-                if eval_arithmetic(c, &self.vars, self.last_result, &mut self.tok_buf).is_some()
-                    || split_to_or_in(c).is_some_and(|(l, r)| {
-                        eval_conversion(l, r, &self.vars, self.last_result, &mut self.tok_buf)
-                            .is_some()
-                            || eval_base_conversion(
-                                l,
-                                r,
-                                &self.vars,
-                                self.last_result,
-                                &mut self.tok_buf,
-                            )
-                            .is_some()
-                    })
-                    || eval_duration_expr(c, &self.vars, self.last_result, &mut self.tok_buf)
-                        .is_some()
-                    || eval_date_expr(c, &self.vars, self.last_result, self.has_date_var).is_some()
-                {
-                    lhs_valid_math = true;
-                    break;
-                }
-            }
-            if lhs_valid_math {
-                self.last_result = Some(committed);
-                if let MathVal::Scalar(v, c) = committed {
+        if let Some(committed) = parse_committed_value(rhs, None) {
+            let lhs_kind = self.classify_committed_lhs(lhs_var);
+            if lhs_kind != CommittedLhs::Invalid {
+                let final_val = resolve_committed_with_dim(rhs, committed, lhs_kind);
+                self.last_result = Some(final_val);
+                if let MathVal::Scalar(v, c) = final_val {
                     self.agg.push(v, c);
                 }
             }
@@ -867,7 +926,7 @@ pub fn evaluate_lines(
         let raw = line.content;
         let trimmed = raw.trim();
 
-        if state.try_track_code_block(trimmed) {
+        if state.try_track_code_block(raw, trimmed) {
             continue;
         }
         if trimmed.is_empty() || is_heading_or_rule(raw, mode) {

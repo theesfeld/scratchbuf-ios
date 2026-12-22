@@ -22,6 +22,7 @@ public struct ScratchbufRootView: View {
     @Bindable var preferences: ScratchbufPreferences
     let haptics: HapticsEngine
     var importTriggerID: Int = 0
+    var isPrivacyLocked: Bool = false
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.colorSchemeContrast) private var systemContrast
@@ -36,8 +37,10 @@ public struct ScratchbufRootView: View {
     @State private var pendingFileImporterKind: ActiveFileImporterKind?
     @State private var shouldReopenSettingsOnLinkCancel = false
     @State private var showPhotosPicker = false
+    @State private var pendingPhotosPicker = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showFileExporter = false
+    @State private var pendingFileExporter = false
     @State private var exportFormat: ScratchbufExportFormat = .md
     @State private var exportDocument: ScratchbufExportDocument?
     @State private var presentedQuickLookURL: URL?
@@ -49,12 +52,14 @@ public struct ScratchbufRootView: View {
         store: ScratchbufStore,
         preferences: ScratchbufPreferences,
         haptics: HapticsEngine,
-        importTriggerID: Int = 0
+        importTriggerID: Int = 0,
+        isPrivacyLocked: Bool = false
     ) {
         self.store = store
         self.preferences = preferences
         self.haptics = haptics
         self.importTriggerID = importTriggerID
+        self.isPrivacyLocked = isPrivacyLocked
     }
 
     private var palette: ScratchbufPalette {
@@ -75,6 +80,7 @@ public struct ScratchbufRootView: View {
                 preferences: preferences,
                 palette: palette,
                 haptics: haptics,
+                isPrivacyLocked: isPrivacyLocked,
                 onHardwareShortcut: handleHardwareShortcut(_:)
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -87,8 +93,10 @@ public struct ScratchbufRootView: View {
                     preferences: preferences,
                     haptics: haptics,
                     palette: palette,
+                    onOpenOccurFilter: { presentOrQueueSheet(.occurFilter) },
                     onOpenHeadingJumper: { presentOrQueueSheet(.headingJumper) },
-                    onOpenPhotosPicker: { showPhotosPicker = true },
+                    onOpenArrangeLines: { presentOrQueueSheet(.arrangeLines) },
+                    onOpenPhotosPicker: { requestPhotosPicker() },
                     onOpenAttachFiles: { requestFileImporter(.attachFiles, fromSettings: false) },
                     onOpenDocumentScanner: { presentOrQueueSheet(.documentScanner) },
                     onShareBuffer: { presentLazyBufferShare() },
@@ -141,15 +149,29 @@ public struct ScratchbufRootView: View {
         .onChange(of: store.archivesTriggerID) { _, _ in
             presentOrQueueSheet(.archives)
         }
+        .onChange(of: store.occurFilterTriggerID) { _, _ in
+            presentOrQueueSheet(.occurFilter)
+        }
+        .onChange(of: store.arrangeLinesTriggerID) { _, _ in
+            presentOrQueueSheet(.arrangeLines)
+        }
         .onChange(of: store.exportTriggerID) { _, _ in
             presentDefaultExport()
         }
         .onChange(of: importTriggerID) { _, _ in
             requestFileImporter(.importText, fromSettings: false)
         }
+        .onChange(of: isPrivacyLocked) { _, locked in
+            if locked {
+                dismissAllPresentedModalsForPrivacyLock()
+            }
+        }
         .onChange(of: store.quickCaptureTriggerID) { _, _ in
             queuedSheet = nil
             pendingFileImporterKind = nil
+            pendingPhotosPicker = false
+            pendingFileExporter = false
+            exportDocument = nil
             pendingQuickLookURL = nil
             activeSheet = nil
             presentedQuickLookURL = nil
@@ -157,6 +179,10 @@ public struct ScratchbufRootView: View {
         .onChange(of: store.pendingImportText) { _, newText in
             // Dismiss any competing modal sheet first; `handleActiveSheetDismissed` presents
             // the confirmation dialog cleanly after UIKit finishes dismissing the sheet.
+            guard !isPrivacyLocked else {
+                showImportConfirmation = false
+                return
+            }
             guard newText != nil else {
                 showImportConfirmation = false
                 return
@@ -169,6 +195,11 @@ public struct ScratchbufRootView: View {
             }
         }
         .onChange(of: store.previewAttachmentURL) { _, newURL in
+            guard !isPrivacyLocked else {
+                pendingQuickLookURL = nil
+                presentedQuickLookURL = nil
+                return
+            }
             guard let url = newURL else {
                 pendingQuickLookURL = nil
                 if presentedQuickLookURL != nil {
@@ -245,7 +276,7 @@ public struct ScratchbufRootView: View {
         .alert(
             "Delete Attachment?",
             isPresented: Binding(
-                get: { store.pendingDeleteAttachmentFilename != nil },
+                get: { !isPrivacyLocked && store.pendingDeleteAttachmentFilename != nil },
                 set: { if !$0 { store.cancelDeleteAttachment() } }
             )
         ) {
@@ -264,7 +295,7 @@ public struct ScratchbufRootView: View {
         .confirmationDialog(
             "Import \(store.pendingImportFilename ?? "File")",
             isPresented: Binding(
-                get: { showImportConfirmation && store.pendingImportText != nil },
+                get: { !isPrivacyLocked && showImportConfirmation && store.pendingImportText != nil },
                 set: { isPresented in
                     showImportConfirmation = isPresented
                     if !isPresented {
@@ -295,7 +326,7 @@ public struct ScratchbufRootView: View {
         .confirmationDialog(
             "Link \(store.pendingLinkFilename ?? (store.pendingLinkTargetKind == .folder ? "Folder" : "File"))",
             isPresented: Binding(
-                get: { store.pendingLinkURL != nil },
+                get: { !isPrivacyLocked && store.pendingLinkURL != nil },
                 set: { if !$0 { store.cancelPendingLink() } }
             ),
             titleVisibility: .visible
@@ -349,6 +380,30 @@ public struct ScratchbufRootView: View {
 
         case .headingJumper:
             HeadingJumperSheet(
+                store: store,
+                preferences: preferences,
+                haptics: haptics,
+                palette: palette
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(palette.bgCanvas)
+            .scratchbufTrailingSheet(horizontalSizeClass: horizontalSizeClass)
+
+        case .occurFilter:
+            OccurFilterSheet(
+                store: store,
+                preferences: preferences,
+                haptics: haptics,
+                palette: palette
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(palette.bgCanvas)
+            .scratchbufTrailingSheet(horizontalSizeClass: horizontalSizeClass)
+
+        case .arrangeLines:
+            ArrangeLinesSheet(
                 store: store,
                 preferences: preferences,
                 haptics: haptics,
@@ -427,7 +482,32 @@ public struct ScratchbufRootView: View {
         }
     }
 
+    private func dismissAllPresentedModalsForPrivacyLock() {
+        queuedSheet = nil
+        pendingFileImporterKind = nil
+        shouldReopenSettingsOnLinkCancel = false
+        pendingPhotosPicker = false
+        pendingFileExporter = false
+        exportDocument = nil
+        pendingQuickLookURL = nil
+        activeSheet = nil
+        presentedQuickLookURL = nil
+        showFileImporter = false
+        showPhotosPicker = false
+        showFileExporter = false
+        showImportConfirmation = false
+        #if canImport(UIKit)
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
+        #endif
+    }
+
     private func presentOrQueueSheet(_ sheet: ActiveRootSheet) {
+        guard !isPrivacyLocked else { return }
         if activeSheet == nil {
             activeSheet = sheet
         } else if activeSheet != sheet {
@@ -437,9 +517,27 @@ public struct ScratchbufRootView: View {
     }
 
     private func handleActiveSheetDismissed() {
+        guard !isPrivacyLocked else {
+            if store.shareAttachmentURL != nil {
+                store.dismissAttachmentShare()
+            }
+            return
+        }
         if let quickLookURL = pendingQuickLookURL {
             pendingQuickLookURL = nil
             presentedQuickLookURL = quickLookURL
+            return
+        }
+        if pendingFileExporter {
+            pendingFileExporter = false
+            if exportDocument != nil {
+                showFileExporter = true
+                return
+            }
+        }
+        if pendingPhotosPicker {
+            pendingPhotosPicker = false
+            showPhotosPicker = true
             return
         }
         if let pendingImporter = pendingFileImporterKind {
@@ -462,8 +560,13 @@ public struct ScratchbufRootView: View {
     }
 
     private func requestFileImporter(_ kind: ActiveFileImporterKind, fromSettings: Bool) {
+        guard !isPrivacyLocked else { return }
         shouldReopenSettingsOnLinkCancel = fromSettings && (kind == .linkSyncFolder || kind == .linkSyncFile)
         if activeSheet != nil {
+            queuedSheet = nil
+            pendingPhotosPicker = false
+            pendingFileExporter = false
+            exportDocument = nil
             pendingFileImporterKind = kind
             activeSheet = nil
         } else {
@@ -472,18 +575,42 @@ public struct ScratchbufRootView: View {
         }
     }
 
+    private func requestPhotosPicker() {
+        guard !isPrivacyLocked else { return }
+        if activeSheet != nil {
+            queuedSheet = nil
+            pendingFileImporterKind = nil
+            pendingFileExporter = false
+            exportDocument = nil
+            pendingPhotosPicker = true
+            activeSheet = nil
+        } else {
+            showPhotosPicker = true
+        }
+    }
+
     private func presentLazyBufferShare() {
+        guard !isPrivacyLocked else { return }
         let text = store.bufferText
         guard !text.isEmpty else { return }
         presentOrQueueSheet(.shareBuffer(text))
     }
 
     private func presentDefaultExport() {
+        guard !isPrivacyLocked else { return }
         let text = store.bufferText
         guard !text.isEmpty else { return }
         exportFormat = store.exportDefaultFormat(for: preferences)
         exportDocument = ScratchbufExportDocument(content: text, format: exportFormat)
-        showFileExporter = true
+        if activeSheet != nil {
+            queuedSheet = nil
+            pendingFileImporterKind = nil
+            pendingPhotosPicker = false
+            pendingFileExporter = true
+            activeSheet = nil
+        } else {
+            showFileExporter = true
+        }
     }
 
     // MARK: - File Importer & Photo / Attachment Staging
@@ -669,6 +796,7 @@ public struct ScratchbufRootView: View {
 
     @MainActor
     private func handleHardwareShortcut(_ action: String) {
+        guard !isPrivacyLocked else { return }
         switch action {
         case "paste_append":
             haptics.subtleTap()
@@ -703,7 +831,9 @@ private struct TopChromeBar: View {
     let haptics: HapticsEngine
     let palette: ScratchbufPalette
 
+    let onOpenOccurFilter: @MainActor () -> Void
     let onOpenHeadingJumper: @MainActor () -> Void
+    let onOpenArrangeLines: @MainActor () -> Void
     let onOpenPhotosPicker: @MainActor () -> Void
     let onOpenAttachFiles: @MainActor () -> Void
     let onOpenDocumentScanner: @MainActor () -> Void
@@ -744,6 +874,7 @@ private struct TopChromeBar: View {
         GlassEffectContainer(spacing: 12) {
             HStack(spacing: 12) {
                 Menu {
+                    // Section 1: Navigation & Search
                     Section {
                         Button {
                             haptics.subtleTap()
@@ -753,13 +884,15 @@ private struct TopChromeBar: View {
                         }
                         .disabled(!store.hasBufferText)
 
-                        Button {
-                            haptics.subtleTap()
-                            store.requestJumpToBottom()
-                        } label: {
-                            Label("Jump to Bottom", systemImage: "arrow.down.to.line")
+                        if preferences.occurFilterEnabled {
+                            Button {
+                                haptics.subtleTap()
+                                onOpenOccurFilter()
+                            } label: {
+                                Label("Filter Lines…", systemImage: "line.3.horizontal.decrease.circle")
+                            }
+                            .disabled(!store.hasBufferText)
                         }
-                        .disabled(!store.hasBufferText)
 
                         if !store.headingsForJump.isEmpty {
                             Button {
@@ -772,6 +905,19 @@ private struct TopChromeBar: View {
 
                         Button {
                             haptics.subtleTap()
+                            store.requestJumpToBottom()
+                        } label: {
+                            Label("Jump to Bottom", systemImage: "arrow.down.to.line")
+                        }
+                        .disabled(!store.hasBufferText)
+                    } header: {
+                        Text(verbatim: menuStatsHeader)
+                    }
+
+                    // Section 2: Insert
+                    Section("Insert") {
+                        Button {
+                            haptics.subtleTap()
                             store.insertTimestamp(preferences: preferences)
                         } label: {
                             Label("Insert Timestamp", systemImage: "clock")
@@ -781,13 +927,12 @@ private struct TopChromeBar: View {
                             haptics.subtleTap()
                             store.pasteAndAppendFromClipboard(preferences: preferences)
                         } label: {
-                            Label("Paste & Append", systemImage: "doc.on.clipboard")
+                            Label(
+                                preferences.prependCapturesEnabled ? "Paste & Prepend" : "Paste & Append",
+                                systemImage: "doc.on.clipboard"
+                            )
                         }
-                    } header: {
-                        Text(verbatim: menuStatsHeader)
-                    }
 
-                    Section {
                         Menu {
                             Button {
                                 haptics.subtleTap()
@@ -812,11 +957,23 @@ private struct TopChromeBar: View {
                                     Label("Scan Document…", systemImage: "doc.viewfinder")
                                 }
                             }
+
+                            if preferences.cameraTextScanEnabled && ScratchEditorView.isLiveTextCameraScanSupported {
+                                Button {
+                                    haptics.subtleTap()
+                                    store.requestLiveTextScan()
+                                } label: {
+                                    Label("Scan Text…", systemImage: "text.viewfinder")
+                                }
+                            }
                             #endif
                         } label: {
                             Label("Attach", systemImage: "paperclip")
                         }
+                    }
 
+                    // Section 3: Share & Files
+                    Section("Share & Files") {
                         Button {
                             haptics.subtleTap()
                             store.copyAllToPasteboard()
@@ -824,6 +981,16 @@ private struct TopChromeBar: View {
                             Label("Copy All", systemImage: "doc.on.doc")
                         }
                         .disabled(!store.hasBufferText)
+
+                        if preferences.copyRichTextEnabled {
+                            Button {
+                                haptics.subtleTap()
+                                store.copyAsRichText(nil, preferences: preferences)
+                            } label: {
+                                Label("Copy as Rich Text", systemImage: "doc.richtext")
+                            }
+                            .disabled(!store.hasBufferText)
+                        }
 
                         Button {
                             haptics.subtleTap()
@@ -848,22 +1015,41 @@ private struct TopChromeBar: View {
                             } label: {
                                 Label("Import File…", systemImage: "square.and.arrow.down")
                             }
-
-                            if isSyncActive {
-                                Divider()
-                                Button {
-                                    haptics.subtleTap()
-                                    store.syncWithLinkedFile(preferences: preferences)
-                                } label: {
-                                    Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
-                                }
-                            }
                         } label: {
                             Label("Import & Export", systemImage: "arrow.up.arrow.down.square")
                         }
+
+                        if isSyncActive {
+                            Button {
+                                haptics.subtleTap()
+                                store.syncWithLinkedFile(preferences: preferences)
+                            } label: {
+                                Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                        }
                     }
 
-                    Section {
+                    // Section 4: Buffer
+                    Section("Buffer") {
+                        if preferences.arrangeAndSweepTasksEnabled {
+                            Button {
+                                haptics.subtleTap()
+                                onOpenArrangeLines()
+                            } label: {
+                                Label("Arrange Lines…", systemImage: "arrow.up.arrow.down")
+                            }
+                            .disabled(!store.hasBufferText)
+                        }
+
+                        if preferences.arrangeAndSweepTasksEnabled && store.completedTaskCount > 0 {
+                            Button {
+                                haptics.warning()
+                                store.sweepCompletedTasksWithUndo(preferences: preferences)
+                            } label: {
+                                Label("Clear Completed Tasks (\(store.completedTaskCount))", systemImage: "checklist.checked")
+                            }
+                        }
+
                         Button {
                             onOpenArchives()
                         } label: {
@@ -877,7 +1063,10 @@ private struct TopChromeBar: View {
                             Label("Clear Buffer", systemImage: "trash")
                         }
                         .disabled(!store.hasBufferText)
+                    }
 
+                    // Section 5: Settings (separated from destructive Clear Buffer)
+                    Section {
                         Button {
                             onOpenSettings()
                         } label: {
@@ -1079,9 +1268,10 @@ private struct HeadingJumperSheet: View {
     }
 
     private var rows: [HeadingRowItem] {
+        guard preferences.formatMode != .none else { return [] }
         let nsText = store.bufferText as NSString
         let totalLen = nsText.length
-        let allRows = store.headingsForJump.map { heading -> HeadingRowItem in
+        let allRows = store.analysis.headings.map { heading -> HeadingRowItem in
             let start = min(max(0, heading.titleUtf16Start), totalLen)
             let lineEnd = min(max(start, heading.lineUtf16Start + heading.lineUtf16Len), totalLen)
             var extracted = nsText
@@ -1108,7 +1298,11 @@ private struct HeadingJumperSheet: View {
         NavigationStack {
             Group {
                 if rows.isEmpty {
-                    ContentUnavailableView.search(text: query)
+                    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        ContentUnavailableView("No Headings", systemImage: "list.bullet.indent")
+                    } else {
+                        ContentUnavailableView.search(text: query)
+                    }
                 } else {
                     List(rows) { row in
                         Button {
@@ -1152,6 +1346,18 @@ private struct HeadingJumperSheet: View {
                         }
                         .buttonStyle(.plain)
                         .listRowBackground(palette.bgElevated)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if preferences.blockSectionActionsEnabled {
+                                Button {
+                                    haptics.warning()
+                                    store.archiveAndRemoveSection(row.heading, preferences: preferences)
+                                    dismiss()
+                                } label: {
+                                    Label("Archive", systemImage: "archivebox")
+                                }
+                                .tint(palette.accent)
+                            }
+                        }
                     }
                     .scrollContentBackground(.hidden)
                 }
@@ -1194,6 +1400,8 @@ private enum ActiveRootSheet: Identifiable, Equatable, Sendable {
     case settings
     case archives
     case headingJumper
+    case occurFilter
+    case arrangeLines
     case documentScanner
     case shareBuffer(String)
     case shareAttachment(URL)
@@ -1204,6 +1412,8 @@ private enum ActiveRootSheet: Identifiable, Equatable, Sendable {
         case .settings: "settings"
         case .archives: "archives"
         case .headingJumper: "headingJumper"
+        case .occurFilter: "occurFilter"
+        case .arrangeLines: "arrangeLines"
         case .documentScanner: "documentScanner"
         case .shareBuffer: "shareBuffer"
         case .shareAttachment(let url): "shareAttachment:\(url.absoluteString)"

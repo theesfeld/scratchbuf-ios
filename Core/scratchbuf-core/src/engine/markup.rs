@@ -250,16 +250,15 @@ fn find_delim_close(
                 run_end += 1;
             }
             let run = run_end - j;
-            if delim_len == 1 && run >= 2 {
+            if delim_len == 1 && (run == 2 || (run >= 3 && marker != b'*')) {
                 j = run_end;
                 continue;
             }
-            if run >= delim_len
-                && j > content_start
-                && !bytes[j - 1].is_ascii_whitespace()
-                && (!require_non_alnum_after || is_non_alnum_after(s, j + delim_len))
-            {
-                return Some(j);
+            if run >= delim_len && j > content_start && !bytes[j - 1].is_ascii_whitespace() {
+                let close_pos = run_end - delim_len;
+                if !require_non_alnum_after || is_non_alnum_after(s, run_end) {
+                    return Some(close_pos);
+                }
             }
             j = run_end;
             continue;

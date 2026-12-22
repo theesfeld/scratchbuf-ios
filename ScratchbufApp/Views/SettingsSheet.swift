@@ -2,6 +2,54 @@
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
 import SwiftUI
+#if canImport(LocalAuthentication)
+import LocalAuthentication
+#endif
+
+#if canImport(LocalAuthentication)
+private enum BiometricVerificationHelper {
+    static func biometryLabel() -> String {
+        let context = LAContext()
+        var error: NSError?
+        if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
+            switch context.biometryType {
+            case .faceID:
+                return "Require Face ID"
+            case .touchID:
+                return "Require Touch ID"
+            case .opticID:
+                return "Require Optic ID"
+            case .none:
+                return "Require Passcode"
+            @unknown default:
+                return "Require Passcode"
+            }
+        }
+        return "Require Passcode"
+    }
+
+    nonisolated static func authenticate(reason: String) async -> (succeeded: Bool, errorMessage: String?) {
+        let context = LAContext()
+        var canEvaluateError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &canEvaluateError) else {
+            return (false, canEvaluateError?.localizedDescription ?? "Device passcode or biometrics unavailable.")
+        }
+        do {
+            let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+            return (ok, ok ? nil : "Authentication was not completed.")
+        } catch let laError as LAError {
+            switch laError.code {
+            case .userCancel, .appCancel, .systemCancel:
+                return (false, "Verification cancelled — lock remains off.")
+            default:
+                return (false, laError.localizedDescription)
+            }
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+}
+#endif
 
 @MainActor
 private enum SettingsSyncTimestampFormatter {
@@ -32,6 +80,9 @@ public struct SettingsSheet: View {
     @State private var showCleanOrphansAlert = false
     @State private var showUnlinkConfirm = false
     @State private var orphanRefreshTask: Task<Void, Never>?
+    @State private var isVerifyingBiometrics = false
+    @State private var biometricErrorMessage: String?
+    @State private var biometricVerifyTask: Task<Void, Never>?
 
     private var formattedOrphanBytes: String {
         ByteCountFormatter.string(fromByteCount: store.orphanAttachmentsTotalBytes, countStyle: .file)
@@ -54,6 +105,39 @@ public struct SettingsSheet: View {
         preferences.themeID == .daylight
     }
 
+    private var biometricLockTitle: String {
+        #if canImport(LocalAuthentication)
+        BiometricVerificationHelper.biometryLabel()
+        #else
+        "Require Passcode"
+        #endif
+    }
+
+    private var isLiveTextCameraScanSupported: Bool {
+        #if canImport(UIKit)
+        ScratchEditorView.isLiveTextCameraScanSupported
+        #else
+        false
+        #endif
+    }
+
+    private var biometricLockBinding: Binding<Bool> {
+        Binding(
+            get: { preferences.biometricLockEnabled },
+            set: { newValue in
+                if newValue {
+                    enableBiometricLockWithVerification()
+                } else {
+                    biometricVerifyTask?.cancel()
+                    biometricVerifyTask = nil
+                    isVerifyingBiometrics = false
+                    biometricErrorMessage = nil
+                    store.setBiometricLockEnabled(false, preferences: preferences)
+                }
+            }
+        )
+    }
+
     private var spotlightBinding: Binding<Bool> {
         Binding(
             get: { preferences.spotlightIndexingEnabled },
@@ -66,7 +150,7 @@ public struct SettingsSheet: View {
     public var body: some View {
         NavigationStack {
             List {
-                // Section 1: Writing
+                // Section 1: Writing & Formatting
                 Section {
                     adaptiveChoiceRow(title: "Formatting") {
                         Picker("Formatting", selection: $preferences.formatMode) {
@@ -88,14 +172,14 @@ public struct SettingsSheet: View {
                             palette: palette
                         )
                     } label: {
-                        LabeledContent("Editor Behavior") {
+                        LabeledContent("Editor & Tools") {
                             Text(preferences.editorBehaviorSummary)
                                 .foregroundStyle(palette.fgSecondary)
                         }
                     }
                     .listRowBackground(palette.bgElevated)
                 } header: {
-                    Text("Writing")
+                    Text("Writing & Formatting")
                 } footer: {
                     Text("Choose None (plain text), Markdown (default, # heading folding), or Org-Mode (* heading folding and task states). Inline '=' evaluates math, percentages, variables, durations, and units locally.")
                 }
@@ -146,7 +230,7 @@ public struct SettingsSheet: View {
                     .listRowBackground(palette.bgElevated)
                 }
 
-                // Section 3: iCloud / Files Sync
+                // Section 3: iCloud / Files Sync & Storage
                 Section {
                     Toggle("iCloud / Files Sync", isOn: $preferences.icloudSyncEnabled)
                         .listRowBackground(palette.bgElevated)
@@ -279,31 +363,8 @@ public struct SettingsSheet: View {
                             .listRowBackground(palette.bgElevated)
                         }
                     }
-                } header: {
-                    Text("iCloud / Files Sync")
-                } footer: {
-                    Text(verbatim: "Off by default — *scratch* persists locally on this device. Enable sync to link a Sync Folder (recommended — syncs *scratch* and attachments) or a single plain-text .txt, .md, or .org file in iCloud Drive or Files.")
-                }
 
-                // Section 4: System & Privacy
-                Section {
-                    Toggle("Haptics", isOn: $preferences.hapticsEnabled)
-                        .listRowBackground(palette.bgElevated)
-
-                    Toggle("Spotlight Indexing", isOn: spotlightBinding)
-                        .listRowBackground(palette.bgElevated)
-
-                    Toggle("Calendar Handoff", isOn: $preferences.calendarHandoffEnabled)
-                        .listRowBackground(palette.bgElevated)
-                } header: {
-                    Text("System & Privacy")
-                } footer: {
-                    Text(verbatim: "Adds 'Add to Calendar…' to the text selection menu using Apple's system sheet. One-way only — *scratch* never reads your calendars. Spotlight indexing also stays strictly on-device so you can search *scratch* from the Home Screen and clears immediately when turned off.")
-                }
-
-                // Section 5: Attachment Storage (conditional)
-                if !store.orphanAttachments.isEmpty {
-                    Section {
+                    if !store.orphanAttachments.isEmpty {
                         Button(role: .destructive) {
                             haptics.subtleTap()
                             showCleanOrphansAlert = true
@@ -314,14 +375,90 @@ public struct SettingsSheet: View {
                             )
                         }
                         .listRowBackground(palette.bgElevated)
-                    } header: {
-                        Text("Storage")
-                    } footer: {
-                        Text(verbatim: "Unused attachments are files no longer referenced by *scratch* or any Archive Snapshot.")
+                    }
+                } header: {
+                    Text("iCloud / Files Sync & Storage")
+                } footer: {
+                    if store.orphanAttachments.isEmpty {
+                        Text(verbatim: "Off by default — *scratch* persists locally on this device. Enable sync to link a Sync Folder (recommended — syncs *scratch* and attachments) or a single plain-text .txt, .md, or .org file in iCloud Drive or Files.")
+                    } else {
+                        Text(verbatim: "Off by default — *scratch* persists locally on this device. Enable sync to link a Sync Folder or single plain-text file in iCloud Drive or Files. Unused attachments are files no longer referenced by *scratch* or any Archive Snapshot.")
                     }
                 }
 
-                // Section 6: About & MITNC-1.0 License
+                // Section 4: Privacy & Device
+                Section {
+                    Toggle(isOn: biometricLockBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(biometricLockTitle)
+                            if isVerifyingBiometrics {
+                                Text("Verifying…")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.fgSecondary)
+                            } else if let errorMessage = biometricErrorMessage {
+                                Text(errorMessage)
+                                    .font(.caption)
+                                    .foregroundStyle(palette.danger)
+                            }
+                        }
+                    }
+                    .disabled(isVerifyingBiometrics)
+                    .listRowBackground(palette.bgElevated)
+
+                    Toggle("Keep Screen Awake", isOn: $preferences.keepScreenAwakeEnabled)
+                        .listRowBackground(palette.bgElevated)
+
+                    Toggle("Haptics", isOn: $preferences.hapticsEnabled)
+                        .listRowBackground(palette.bgElevated)
+                } header: {
+                    Text("Privacy & Device")
+                } footer: {
+                    Text(verbatim: "Biometric Lock blurs *scratch* in the App Switcher, redacts Home and Lock Screen widgets, and pauses Spotlight indexing. Keep Screen Awake prevents auto-lock while *scratch* is active.")
+                }
+
+                // Section 5: System Integrations
+                Section {
+                    Toggle(isOn: spotlightBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Spotlight Indexing")
+                            if preferences.biometricLockEnabled {
+                                Text("Paused while Biometric Lock is on")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.fgSecondary)
+                            }
+                        }
+                    }
+                    .disabled(preferences.biometricLockEnabled)
+                    .listRowBackground(palette.bgElevated)
+
+                    let isLiveTextSupported = isLiveTextCameraScanSupported
+                    Toggle(
+                        isOn: Binding(
+                            get: { isLiveTextSupported && preferences.cameraTextScanEnabled },
+                            set: { preferences.cameraTextScanEnabled = $0 }
+                        )
+                    ) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Camera Text Scan")
+                            if !isLiveTextSupported {
+                                Text("Requires Live Text support")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.fgSecondary)
+                            }
+                        }
+                    }
+                    .disabled(!isLiveTextSupported)
+                    .listRowBackground(palette.bgElevated)
+
+                    Toggle("Calendar Handoff", isOn: $preferences.calendarHandoffEnabled)
+                        .listRowBackground(palette.bgElevated)
+                } header: {
+                    Text("System Integrations")
+                } footer: {
+                    Text(verbatim: "Spotlight Indexing stays strictly on-device and clears immediately when turned off. Camera Text Scan uses Apple's out-of-process Live Text via Attach → Scan Text…. Calendar Handoff is one-way only (Add to Calendar…) and never reads your calendars.")
+                }
+
+                // Section 6: About
                 Section {
                     NavigationLink {
                         AboutLicenseView(palette: palette)
@@ -333,6 +470,8 @@ public struct SettingsSheet: View {
                         }
                     }
                     .listRowBackground(palette.bgElevated)
+                } header: {
+                    Text("About")
                 } footer: {
                     VStack(spacing: 4) {
                         CopyrightNoticeRow(font: .caption2, color: palette.fgSecondary)
@@ -359,6 +498,9 @@ public struct SettingsSheet: View {
             }
             .onDisappear {
                 orphanRefreshTask?.cancel()
+                biometricVerifyTask?.cancel()
+                biometricVerifyTask = nil
+                isVerifyingBiometrics = false
             }
             .onChange(of: preferences.headingFoldingEnabled) { _, newValue in
                 store.setHeadingFoldingEnabled(newValue, preferences: preferences)
@@ -405,6 +547,35 @@ public struct SettingsSheet: View {
                     : "Stop syncing with this file? Your current *scratch* buffer will remain safely on this device.")
             }
         }
+    }
+
+    private func enableBiometricLockWithVerification() {
+        guard !isVerifyingBiometrics else { return }
+        #if canImport(LocalAuthentication)
+        biometricErrorMessage = nil
+        isVerifyingBiometrics = true
+        biometricVerifyTask?.cancel()
+        biometricVerifyTask = Task { @MainActor in
+            defer {
+                isVerifyingBiometrics = false
+                biometricVerifyTask = nil
+            }
+            let result = await BiometricVerificationHelper.authenticate(
+                reason: "Verify to enable *scratch* lock"
+            )
+            guard !Task.isCancelled else { return }
+            if result.succeeded {
+                biometricErrorMessage = nil
+                haptics.commitSuccess()
+                store.setBiometricLockEnabled(true, preferences: preferences)
+            } else {
+                biometricErrorMessage = result.errorMessage ?? "Verification cancelled — lock remains off."
+                haptics.warning()
+            }
+        }
+        #else
+        biometricErrorMessage = "Biometric lock is unavailable on this platform."
+        #endif
     }
 
     private func scheduleDebouncedOrphanRefresh() {
@@ -543,6 +714,7 @@ public struct EditorBehaviorSettingsView: View {
 
     public var body: some View {
         List {
+            // Section 1: Typing & Canvas
             Section {
                 Toggle("Smart Typing", isOn: $preferences.smartTypingEnabled)
                     .listRowBackground(palette.bgElevated)
@@ -569,11 +741,102 @@ public struct EditorBehaviorSettingsView: View {
                 Toggle("Keyboard Toolbar", isOn: $preferences.keyboardToolbarEnabled)
                     .listRowBackground(palette.bgElevated)
             } header: {
-                Text("Editor Behavior")
+                Text("Typing & Canvas")
             } footer: {
                 Text("Smart Typing handles list and checkbox continuation, paired brackets, and inline completion. Turn off any behavior you don't want for a quieter buffer.")
             }
 
+            // Section 2: Text & Buffer Tools
+            Section {
+                Toggle(isOn: $preferences.textTransformsEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Selection Text Transforms")
+                        Text("Sort, deduplicate, unwrap, case, prefixes, and JSON in the selection menu")
+                            .font(.caption)
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                }
+                .listRowBackground(palette.bgElevated)
+
+                Toggle(isOn: $preferences.blockSectionActionsEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Block & Section Actions")
+                        Text("Copy or clear a block at the cursor, and swipe to archive sections")
+                            .font(.caption)
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                }
+                .listRowBackground(palette.bgElevated)
+
+                Toggle(isOn: $preferences.occurFilterEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Filter Lines (Occur)")
+                        Text("Adds Filter Lines… (⌘⇧F) to view all matching lines at once")
+                            .font(.caption)
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                }
+                .listRowBackground(palette.bgElevated)
+
+                Toggle(isOn: $preferences.arrangeAndSweepTasksEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Arrange & Sweep Tasks")
+                        Text("Drag-to-reorder lines, ⌥↑/⌥↓ line moves, and Clear Completed Tasks")
+                            .font(.caption)
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                }
+                .listRowBackground(palette.bgElevated)
+
+                Toggle(isOn: $preferences.copyRichTextEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Copy as Rich Text")
+                        Text("Copies formatted Markdown or Org as RTF and HTML for Mail or Slack")
+                            .font(.caption)
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                }
+                .listRowBackground(palette.bgElevated)
+            } header: {
+                Text("Text & Buffer Tools")
+            }
+
+            // Section 3: Capture & Paste
+            Section {
+                Toggle(isOn: $preferences.cleanTrackingLinksEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Clean Tracking Links on Paste")
+                        Text("Strips utm_*, fbclid, gclid, si, and similar tracking parameters")
+                            .font(.caption)
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                }
+                .listRowBackground(palette.bgElevated)
+
+                Toggle(isOn: $preferences.dailyDateDividerEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Daily Date Divider")
+                        Text("Inserts a dated heading on your first edit or capture of a new day")
+                            .font(.caption)
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                }
+                .listRowBackground(palette.bgElevated)
+
+                Toggle(isOn: $preferences.prependCapturesEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Prepend Captures to Top")
+                        Text(verbatim: "Places Share Sheet, Siri, and Paste captures at the top of *scratch*")
+                            .font(.caption)
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                }
+                .listRowBackground(palette.bgElevated)
+            } header: {
+                Text("Capture & Paste")
+            }
+
+            // Section 4: Presets
             Section {
                 Button {
                     haptics.subtleTap()
@@ -595,12 +858,12 @@ public struct EditorBehaviorSettingsView: View {
             } header: {
                 Text("Presets")
             } footer: {
-                Text("Raw Plain Text sets Formatting to None and turns off Inline '=' Math, Smart Typing, Link Detection, Heading Folding, Autocorrect, and the Keyboard Toolbar.")
+                Text("Raw Plain Text sets Formatting to None and turns off Inline '=' Math, Smart Typing, Link Detection, Heading Folding, Autocorrect, Keyboard Toolbar, Text & Buffer Tools, and Capture & Paste transforms.")
             }
         }
         .scrollContentBackground(.hidden)
         .background(palette.bgCanvas)
-        .navigationTitle("Editor Behavior")
+        .navigationTitle("Editor & Tools")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -613,7 +876,7 @@ private struct AboutLicenseView: View {
     private static let authorWebsiteURLString = "https://theesfeld.net"
 
     private var versionString: String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "Version \(ver) (Build \(build))"
     }

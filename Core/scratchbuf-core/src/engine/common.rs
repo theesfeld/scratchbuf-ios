@@ -98,8 +98,33 @@ pub fn scan_bare_url_end(s: &str, start: usize) -> Option<usize> {
         return None;
     }
 
-    let mut end = start + scheme_len;
+    let host_start = start + scheme_len;
+    let mut end = host_start;
     let mut paren_depth: usize = 0;
+
+    // Allow RFC 3986 bracketed IPv6 host `[...]` right at `host_start` (e.g. `http://[::1]:8080/api`).
+    if bytes.get(host_start) == Some(&b'[') {
+        end = host_start + 1;
+        let mut has_colon = false;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b == b']' {
+                break;
+            }
+            if b == b':' {
+                has_colon = true;
+                end += 1;
+            } else if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'%' | b'-' | b'_' | b'~') {
+                end += 1;
+            } else {
+                return None;
+            }
+        }
+        if !has_colon || end <= host_start + 1 || bytes.get(end) != Some(&b']') {
+            return None;
+        }
+        end += 1;
+    }
 
     while end < bytes.len() {
         let b = bytes[end];
@@ -128,7 +153,6 @@ pub fn scan_bare_url_end(s: &str, start: usize) -> Option<usize> {
         }
     }
 
-    let host_start = start + scheme_len;
     while end > host_start
         && matches!(
             bytes[end - 1],

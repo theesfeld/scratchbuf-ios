@@ -458,8 +458,44 @@ final class EditorOverlayManager: NSObject {
         updateAccessibilityCustomActions(in: tv, store: store, preferences: preferences, projection: projection, visibleRange: visRange)
     }
 
+    /// Returns the trailing X coordinate (in `tv` coordinates) of the FIRST visual line fragment
+    /// covering `contentRange`, preventing multi-wrap lines with short final tails from looking clear.
+    private static func firstVisualLineMaxX(for contentRange: NSRange, in tv: ScratchUITextView) -> CGFloat? {
+        guard contentRange.length > 0 else { return nil }
+        if let startPos = tv.position(from: tv.beginningOfDocument, offset: contentRange.location),
+           let endPos = tv.position(from: tv.beginningOfDocument, offset: contentRange.location + contentRange.length),
+           let textRange = tv.textRange(from: startPos, to: endPos) {
+            let firstRect = tv.firstRect(for: textRange)
+            if !firstRect.isNull && !firstRect.isInfinite && firstRect.maxX.isFinite && firstRect.width > 0 {
+                return firstRect.maxX
+            }
+        }
+        if let tlm = tv.textLayoutManager,
+           let cm = tlm.textContentManager,
+           let startLoc = cm.location(cm.documentRange.location, offsetBy: contentRange.location) {
+            let endLoc = cm.location(startLoc, offsetBy: contentRange.length)
+            if let textRange = NSTextRange(location: startLoc, end: endLoc) {
+                tlm.ensureLayout(for: textRange)
+            }
+            if let frag = tlm.textLayoutFragment(for: startLoc),
+               let firstLine = frag.textLineFragments.first {
+                let maxX = tv.textContainerInset.left + frag.layoutFragmentFrame.minX + firstLine.typographicBounds.maxX
+                if maxX.isFinite {
+                    return maxX
+                }
+            }
+        }
+        if let endPos = tv.position(from: tv.beginningOfDocument, offset: contentRange.location + contentRange.length) {
+            let endRect = tv.caretRect(for: endPos)
+            if endRect.maxX.isFinite {
+                return endRect.maxX
+            }
+        }
+        return nil
+    }
+
     /// Computes non-occluding Ghost Pill placement: inline when space allows, otherwise checks next-line
-    /// and previous-line trailing margins so below-line fallback never covers readable text on the next line.
+    /// first visual fragment and previous-line trailing margins so below/above fallback never covers wrapped text.
     private func resolveGhostFrame(
         caretRect: CGRect,
         pillW: CGFloat,
@@ -478,19 +514,27 @@ final class EditorOverlayManager: NSObject {
         let visNS = tv.textStorage.string as NSString
         let alignedX = max(minLeft, maxRight - pillW)
         let currentLineRange = EditorTextTransforms.strictLFLineRange(in: visNS, at: visOffset)
+        let currentContent = EditorTextTransforms.strictLFLineContentRange(in: visNS, lineRange: currentLineRange)
         let nextLineStart = currentLineRange.location + currentLineRange.length
 
-        // Safe below-line placement if at EOF, next line is blank, or next line ends left of `alignedX`.
+        // Safe below-line placement if no wrapped tail of the current line sits below `caretRect`,
+        // and we are at EOF, next line is blank, or the FIRST visual line fragment of `nextLineRange` ends left of `alignedX`.
         var belowOccludesNextLine = false
-        if nextLineStart < visNS.length {
+        let currentContentEnd = currentContent.location + currentContent.length
+        if visOffset < currentContentEnd,
+           let currentEndPos = tv.position(from: tv.beginningOfDocument, offset: currentContentEnd) {
+            let currentEndRect = tv.caretRect(for: currentEndPos)
+            if currentEndRect.origin.y.isFinite
+                && (currentEndRect.midY - caretRect.midY) > max(2, caretRect.height * 0.5) {
+                belowOccludesNextLine = true
+            }
+        }
+        if !belowOccludesNextLine, nextLineStart < visNS.length {
             let nextLineRange = EditorTextTransforms.strictLFLineRange(in: visNS, at: nextLineStart)
             let nextContent = EditorTextTransforms.strictLFLineContentRange(in: visNS, lineRange: nextLineRange)
-            if nextContent.length > 0,
-               let nextEndPos = tv.position(from: tv.beginningOfDocument, offset: nextContent.location + nextContent.length) {
-                let nextEndRect = tv.caretRect(for: nextEndPos)
-                if nextEndRect.maxX.isFinite && nextEndRect.maxX + 6 > alignedX {
-                    belowOccludesNextLine = true
-                }
+            if let firstFragMaxX = Self.firstVisualLineMaxX(for: nextContent, in: tv),
+               firstFragMaxX + 6 > alignedX {
+                belowOccludesNextLine = true
             }
         }
 
@@ -499,9 +543,19 @@ final class EditorOverlayManager: NSObject {
             return (frame, true)
         }
 
-        // Fallback above-right if the space above `alignedX` is clear.
+        // Fallback above-right ONLY when `caretRect` sits on visual line 1 of the current logical line
+        // (never occlude visual line 1 of a wrapped math expression!) and the space above `alignedX` is clear.
+        var isCaretOnFirstVisualLine = false
+        if let lineStartPos = tv.position(from: tv.beginningOfDocument, offset: currentLineRange.location) {
+            let lineStartRect = tv.caretRect(for: lineStartPos)
+            if lineStartRect.origin.y.isFinite && lineStartRect.height.isFinite {
+                let lineTolerance = max(2, min(caretRect.height, lineStartRect.height) * 0.5)
+                isCaretOnFirstVisualLine = abs(caretRect.midY - lineStartRect.midY) <= lineTolerance
+            }
+        }
+
         let aboveY = caretRect.minY - pillH - 2
-        if aboveY >= tv.textContainerInset.top {
+        if isCaretOnFirstVisualLine && aboveY >= tv.textContainerInset.top {
             var aboveOccludesPrevLine = false
             if currentLineRange.location > 0 {
                 let prevLineRange = EditorTextTransforms.strictLFLineRange(in: visNS, at: currentLineRange.location - 1)
@@ -793,6 +847,16 @@ final class EditorOverlayManager: NSObject {
                     tv.setContentOffset(CGPoint(x: 0, y: max(0, maxY)), animated: animated)
                 }
             }
+        } else {
+            let clampedLoc = min(max(0, range.location), tv.textStorage.length)
+            if let pos = tv.position(from: tv.beginningOfDocument, offset: clampedLoc) {
+                let caretRect = tv.caretRect(for: pos)
+                let topChromeThreshold = tv.contentOffset.y + tv.textContainerInset.top + tv.safeAreaInsets.top
+                if caretRect.origin.y.isFinite && caretRect.minY < topChromeThreshold {
+                    let targetY = max(-tv.adjustedContentInset.top, caretRect.minY - tv.textContainerInset.top - tv.safeAreaInsets.top)
+                    tv.setContentOffset(CGPoint(x: 0, y: targetY), animated: animated)
+                }
+            }
         }
     }
 }
@@ -837,14 +901,14 @@ extension ScratchEditorView.Coordinator {
             pendingLaunchScrollRequest = nil
             didScrollToRequestedCursorOnLaunch = true
             if let rawCaret = launchScroll.rawCaret, scheduleUnfoldIfRawOffsetHidden(rawCaret, shouldScroll: true, in: tv) {
-                if launchScroll.focusKeyboard && !tv.isFirstResponder { tv.becomeFirstResponder() }
+                if launchScroll.focusKeyboard { requestQuickCaptureFocus(in: tv) }
                 if pendingFindPresentationOnLaunch { pendingFindPresentationOnLaunch = false; presentDeferredFindNavigator(in: tv) }
                 return
             }
             let visLoc = launchScroll.toBottom ? maxLen : mapRawToVisibleCaret(launchScroll.rawCaret ?? maxLen, fallbackLength: maxLen)
             let targetRange = NSRange(location: visLoc, length: 0)
             setProgrammaticSelection(targetRange, in: tv)
-            if !tv.isFirstResponder { tv.becomeFirstResponder() }
+            requestInitialAutoFocus(in: tv)
             Task { @MainActor [weak self, weak tv] in
                 guard let self, let tv, tv.bounds.height > 0 else { return }
                 tv.layoutIfNeeded()
@@ -856,7 +920,7 @@ extension ScratchEditorView.Coordinator {
             if !didScrollToRequestedCursorOnLaunch {
                 setProgrammaticSelection(NSRange(location: visLoc, length: min(store.liveCursorUtf16Length, max(0, maxLen - visLoc))), in: tv)
             }
-            if !tv.isFirstResponder { tv.becomeFirstResponder() }
+            requestInitialAutoFocus(in: tv)
             let savedScrollY = CGFloat(store.liveScrollOffsetY)
             if savedScrollY > 0 && !didScrollToRequestedCursorOnLaunch {
                 Task { @MainActor [weak self, weak tv] in
@@ -880,7 +944,7 @@ extension ScratchEditorView.Coordinator {
             let endRange = NSRange(location: maxLen, length: 0)
             setProgrammaticSelection(endRange, in: tv)
             didScrollToRequestedCursorOnLaunch = true
-            if focusKeyboard && !tv.isFirstResponder { tv.becomeFirstResponder() }
+            if focusKeyboard { requestQuickCaptureFocus(in: tv) }
             if !hasCompletedInitialLayoutRestore || tv.bounds.height <= 0 {
                 pendingLaunchScrollRequest = PendingLaunchScrollRequest(rawCaret: nil, toBottom: true, focusKeyboard: focusKeyboard)
             } else {
@@ -934,6 +998,7 @@ extension ScratchEditorView.Coordinator {
     }
 
     func triggerFindNavigator(in tv: ScratchUITextView) {
+        guard !isPrivacyLocked else { return }
         if !hasCompletedInitialLayoutRestore || tv.bounds.height <= 0 { pendingFindPresentationOnLaunch = true; return }
         if tv.window == nil { presentDeferredFindNavigator(in: tv); return }
         tv.isFindInteractionEnabled = true
@@ -942,8 +1007,8 @@ extension ScratchEditorView.Coordinator {
     }
 
     func presentDeferredFindNavigator(in tv: ScratchUITextView) {
-        Task { @MainActor [weak tv] in
-            guard let tv, tv.window != nil else { return }
+        Task { @MainActor [weak self, weak tv] in
+            guard let self, let tv, !self.isPrivacyLocked, tv.window != nil else { return }
             tv.isFindInteractionEnabled = true
             if !tv.isFirstResponder { tv.becomeFirstResponder() }
             tv.findInteraction?.presentFindNavigator(showingReplace: false)

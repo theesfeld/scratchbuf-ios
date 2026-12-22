@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
+import os
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -29,7 +30,9 @@ final class ShareViewController: UIViewController {
     private nonisolated static let maxStagedAttachmentsPerShare = 10
 
     private var hostingController: UIHostingController<ShareAppendSheet>?
-    private var uncommittedAttachments: [PendingAttachmentItem] = []
+    private var isCommitted = false
+    private var isDismissingOrCancelled = false
+    private let uncommittedStagedFilenames = OSAllocatedUnfairLock<Set<String>>(initialState: [])
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -40,9 +43,7 @@ final class ShareViewController: UIViewController {
                 guard let self else {
                     return ShareLoadedPayload(text: "", attachments: [], skippedOversizedCount: 0)
                 }
-                let payload = await self.extractSharedPayload()
-                self.uncommittedAttachments = payload.attachments
-                return payload
+                return await self.extractSharedPayload()
             },
             onAppend: { [weak self] finalText, attachments in
                 guard let self else { return false }
@@ -79,13 +80,15 @@ final class ShareViewController: UIViewController {
                     }
                 }
 
-                self.uncommittedAttachments = []
+                self.isCommitted = true
+                self.uncommittedStagedFilenames.withLock { $0.removeAll() }
                 WidgetCenter.shared.reloadTimelines(ofKind: ScratchbufBranding.previewWidgetKind)
                 self.extensionContext?.completeRequest(returningItems: nil)
                 return true
             },
             onCancel: { [weak self] in
                 guard let self else { return }
+                self.isDismissingOrCancelled = true
                 self.cleanupUncommittedAttachments()
                 self.extensionContext?.cancelRequest(
                     withError: NSError(domain: "com.theesfeld.scratchbuf.share", code: 0)
@@ -108,13 +111,57 @@ final class ShareViewController: UIViewController {
         self.hostingController = host
     }
 
-    private func cleanupUncommittedAttachments() {
-        for item in uncommittedAttachments {
-            if let fileURL = ScratchbufIPCStore.stagedAttachmentFileURL(for: item) {
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        guard !isCommitted else { return }
+        if let coordinator = transitionCoordinator {
+            coordinator.animate(alongsideTransition: nil) { [weak self] context in
+                guard let self, !context.isCancelled, !self.isCommitted else { return }
+                self.isDismissingOrCancelled = true
+                self.cleanupUncommittedAttachments()
+            }
+        } else if isBeingDismissed || isMovingFromParent {
+            isDismissingOrCancelled = true
+            cleanupUncommittedAttachments()
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        guard !isCommitted else { return }
+        isDismissingOrCancelled = true
+        cleanupUncommittedAttachments()
+    }
+
+    deinit {
+        cleanupUncommittedAttachments()
+    }
+
+    private func recordStagedAttachment(_ attachment: PendingAttachmentItem) -> Bool {
+        if isDismissingOrCancelled || Task.isCancelled {
+            if let fileURL = ScratchbufIPCStore.stagedAttachmentFileURL(for: attachment) {
                 try? FileManager.default.removeItem(at: fileURL)
             }
+            return false
         }
-        uncommittedAttachments = []
+        uncommittedStagedFilenames.withLock { _ = $0.insert(attachment.stagedFilename) }
+        return true
+    }
+
+    private nonisolated func cleanupUncommittedAttachments() {
+        let filenames = uncommittedStagedFilenames.withLock { current -> Set<String> in
+            let snapshot = current
+            current.removeAll()
+            return snapshot
+        }
+        guard !filenames.isEmpty,
+              let stagedDir = ScratchbufIPCStore.stagedAttachmentsDirectoryURL() else {
+            return
+        }
+        for filename in filenames {
+            let fileURL = stagedDir.appendingPathComponent(filename, isDirectory: false)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
     }
 
     // MARK: - Payload Extraction
@@ -139,6 +186,10 @@ final class ShareViewController: UIViewController {
             guard let providers = item.attachments else { continue }
 
             for provider in providers {
+                guard !isDismissingOrCancelled && !Task.isCancelled else {
+                    cleanupUncommittedAttachments()
+                    return ShareLoadedPayload(text: "", attachments: [], skippedOversizedCount: 0)
+                }
                 let suggestedName = provider.suggestedName
 
                 // 1. Photos & screenshots -> stage into App Group staged_attachments/
@@ -146,7 +197,9 @@ final class ShareViewController: UIViewController {
                     if stagedAttachments.count < Self.maxStagedAttachmentsPerShare {
                         switch await stageImageProvider(provider, suggestedName: suggestedName) {
                         case .staged(let attachment):
-                            stagedAttachments.append(attachment)
+                            if recordStagedAttachment(attachment) {
+                                stagedAttachments.append(attachment)
+                            }
                         case .oversized:
                             skippedOversizedCount += 1
                         case .failed:
@@ -167,7 +220,9 @@ final class ShareViewController: UIViewController {
                             isImage: false
                         ) {
                         case .staged(let attachment):
-                            stagedAttachments.append(attachment)
+                            if recordStagedAttachment(attachment) {
+                                stagedAttachments.append(attachment)
+                            }
                         case .oversized:
                             skippedOversizedCount += 1
                         case .failed:
@@ -191,10 +246,46 @@ final class ShareViewController: UIViewController {
                     }
                 }
 
-                // 4. Web URL (let UTType.fileURL fall through to background stageFileProvider in step 8)
+                // 4. Non-text file URLs -> load actual file URL via UTType.fileURL and stage file content off MainActor
+                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+                   !provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+                   !provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier),
+                   !provider.hasItemConformingToTypeIdentifier(UTType.html.identifier) {
+                    if let fileURL = await loadURL(from: provider, typeIdentifier: UTType.fileURL.identifier),
+                       fileURL.isFileURL {
+                        if stagedAttachments.count < Self.maxStagedAttachmentsPerShare {
+                            let ext = fileURL.pathExtension.isEmpty ? nil : fileURL.pathExtension
+                            let isImg = Self.isImageURL(fileURL)
+                            let result = await Task.detached(priority: .userInitiated) {
+                                Self.stageFileFromDisk(
+                                    fileURL,
+                                    suggestedName: suggestedName,
+                                    preferredExtension: ext,
+                                    isImage: isImg
+                                )
+                            }.value
+                            switch result {
+                            case .staged(let attachment):
+                                if recordStagedAttachment(attachment) {
+                                    stagedAttachments.append(attachment)
+                                }
+                                continue
+                            case .oversized:
+                                skippedOversizedCount += 1
+                                continue
+                            case .failed:
+                                break
+                            }
+                        } else {
+                            continue
+                        }
+                    }
+                }
+
+                // 4b. Web URL (and any non-text file URL advertised only under UTType.url)
                 if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
                    !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                    if let url = await loadURL(from: provider) {
+                    if let url = await loadURL(from: provider, typeIdentifier: UTType.url.identifier) {
                         if Self.isWebURL(url) {
                             if foundURL == nil {
                                 foundURL = url
@@ -216,7 +307,9 @@ final class ShareViewController: UIViewController {
                                 }.value
                                 switch result {
                                 case .staged(let attachment):
-                                    stagedAttachments.append(attachment)
+                                    if recordStagedAttachment(attachment) {
+                                        stagedAttachments.append(attachment)
+                                    }
                                 case .oversized:
                                     skippedOversizedCount += 1
                                 case .failed:
@@ -249,21 +342,24 @@ final class ShareViewController: UIViewController {
                     }
                 }
 
-                // 8. Non-text file URLs -> stage as file attachments
-                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-                   !provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+                // 8. Fallback for non-text binary file providers via a concrete non-fileURL type identifier
+                if !provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
                    !provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier),
-                   !provider.hasItemConformingToTypeIdentifier(UTType.html.identifier) {
+                   !provider.hasItemConformingToTypeIdentifier(UTType.html.identifier),
+                   let fallbackTypeID = Self.nonFileURLFallbackTypeIdentifier(for: provider) {
                     if stagedAttachments.count < Self.maxStagedAttachmentsPerShare {
+                        let preferredExt = UTType(fallbackTypeID)?.preferredFilenameExtension
                         switch await stageFileProvider(
                             provider,
-                            typeIdentifier: UTType.fileURL.identifier,
+                            typeIdentifier: fallbackTypeID,
                             suggestedName: suggestedName,
-                            preferredExtension: nil,
+                            preferredExtension: preferredExt,
                             isImage: false
                         ) {
                         case .staged(let attachment):
-                            stagedAttachments.append(attachment)
+                            if recordStagedAttachment(attachment) {
+                                stagedAttachments.append(attachment)
+                            }
                         case .oversized:
                             skippedOversizedCount += 1
                         case .failed:
@@ -287,7 +383,9 @@ final class ShareViewController: UIViewController {
                             isImage: false
                         ) {
                         case .staged(let attachment):
-                            stagedAttachments.append(attachment)
+                            if recordStagedAttachment(attachment) {
+                                stagedAttachments.append(attachment)
+                            }
                         case .oversized:
                             skippedOversizedCount += 1
                         case .failed:
@@ -395,7 +493,12 @@ final class ShareViewController: UIViewController {
         preferredExtension: String?,
         isImage: Bool
     ) async -> StageAttemptResult {
-        await withCheckedContinuation { continuation in
+        // `public.file-url` returns the serialized URL string rather than file contents;
+        // callers must resolve file URLs via `loadItem` + `stageFileFromDisk`.
+        guard typeIdentifier != UTType.fileURL.identifier else {
+            return .failed
+        }
+        return await withCheckedContinuation { continuation in
             _ = provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { tempURL, _ in
                 guard let tempURL else {
                     continuation.resume(returning: .failed)
@@ -411,6 +514,26 @@ final class ShareViewController: UIViewController {
                 continuation.resume(returning: result)
             }
         }
+    }
+
+    private nonisolated static func nonFileURLFallbackTypeIdentifier(for provider: NSItemProvider) -> String? {
+        let excluded: Set<String> = [
+            UTType.fileURL.identifier,
+            UTType.url.identifier,
+            UTType.data.identifier,
+            UTType.item.identifier,
+            UTType.content.identifier,
+            UTType.propertyList.identifier,
+        ]
+        for typeID in provider.registeredTypeIdentifiers where !excluded.contains(typeID) {
+            if let utType = UTType(typeID),
+               utType.conforms(to: .data),
+               !utType.conforms(to: .url),
+               !utType.conforms(to: .text) {
+                return typeID
+            }
+        }
+        return nil
     }
 
     private nonisolated static func preferredImageTypeIdentifier(for provider: NSItemProvider) -> String {
@@ -646,19 +769,29 @@ final class ShareViewController: UIViewController {
         }
     }
 
-    private func loadURL(from provider: NSItemProvider) async -> URL? {
+    private func loadURL(
+        from provider: NSItemProvider,
+        typeIdentifier: String = UTType.url.identifier
+    ) async -> URL? {
         await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
+            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
                 if let url = item as? URL {
                     continuation.resume(returning: url)
                 } else if let str = item as? String,
-                          let url = URL(string: str.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                          let url = URL(string: str.trimmingCharacters(in: .whitespacesAndNewlines)),
+                          url.scheme != nil {
                     continuation.resume(returning: url)
                 } else if let data = item as? Data,
-                          data.count <= Self.maxTextFileBytes,
-                          let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          let url = URL(string: str) {
-                    continuation.resume(returning: url)
+                          data.count <= Self.maxTextFileBytes {
+                    if let url = URL(dataRepresentation: data, relativeTo: nil), url.scheme != nil {
+                        continuation.resume(returning: url)
+                    } else if let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              let url = URL(string: str),
+                              url.scheme != nil {
+                        continuation.resume(returning: url)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
                 } else {
                     continuation.resume(returning: nil)
                 }

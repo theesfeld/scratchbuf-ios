@@ -525,6 +525,7 @@ public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
     public let oledBlack: Bool
     public let isEmpty: Bool
     public let lastDrainedAppendIDs: [String]
+    public var isPrivacyLocked: Bool
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -538,6 +539,7 @@ public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
         case oledBlack = "oled_black"
         case isEmpty = "is_empty"
         case lastDrainedAppendIDs = "last_drained_append_ids"
+        case isPrivacyLocked = "is_privacy_locked"
     }
 
     public init(
@@ -549,7 +551,8 @@ public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
         themeID: ScratchbufThemeID = .auto,
         oledBlack: Bool = false,
         isEmpty: Bool? = nil,
-        lastDrainedAppendIDs: [String] = []
+        lastDrainedAppendIDs: [String] = [],
+        isPrivacyLocked: Bool = false
     ) {
         self.schemaVersion = schemaVersion
         self.updatedAt = updatedAt
@@ -563,6 +566,7 @@ public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
         self.oledBlack = oledBlack
         self.isEmpty = isEmpty ?? (clampedTail.isEmpty && totalLineCount == 0)
         self.lastDrainedAppendIDs = Array(lastDrainedAppendIDs.suffix(ScratchbufBranding.maxPendingAppends))
+        self.isPrivacyLocked = isPrivacyLocked
     }
 
     public init(from decoder: Decoder) throws {
@@ -594,6 +598,7 @@ public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
         self.isEmpty = try c.decodeIfPresent(Bool.self, forKey: .isEmpty)
             ?? (self.tailLines.isEmpty && (self.tailLineItems?.isEmpty ?? true))
         self.lastDrainedAppendIDs = try c.decodeIfPresent([String].self, forKey: .lastDrainedAppendIDs) ?? []
+        self.isPrivacyLocked = try c.decodeIfPresent(Bool.self, forKey: .isPrivacyLocked) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -611,6 +616,7 @@ public struct SharedBufferSnapshot: Codable, Sendable, Equatable {
         try c.encode(oledBlack, forKey: .oledBlack)
         try c.encode(isEmpty, forKey: .isEmpty)
         try c.encode(lastDrainedAppendIDs, forKey: .lastDrainedAppendIDs)
+        try c.encode(isPrivacyLocked, forKey: .isPrivacyLocked)
     }
 }
 
@@ -1398,11 +1404,18 @@ public enum ScratchbufIPCStore: Sendable {
                 let dir = attachmentsDirectoryURL(in: base)
                 let target = dir.appendingPathComponent(filename, isDirectory: false)
                 guard coordinatedWrite(data, to: target) else { return false }
+                let stagedDir = base.appendingPathComponent("ipc/staged_attachments", isDirectory: true)
                 pruneExcessFiles(
                     in: dir,
                     maxCount: ScratchbufBranding.maxPendingAttachments,
                     decodeTimestamp: { fileData in
                         (try? JSONDecoder().decode(PendingAttachmentItem.self, from: fileData))?.createdAt ?? ""
+                    },
+                    onPrune: { fileData in
+                        if let pruned = try? JSONDecoder().decode(PendingAttachmentItem.self, from: fileData),
+                           isSafeFilename(pruned.stagedFilename) {
+                            coordinatedDelete(at: stagedDir.appendingPathComponent(pruned.stagedFilename, isDirectory: false))
+                        }
                     }
                 )
                 return true
@@ -1445,6 +1458,55 @@ public enum ScratchbufIPCStore: Sendable {
                 }
                 return true
             }
+        }
+    }
+
+    /// Removes orphaned binaries in `ipc/staged_attachments/` older than `minAge` (default 5 minutes)
+    /// that are not referenced by any live pending attachment metadata file.
+    @discardableResult
+    public static func sweepOrphanedStagedAttachments(
+        minAge: TimeInterval = 300,
+        now: Date = Date()
+    ) -> Int {
+        ipcLock.withLock {
+            guard let base = containerURL else { return 0 }
+            let stagedDir = base.appendingPathComponent("ipc/staged_attachments", isDirectory: true)
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: stagedDir.path) else { return 0 }
+
+            let decoder = JSONDecoder()
+            var liveStagedFilenames = Set<String>()
+            let metaFiles = coordinatedListJSONFiles(in: attachmentsDirectoryURL(in: base))
+            for file in metaFiles {
+                if let data = coordinatedRead(at: file),
+                   let item = try? decoder.decode(PendingAttachmentItem.self, from: data) {
+                    liveStagedFilenames.insert(item.stagedFilename)
+                }
+            }
+
+            guard let stagedItems = try? fm.contentsOfDirectory(
+                at: stagedDir,
+                includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey, .isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return 0
+            }
+
+            let cutoff = now.addingTimeInterval(-max(0, minAge))
+            var removedCount = 0
+            for fileURL in stagedItems {
+                let filename = fileURL.lastPathComponent
+                if liveStagedFilenames.contains(filename) {
+                    continue
+                }
+                let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey, .isDirectoryKey])
+                let fileDate = values?.contentModificationDate ?? values?.creationDate ?? Date.distantPast
+                if fileDate <= cutoff {
+                    coordinatedDelete(at: fileURL)
+                    removedCount += 1
+                }
+            }
+            return removedCount
         }
     }
 
@@ -1502,12 +1564,56 @@ public enum ScratchbufIPCStore: Sendable {
         return ok
     }
 
-    public static func hasPendingArchiveAndClear() -> Bool {
+    /// Compares two RFC 3339 timestamps cleanly (handling fractional vs non-fractional seconds).
+    public static func isTimestamp(_ lhs: String, after rhs: String) -> Bool {
+        if let lDate = ScratchbufCodec.parseRFC3339(lhs),
+           let rDate = ScratchbufCodec.parseRFC3339(rhs) {
+            return lDate > rDate
+        }
+        return lhs > rhs
+    }
+
+    public static func loadPendingArchiveAndClear() -> PendingArchiveAndClearCommand? {
         ipcLock.withLock {
             if let base = containerURL {
-                return FileManager.default.fileExists(atPath: archiveAndClearFileURL(in: base).path)
+                let url = archiveAndClearFileURL(in: base)
+                guard let data = coordinatedRead(at: url) else {
+                    return nil
+                }
+                return try? JSONDecoder().decode(PendingArchiveAndClearCommand.self, from: data)
+            } else {
+                guard let data = keychainRead(account: archiveAndClearAccount) else {
+                    return nil
+                }
+                return try? JSONDecoder().decode(PendingArchiveAndClearCommand.self, from: data)
             }
-            return keychainRead(account: archiveAndClearAccount) != nil
+        }
+    }
+
+    public static func hasPendingArchiveAndClear() -> Bool {
+        loadPendingArchiveAndClear() != nil
+    }
+
+    public static func removePendingArchiveAndClear(matchingID expectedID: String? = nil) {
+        ipcLock.withLock {
+            if let base = containerURL {
+                let url = archiveAndClearFileURL(in: base)
+                if let expectedID,
+                   let data = coordinatedRead(at: url),
+                   let current = try? JSONDecoder().decode(PendingArchiveAndClearCommand.self, from: data),
+                   current.id != expectedID {
+                    return
+                }
+                coordinatedDelete(at: url)
+            } else {
+                if let expectedID,
+                   let data = keychainRead(account: archiveAndClearAccount),
+                   let current = try? JSONDecoder().decode(PendingArchiveAndClearCommand.self, from: data),
+                   current.id != expectedID {
+                    return
+                }
+                keychainDelete(account: archiveAndClearAccount)
+            }
         }
     }
 
@@ -1537,13 +1643,15 @@ public enum ScratchbufIPCStore: Sendable {
     private static func pruneExcessFiles(
         in dir: URL,
         maxCount: Int,
-        decodeTimestamp: (Data) -> String
+        decodeTimestamp: (Data) -> String,
+        onPrune: ((Data) -> Void)? = nil
     ) {
         let files = coordinatedListJSONFiles(in: dir)
         guard files.count > maxCount else { return }
-        let stamped: [(url: URL, timestamp: String)] = files.map { url in
-            let ts = coordinatedRead(at: url).map(decodeTimestamp) ?? ""
-            return (url, ts)
+        let stamped: [(url: URL, data: Data?, timestamp: String)] = files.map { url in
+            let data = coordinatedRead(at: url)
+            let ts = data.map(decodeTimestamp) ?? ""
+            return (url, data, ts)
         }
         let sorted = stamped.sorted { lhs, rhs in
             if lhs.timestamp != rhs.timestamp {
@@ -1553,6 +1661,9 @@ public enum ScratchbufIPCStore: Sendable {
         }
         let overflow = sorted.count - maxCount
         for entry in sorted.prefix(overflow) {
+            if let onPrune, let data = entry.data {
+                onPrune(data)
+            }
             coordinatedDelete(at: entry.url)
         }
     }
@@ -1581,31 +1692,68 @@ public enum ScratchbufIPCStore: Sendable {
 
     // MARK: - Pure Preview & Full Buffer Composition
 
-    /// Pure preview composition across a snapshot, undrained appends, and optimistic checkbox toggles.
+    /// Pure preview composition across a snapshot, undrained appends, optimistic checkbox toggles,
+    /// and any pending `ArchiveAndClearScratchIntent` command.
     public static func composePreviewItems(
         snapshot: SharedBufferSnapshot?,
         pendingAppends: [PendingAppendItem],
         pendingToggles: [PendingCheckboxToggle],
+        pendingArchiveAndClear: PendingArchiveAndClearCommand? = nil,
         maxLines: Int = 24
-    ) -> (items: [SharedPreviewLine], totalLineCount: Int, themeID: ScratchbufThemeID, oledBlack: Bool, isEmpty: Bool) {
+    ) -> (items: [SharedPreviewLine], totalLineCount: Int, themeID: ScratchbufThemeID, oledBlack: Bool, isEmpty: Bool, isPrivacyLocked: Bool) {
+        let isPrivacyLocked = snapshot?.isPrivacyLocked ?? false
+        if isPrivacyLocked {
+            return (
+                items: [],
+                totalLineCount: 0,
+                themeID: snapshot?.themeID ?? .auto,
+                oledBlack: snapshot?.oledBlack ?? false,
+                isEmpty: true,
+                isPrivacyLocked: true
+            )
+        }
         let cap = max(1, maxLines)
         let drained = Set(snapshot?.lastDrainedAppendIDs ?? [])
-        let pending = pendingAppends.filter { !drained.contains($0.id) }
+        let pending = pendingAppends.filter { item in
+            guard !drained.contains(item.id) else { return false }
+            if let clearCmd = pendingArchiveAndClear {
+                return isTimestamp(item.createdAt, after: clearCmd.createdAt)
+            }
+            return true
+        }
+        let effectiveToggles: [PendingCheckboxToggle]
+        if let clearCmd = pendingArchiveAndClear {
+            effectiveToggles = pendingToggles.filter { isTimestamp($0.createdAt, after: clearCmd.createdAt) }
+        } else {
+            effectiveToggles = pendingToggles
+        }
 
+        let baseTotalLineCount: Int
+        let baseIsEmpty: Bool
         var items: [SharedPreviewLine]
-        if let snapshotItems = snapshot?.tailLineItems {
+        if pendingArchiveAndClear != nil {
+            items = []
+            baseTotalLineCount = 0
+            baseIsEmpty = true
+        } else if let snapshotItems = snapshot?.tailLineItems {
             items = snapshotItems
+            baseTotalLineCount = snapshot?.totalLineCount ?? snapshotItems.count
+            baseIsEmpty = snapshot?.isEmpty ?? snapshotItems.isEmpty
         } else if let tailLines = snapshot?.tailLines {
             let baseIndex = max(0, (snapshot?.totalLineCount ?? tailLines.count) - tailLines.count)
             items = tailLines.enumerated().map { offset, line in
                 SharedPreviewLine(lineIndex: baseIndex + offset, rawLine: line)
             }
+            baseTotalLineCount = snapshot?.totalLineCount ?? tailLines.count
+            baseIsEmpty = snapshot?.isEmpty ?? tailLines.isEmpty
         } else {
             items = []
+            baseTotalLineCount = 0
+            baseIsEmpty = true
         }
 
         // Apply pending widget checkbox toggles optimistically so taps reflect immediately.
-        for toggle in pendingToggles {
+        for toggle in effectiveToggles {
             guard let idx = items.firstIndex(where: {
                 $0.lineIndex == toggle.lineIndex && $0.lineHash == toggle.lineHash
             }) else {
@@ -1625,7 +1773,7 @@ public enum ScratchbufIPCStore: Sendable {
             )
         }
 
-        var nextLineIndex = max((items.last.map { $0.lineIndex + 1 } ?? 0), snapshot?.totalLineCount ?? 0)
+        var nextLineIndex = max((items.last.map { $0.lineIndex + 1 } ?? 0), baseTotalLineCount)
         var addedLineCount = 0
         for appendItem in pending {
             let split = appendItem.text
@@ -1647,29 +1795,32 @@ public enum ScratchbufIPCStore: Sendable {
         }
 
         let tail = Array(items.suffix(cap))
-        let totalCount = (snapshot?.totalLineCount ?? 0) + addedLineCount
-        let empty = tail.isEmpty && (snapshot?.isEmpty ?? true) && pending.isEmpty
+        let totalCount = baseTotalLineCount + addedLineCount
+        let empty = tail.isEmpty && baseIsEmpty && pending.isEmpty
         return (
             items: tail,
             totalLineCount: max(totalCount, tail.count),
             themeID: snapshot?.themeID ?? .auto,
             oledBlack: snapshot?.oledBlack ?? false,
-            isEmpty: empty
+            isEmpty: empty,
+            isPrivacyLocked: false
         )
     }
 
     /// Compose structured live preview items across `snapshot`, undrained `appends`,
-    /// and optimistic `toggles` for interactive Home Screen widgets.
+    /// optimistic `toggles`, and any pending `archive_and_clear` command for interactive Home Screen widgets.
     public static func composedPreviewItems(
         maxLines: Int = 24
-    ) -> (items: [SharedPreviewLine], totalLineCount: Int, themeID: ScratchbufThemeID, oledBlack: Bool, isEmpty: Bool) {
+    ) -> (items: [SharedPreviewLine], totalLineCount: Int, themeID: ScratchbufThemeID, oledBlack: Bool, isEmpty: Bool, isPrivacyLocked: Bool) {
         let snapshot = loadSnapshot()
         let pendingAppends = loadPendingAppends().items
         let pendingToggles = readPendingCheckboxToggles()
+        let pendingArchiveAndClear = loadPendingArchiveAndClear()
         return composePreviewItems(
             snapshot: snapshot,
             pendingAppends: pendingAppends,
             pendingToggles: pendingToggles,
+            pendingArchiveAndClear: pendingArchiveAndClear,
             maxLines: maxLines
         )
     }
@@ -1678,23 +1829,29 @@ public enum ScratchbufIPCStore: Sendable {
     /// + optimistic `toggles`, returning the latest (bottom) lines.
     public static func composedPreviewLines(
         maxLines: Int = 24
-    ) -> (lines: [String], totalLineCount: Int, themeID: ScratchbufThemeID, oledBlack: Bool, isEmpty: Bool) {
+    ) -> (lines: [String], totalLineCount: Int, themeID: ScratchbufThemeID, oledBlack: Bool, isEmpty: Bool, isPrivacyLocked: Bool) {
         let composed = composedPreviewItems(maxLines: maxLines)
         return (
             lines: composed.items.map(\.text),
             totalLineCount: composed.totalLineCount,
             themeID: composed.themeID,
             oledBlack: composed.oledBlack,
-            isEmpty: composed.isEmpty
+            isEmpty: composed.isEmpty,
+            isPrivacyLocked: composed.isPrivacyLocked
         )
     }
 
     /// Compose the live full buffer from `full_buffer.txt` (falling back to snapshot tail lines),
-    /// applying undrained checkbox toggles and undrained appends for `ReadScratchIntent` and `SearchScratchIntent`.
+    /// honoring any pending `ArchiveAndClearScratchIntent` command, undrained checkbox toggles,
+    /// and undrained appends for `ReadScratchIntent` and `SearchScratchIntent`.
     public static func composedFullBufferText() -> String {
         let snapshot = loadSnapshot()
+        let pendingArchiveAndClear = loadPendingArchiveAndClear()
+
         var text: String
-        if let mirror = loadFullBufferMirror() {
+        if pendingArchiveAndClear != nil {
+            text = ""
+        } else if let mirror = loadFullBufferMirror() {
             text = mirror
         } else if let items = snapshot?.tailLineItems {
             text = items.map(\.text).joined(separator: "\n")
@@ -1704,7 +1861,13 @@ public enum ScratchbufIPCStore: Sendable {
             text = ""
         }
 
-        let pendingToggles = readPendingCheckboxToggles()
+        let allToggles = readPendingCheckboxToggles()
+        let pendingToggles: [PendingCheckboxToggle]
+        if let clearCmd = pendingArchiveAndClear {
+            pendingToggles = allToggles.filter { isTimestamp($0.createdAt, after: clearCmd.createdAt) }
+        } else {
+            pendingToggles = allToggles
+        }
         if !pendingToggles.isEmpty, !text.isEmpty {
             var lines = text.components(separatedBy: "\n")
             var modified = false
@@ -1727,6 +1890,10 @@ public enum ScratchbufIPCStore: Sendable {
         let drained = Set(snapshot?.lastDrainedAppendIDs ?? [])
         let pendingAppends = loadPendingAppends().items
             .filter { !drained.contains($0.id) }
+            .filter { item in
+                guard let clearCmd = pendingArchiveAndClear else { return true }
+                return isTimestamp(item.createdAt, after: clearCmd.createdAt)
+            }
             .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
