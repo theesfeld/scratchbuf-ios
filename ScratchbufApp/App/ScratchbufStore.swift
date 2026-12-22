@@ -2357,7 +2357,7 @@ public final class ScratchbufStore {
 
         return publishState.consumeWidgetReloadIfNeeded(
             didWriteSnapshot: didWriteSnapshot,
-            reloadWidgets: reloadWidgets
+            reloadWidgets: reloadWidgets && ScratchbufIPCStore.testOverrideContainerURL == nil
         )
     }
 

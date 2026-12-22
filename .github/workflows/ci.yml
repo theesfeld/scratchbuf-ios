@@ -142,47 +142,36 @@ jobs:
 
       - name: Run Swift Testing suite on iOS 27 iPhone Simulator
         shell: sh
-        timeout-minutes: 10
+        timeout-minutes: 8
         env:
           IPHONE_UDID: ${{ steps.sims.outputs.iphone_udid }}
         run: |
           set -eu
-          xcrun simctl shutdown all || true
-          xcrun simctl boot "$IPHONE_UDID" || true
-          xcrun simctl bootstatus "$IPHONE_UDID" -b
+          echo "[$(date -u +%H:%M:%SZ)] Running xcodebuild test-without-building on $IPHONE_UDID"
           xcodebuild test-without-building \
             -project scratchbuf.xcodeproj \
             -scheme ScratchbufApp \
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${IPHONE_UDID}" \
+            -destination-timeout 120 \
             -parallel-testing-enabled NO \
-            -destination-timeout 180 \
             -test-timeouts-enabled YES \
-            -default-test-execution-time-allowance 60 \
-            -maximum-test-execution-time-allowance 120 \
+            -default-test-execution-time-allowance 30 \
+            -maximum-test-execution-time-allowance 60 \
             -resultBundlePath "${RUNNER_TEMP}/ScratchbufTests-iPhone.xcresult" \
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO
+          echo "[$(date -u +%H:%M:%SZ)] Finished xcodebuild test-without-building"
 
       - name: Upload test xcresult on failure
         if: failure()
+        timeout-minutes: 2
         uses: actions/upload-artifact@v7
         with:
           name: scratchbuf-tests-iphone-xcresult
           path: ${{ runner.temp }}/ScratchbufTests-iPhone.xcresult
           if-no-files-found: ignore
           retention-days: 7
-
-      - name: Shutdown iOS Simulator
-        if: always()
-        shell: sh
-        env:
-          IPHONE_UDID: ${{ steps.sims.outputs.iphone_udid }}
-        run: |
-          set -eu
-          if [ -n "$IPHONE_UDID" ]; then
-            xcrun simctl shutdown "$IPHONE_UDID" || true
-          fi
 
       - name: Build Universal targets for iPad Simulator
         shell: sh
