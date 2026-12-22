@@ -907,17 +907,16 @@ extension ScratchEditorView.Coordinator {
         }
     }
 
-    func copyAndClearBlock(visibleBlockRange: NSRange, in tv: ScratchUITextView) {
-        let visibleText = tv.textStorage.string
-        let ns = visibleText as NSString
-        guard visibleBlockRange.location >= 0,
-              visibleBlockRange.length > 0,
-              visibleBlockRange.location + visibleBlockRange.length <= ns.length else {
+    func copyAndClearBlock(rawBlockRange: NSRange, in tv: ScratchUITextView) {
+        let rawText = store.bufferText
+        let ns = rawText as NSString
+        guard rawBlockRange.location >= 0,
+              rawBlockRange.length > 0,
+              rawBlockRange.location + rawBlockRange.length <= ns.length else {
             return
         }
-        let blockText = ns.substring(with: visibleBlockRange)
-        let deleteVisRange = EditorTextTransforms.expandedBlockDeletionRange(for: visibleBlockRange, in: visibleText)
-        let rawDeleteRange = projection.visibleToRawRange(deleteVisRange)
+        let blockText = ns.substring(with: rawBlockRange)
+        let rawDeleteRange = EditorTextTransforms.expandedBlockDeletionRange(for: rawBlockRange, in: rawText)
         if unfoldIfMutationTouchesFolded(rawDeleteRange, in: tv) { return }
         UIPasteboard.general.string = blockText
         if replaceRawRangeUndoably(rawDeleteRange, with: "", targetRawCaret: rawDeleteRange.location, in: tv) {
@@ -1068,11 +1067,6 @@ extension ScratchEditorView.Coordinator {
         case "cycle_todo":
             if preferences.orgModeEnabled {
                 cycleOrgTodoOnCurrentLine(in: textView)
-            }
-        case "occur_filter":
-            if preferences.occurFilterEnabled {
-                haptics.subtleTap()
-                store.requestOccurFilter()
             }
         case "move_line_up":
             if preferences.arrangeAndSweepTasksEnabled {

@@ -263,7 +263,7 @@ public struct VisibleProjection: Sendable {
         headings: [ScratchbufOrgHeadingDTO],
         isFolded: (ScratchbufOrgHeadingDTO) -> Bool
     ) -> [ScratchbufOrgHeadingDTO] {
-        guard !isIdentity, rawToVisible(rawOffset, isEndBound: true) == nil else { return [] }
+        guard !isIdentity, rawToVisible(rawOffset, isEndBound: false) == nil else { return [] }
         return headings.filter { heading in
             isFolded(heading)
                 && rawOffset > heading.lineUtf16Start + heading.lineUtf16Len

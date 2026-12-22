@@ -1081,10 +1081,12 @@ public final class ScratchbufStore {
             headingsForJump = newHeadings
         }
 
-        let newCompletedCount = ScratchbufBufferTools.countCompletedTasks(
-            in: bufferText,
-            formatMode: preferences.formatMode
-        )
+        let newCompletedCount = preferences.arrangeAndSweepTasksEnabled
+            ? ScratchbufBufferTools.countCompletedTasks(
+                in: bufferText,
+                formatMode: preferences.formatMode
+            )
+            : 0
         if completedTaskCount != newCompletedCount {
             completedTaskCount = newCompletedCount
         }
@@ -2121,11 +2123,18 @@ public final class ScratchbufStore {
 
         guard !insertedLinks.isEmpty else { return 0 }
         let joined = insertedLinks.joined(separator: "\n")
-        let sep = bufferText.isEmpty ? "" : (bufferText.hasSuffix("\n") ? "" : "\n")
-        guard updateBufferText(bufferText + sep + joined, preferences: preferences) else {
+        let updatedText = ScratchbufBufferTools.insertCapturedText(
+            joined,
+            into: bufferText,
+            prepend: preferences.prependCapturesEnabled,
+            dailyDivider: preferences.dailyDateDividerEnabled,
+            formatMode: preferences.formatMode
+        )
+        guard updateBufferText(updatedText, preferences: preferences) else {
             return 0
         }
-        jumpCaret(to: (bufferText as NSString).length, scroll: true)
+        let targetOffset = preferences.prependCapturesEnabled ? 0 : (bufferText as NSString).length
+        jumpCaret(to: targetOffset, scroll: true)
         await flushPersistenceAsync(preferences: preferences, reloadWidgets: true)
         let idsToDelete = succeededIDs
         await io.localActor.perform {
@@ -2272,12 +2281,18 @@ public final class ScratchbufStore {
         reloadWidgets: Bool,
         publishState: IPCPublishState
     ) -> Bool {
-        // 1. Gate `full_buffer.txt` mirror writes by `bufferRevision`, skipping redundant cold-launch rewrites.
-        let lastMirrorRev = publishState.mirrorRevision()
-        if lastMirrorRev != bufferRevision {
-            let matchesOnDisk = (lastMirrorRev == -1) && (ScratchbufIPCStore.loadFullBufferMirror() == text)
-            if matchesOnDisk || ScratchbufIPCStore.saveFullBufferMirror(text) {
-                publishState.setMirrorRevision(bufferRevision)
+        // 1. Clear `full_buffer.txt` mirror (and Keychain fallback) when privacy-locked;
+        //    otherwise gate writes by `bufferRevision`, skipping redundant cold-launch rewrites.
+        if isPrivacyLocked {
+            ScratchbufIPCStore.clearFullBufferMirror()
+            publishState.setMirrorRevision(-1)
+        } else {
+            let lastMirrorRev = publishState.mirrorRevision()
+            if lastMirrorRev != bufferRevision {
+                let matchesOnDisk = (lastMirrorRev == -1) && (ScratchbufIPCStore.loadFullBufferMirror() == text)
+                if matchesOnDisk || ScratchbufIPCStore.saveFullBufferMirror(text) {
+                    publishState.setMirrorRevision(bufferRevision)
+                }
             }
         }
 

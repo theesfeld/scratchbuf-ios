@@ -17,6 +17,9 @@ public struct ArrangeLinesSheet: View {
     @State private var originalLines: [String] = []
     @State private var isFullBufferScope = false
     @State private var hasLoaded = false
+    @State private var loadedBufferRevision: Int64 = -1
+    @State private var hasUserReordered = false
+    @State private var usesCRLF = false
 
     private struct ArrangeLineItem: Identifiable, Equatable, Sendable {
         let id: UUID
@@ -69,6 +72,7 @@ public struct ArrangeLinesSheet: View {
                             .onMove { indices, newOffset in
                                 haptics.subtleTap()
                                 items.move(fromOffsets: indices, toOffset: newOffset)
+                                hasUserReordered = true
                             }
                         } header: {
                             Text(isFullBufferScope ? "Full Buffer" : "Current Block")
@@ -99,10 +103,16 @@ public struct ArrangeLinesSheet: View {
                 hasLoaded = true
                 loadTargetBlock()
             }
+            .onChange(of: store.bufferRevision) { _, _ in
+                guard hasLoaded, !hasUserReordered else { return }
+                loadTargetBlock()
+            }
         }
     }
 
     private func loadTargetBlock() {
+        loadedBufferRevision = store.bufferRevision
+        hasUserReordered = false
         let fullText = store.bufferText
         let nsText = fullText as NSString
         guard nsText.length > 0 else {
@@ -110,18 +120,20 @@ public struct ArrangeLinesSheet: View {
             items = []
             originalLines = []
             isFullBufferScope = false
+            usesCRLF = false
             return
         }
 
         let cursorOffset = min(max(0, store.requestedCursorLocation ?? store.liveCursorUTF16), nsText.length)
         if let rawBlockRange = ScratchbufBufferTools.blockRange(in: fullText, around: cursorOffset),
            let cleanBlockRange = Self.normalizedRange(rawBlockRange, in: nsText) {
-            let blockLines = nsText.substring(with: cleanBlockRange).components(separatedBy: "\n")
-            if blockLines.count >= 2 {
+            let split = Self.splitBlockLines(nsText.substring(with: cleanBlockRange))
+            if split.lines.count >= 2 {
                 targetRange = cleanBlockRange
-                originalLines = blockLines
-                items = blockLines.map { ArrangeLineItem(text: $0) }
+                originalLines = split.lines
+                items = split.lines.map { ArrangeLineItem(text: $0) }
                 isFullBufferScope = false
+                usesCRLF = split.usesCRLF
                 return
             }
         }
@@ -129,12 +141,13 @@ public struct ArrangeLinesSheet: View {
         // Fall back to the full buffer when the block at the cursor has fewer than 2 lines.
         let fullRange = NSRange(location: 0, length: nsText.length)
         if let cleanFullRange = Self.normalizedRange(fullRange, in: nsText) {
-            let allLines = nsText.substring(with: cleanFullRange).components(separatedBy: "\n")
-            if allLines.count >= 2 {
+            let split = Self.splitBlockLines(nsText.substring(with: cleanFullRange))
+            if split.lines.count >= 2 {
                 targetRange = cleanFullRange
-                originalLines = allLines
-                items = allLines.map { ArrangeLineItem(text: $0) }
+                originalLines = split.lines
+                items = split.lines.map { ArrangeLineItem(text: $0) }
                 isFullBufferScope = true
+                usesCRLF = split.usesCRLF
                 return
             }
         }
@@ -143,19 +156,35 @@ public struct ArrangeLinesSheet: View {
         originalLines = []
         items = []
         isFullBufferScope = false
+        usesCRLF = false
     }
 
     private func applyReorder() {
+        guard store.bufferRevision == loadedBufferRevision else {
+            loadTargetBlock()
+            haptics.warning()
+            store.showToast("Buffer changed — reloaded lines")
+            return
+        }
         guard let range = targetRange, items.count >= 2 else {
             dismiss()
             return
         }
         let reordered = items.map(\.text)
         if reordered != originalLines {
-            store.applyArrangedBlock(range: range, newLines: reordered, preferences: preferences)
+            let linesToApply = usesCRLF ? [reordered.joined(separator: "\r\n")] : reordered
+            store.applyArrangedBlock(range: range, newLines: linesToApply, preferences: preferences)
             haptics.commitSuccess()
         }
         dismiss()
+    }
+
+    private static func splitBlockLines(_ text: String) -> (lines: [String], usesCRLF: Bool) {
+        let usesCRLF = text.contains("\r\n")
+        let lines = text.components(separatedBy: "\n").map { line -> String in
+            line.hasSuffix("\r") ? String(line.dropLast()) : line
+        }
+        return (lines, usesCRLF)
     }
 
     private static func normalizedRange(_ range: NSRange, in nsText: NSString) -> NSRange? {
@@ -165,8 +194,18 @@ public struct ArrangeLinesSheet: View {
             return nil
         }
         var length = range.length
-        while length > 0 && nsText.character(at: range.location + length - 1) == 0x0A {
-            length -= 1
+        while length > 0 {
+            let ch = nsText.character(at: range.location + length - 1)
+            if ch == 0x0A {
+                length -= 1
+                if length > 0 && nsText.character(at: range.location + length - 1) == 0x0D {
+                    length -= 1
+                }
+            } else if ch == 0x0D {
+                length -= 1
+            } else {
+                break
+            }
         }
         guard length > 0 else { return nil }
         return NSRange(location: range.location, length: length)

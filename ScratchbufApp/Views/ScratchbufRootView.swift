@@ -134,6 +134,9 @@ public struct ScratchbufRootView: View {
         .onChange(of: preferences.ghostMathEnabled) { _, _ in
             store.reanalyze(preferences: preferences)
         }
+        .onChange(of: preferences.arrangeAndSweepTasksEnabled) { _, _ in
+            store.reanalyze(preferences: preferences)
+        }
         .onChange(of: preferences.headingFoldingEnabled) { _, newValue in
             store.setHeadingFoldingEnabled(newValue, preferences: preferences)
         }
@@ -253,6 +256,10 @@ public struct ScratchbufRootView: View {
             allowsMultipleSelection: activeFileImporter.allowsMultipleSelection
         ) { result in
             handleFileImporterResult(result, kind: activeFileImporter)
+        } onCancellation: {
+            let reopenOnCancel = shouldReopenSettingsOnLinkCancel
+            shouldReopenSettingsOnLinkCancel = false
+            handleLinkPickerCancellationIfNeeded(kind: activeFileImporter, reopenSettings: reopenOnCancel)
         }
         .fileExporter(
             isPresented: $showFileExporter,

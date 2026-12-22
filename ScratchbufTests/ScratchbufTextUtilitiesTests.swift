@@ -598,4 +598,188 @@ struct ScratchbufTextUtilitiesTests {
         #expect(prefs.isRawPlainTextMode == false)
         #expect(prefs.editorBehaviorSummary == "Standard")
     }
+
+    // MARK: - v1.3.1 Regression Tests (Rich Text, Org URL Cleaner, Bare Checkboxes, Gregorian Calendar, OPT Scans)
+
+    @Test("ScratchbufRichTextBuilder preserves bare URLs, math expressions, and Org checkboxes/indented bullets")
+    func richTextBuilderPreservesURLsMathAndOrgCheckboxes() {
+        let orgInput = """
+        * Heading One
+        * [ ] Top checkbox
+          * [ ] Indented subtask
+          * Indented bullet
+        Visit https://orgmode.org/manual/index.html
+        Math: 1 + 2 + 3 and a = b = c and 2 * 3 * 4
+        Mismatch: ~not-code=
+        Valid: *bold*, /italic/, ~tilde~, =verbatim=, +struck+, [[https://orgmode.org][Org]]
+        """
+        let orgAnalysis = bridge.analyze(
+            text: orgInput,
+            options: ScratchbufAnalyzeOptionsDTO(
+                markdownEnabled: false,
+                orgModeEnabled: true,
+                ghostMathEnabled: false
+            )
+        )
+        let orgRich = ScratchbufRichTextBuilder.buildRichText(
+            from: orgInput,
+            formatMode: .orgMode,
+            analysis: orgAnalysis
+        )
+        let orgHTML = orgRich.htmlData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        #expect(orgHTML.contains("<h1>Heading One</h1>"))
+        #expect(!orgHTML.contains("<h1>[ ] Top checkbox</h1>"))
+        #expect(!orgHTML.contains("<h1>[ ] Indented subtask</h1>"))
+        #expect(!orgHTML.contains("<h1>Indented bullet</h1>"))
+        #expect(orgHTML.contains("<li>☐ Top checkbox</li>"))
+        #expect(orgHTML.contains("<li>☐ Indented subtask</li>"))
+        #expect(orgHTML.contains("<li>Indented bullet</li>"))
+        #expect(orgHTML.contains("https://orgmode.org/manual/index.html"))
+        #expect(!orgHTML.contains("<em>orgmode.org</em>"))
+        #expect(orgHTML.contains("1 + 2 + 3"))
+        #expect(!orgHTML.contains("<del> 2 </del>"))
+        #expect(orgHTML.contains("a = b = c"))
+        #expect(!orgHTML.contains("<code> b </code>"))
+        #expect(orgHTML.contains("2 * 3 * 4"))
+        #expect(!orgHTML.contains("<strong> 3 </strong>"))
+        #expect(orgHTML.contains("~not-code="))
+        #expect(orgHTML.contains("<strong>bold</strong>"))
+        #expect(orgHTML.contains("<em>italic</em>"))
+        #expect(orgHTML.contains("<code>tilde</code>"))
+        #expect(orgHTML.contains("<code>verbatim</code>"))
+        #expect(orgHTML.contains("<del>struck</del>"))
+        #expect(orgHTML.contains("<a href=\"https://orgmode.org\">Org</a>"))
+
+        let mdInput = "Multiply 2 * 3 * 4 and keep **bold** and *italic* and https://example.com/a*b*c"
+        let mdAnalysis = bridge.analyze(
+            text: mdInput,
+            options: ScratchbufAnalyzeOptionsDTO(
+                markdownEnabled: true,
+                orgModeEnabled: false,
+                ghostMathEnabled: false
+            )
+        )
+        let mdRich = ScratchbufRichTextBuilder.buildRichText(
+            from: mdInput,
+            formatMode: .markdown,
+            analysis: mdAnalysis
+        )
+        let mdHTML = mdRich.htmlData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        #expect(mdHTML.contains("2 * 3 * 4"))
+        #expect(!mdHTML.contains("<em> 3 </em>"))
+        #expect(mdHTML.contains("<strong>bold</strong>"))
+        #expect(mdHTML.contains("<em>italic</em>"))
+        #expect(mdHTML.contains("https://example.com/a*b*c"))
+    }
+
+    @Test("ScratchbufURLCleaner cleans labeled Org links while preserving IPv6 and query brackets")
+    func urlCleanerCleansLabeledOrgLinksAndPreservesBrackets() {
+        let orgLabeled = "See [[https://example.com/post?utm_source=x&id=1][Article]] now"
+        let cleanedOrg = ScratchbufURLCleaner.cleanTrackingLinks(in: orgLabeled)
+        #expect(cleanedOrg.strippedCount == 1)
+        #expect(cleanedOrg.cleaned == "See [[https://example.com/post?id=1][Article]] now")
+
+        let brackets = "Local http://[::1]:8080/p?utm_source=x&ok=1 and https://example.com/s?a[]=1&utm_medium=y"
+        let cleanedBrackets = ScratchbufURLCleaner.cleanTrackingLinks(in: brackets)
+        #expect(cleanedBrackets.strippedCount == 2)
+        #expect(cleanedBrackets.cleaned.contains("http://[::1]:8080/p?ok=1"))
+        #expect(cleanedBrackets.cleaned.contains("https://example.com/s?a[]=1"))
+    }
+
+    @Test("toggleCheckboxPrefix handles bare empty checkbox markers without duplicating prefixes")
+    func toggleCheckboxPrefixHandlesBareCheckboxLinesWithoutDuplication() {
+        #expect(ScratchbufSelectionTransform.apply(.toggleCheckboxPrefix, to: "- [ ]") == "")
+        #expect(ScratchbufSelectionTransform.apply(.toggleCheckboxPrefix, to: "- [x]") == "")
+        #expect(ScratchbufSelectionTransform.apply(.toggleCheckboxPrefix, to: "* [ ]") == "")
+        #expect(ScratchbufSelectionTransform.apply(.toggleCheckboxPrefix, to: "[ ]") == "")
+        #expect(ScratchbufSelectionTransform.apply(.toggleCheckboxPrefix, to: "  - [-]") == "  ")
+
+        let mixed = ScratchbufSelectionTransform.apply(.toggleCheckboxPrefix, to: "- [ ]\nBuy milk")
+        #expect(mixed == "- [ ]\n- [ ] Buy milk")
+    }
+
+    @Test("Daily date divider helpers default to Gregorian ISO year")
+    func dailyDateDividerDefaultsToGregorianCalendar() {
+        let (date, _) = makeUTCDate(year: 2026, month: 12, day: 21)
+        let heading = ScratchbufBufferTools.dailyDateHeading(for: date, formatMode: .markdown)
+        // Allow ±1 day across local timezones around 2026-12-21T12:00Z, while verifying Gregorian 2026-12-2x year
+        #expect(heading.hasPrefix("## 2026-12-2"))
+        #expect(ScratchbufBufferTools.bufferContainsDailyDivider("\(heading)\nNote", for: date) == true)
+
+        let inserted = ScratchbufBufferTools.insertCapturedText(
+            "Captured",
+            into: "Old",
+            prepend: true,
+            dailyDivider: true,
+            formatMode: .markdown,
+            date: date
+        )
+        #expect(inserted.hasPrefix(heading))
+    }
+
+    @Test("Zero-allocation countCompletedTasks matches sweepCompletedTasks across edge cases")
+    func zeroAllocCountCompletedTasksMatchesSweepCompletedTasks() {
+        let sample = [
+            "- [x] basic lower",
+            "- [X] basic upper",
+            "  \t- [x] indented",
+            "* [x] star",
+            "+ [X] plus",
+            "1. [x] numbered",
+            "42.\t[X]\ttabbed",
+            "[x] bare checked",
+            "[X]",
+            "- [x]",
+            "- [x]\r",
+            "- [ ] open",
+            "- [-] partial",
+            "- [x]nospace",
+            "1.[x] nospace",
+            "* DONE org done",
+            "*** DONE\torg done tab",
+            "* DONE",
+            "* DONE\r",
+            "* DONEnotspace",
+            "  * DONE indented not heading",
+            "* TODO org open",
+            "",
+            "Plain prose line",
+        ].joined(separator: "\n")
+
+        for mode in [ScratchbufFormatMode.markdown, .orgMode, .none] {
+            let counted = ScratchbufBufferTools.countCompletedTasks(in: sample, formatMode: mode)
+            let swept = ScratchbufBufferTools.sweepCompletedTasks(in: sample, formatMode: mode)
+            #expect(counted == swept.removedCount)
+        }
+
+        // Verify expected exact counts
+        #expect(ScratchbufBufferTools.countCompletedTasks(in: sample, formatMode: .markdown) == 11)
+        #expect(ScratchbufBufferTools.countCompletedTasks(in: sample, formatMode: .orgMode) == 15)
+        #expect(ScratchbufBufferTools.countCompletedTasks(in: sample, formatMode: .none) == 11)
+    }
+
+    @Test("occurMatches URLs chip uses linear monotonic link scan accurately across multiple links")
+    func occurMatchesURLsChipHandlesMultipleLinksLinearly() {
+        let doc = """
+        Intro line
+        See [One](https://one.example) here
+        Middle plain line
+        And [Two](https://two.example) plus [Three](https://three.example)
+        Tail plain line
+        Bare https://four.example
+        """
+        let analysis = bridge.analyze(
+            text: doc,
+            options: ScratchbufAnalyzeOptionsDTO(
+                markdownEnabled: true,
+                orgModeEnabled: false,
+                ghostMathEnabled: false
+            )
+        )
+        let matches = ScratchbufBufferTools.occurMatches(in: doc, query: "", chip: .urls, analysis: analysis)
+        #expect(matches.map(\.lineNumber) == [2, 4, 6])
+
+        let filtered = ScratchbufBufferTools.occurMatches(in: doc, query: "Three", chip: .urls, analysis: analysis)
+        #expect(filtered.map(\.lineNumber) == [4])
+    }
 }

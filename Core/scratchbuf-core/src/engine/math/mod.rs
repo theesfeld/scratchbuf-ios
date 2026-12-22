@@ -189,7 +189,7 @@ fn strip_list_prefix(raw: &str, mode: MarkupMode) -> (&str, usize) {
             && matches!(box_bytes, b"[ ]" | b"[x]" | b"[X]" | b"[-]")
         {
             let rest = &after_bullet[3..];
-            if let Some(stripped) = rest.strip_prefix(' ') {
+            if let Some(stripped) = rest.strip_prefix([' ', '\t']) {
                 let s = stripped.trim_start();
                 return (s, raw.len() - s.len());
             }
@@ -351,7 +351,10 @@ fn parse_committed_value(rhs_raw: &str, expected_dim: Option<Dim>) -> Option<Mat
             && let Some(unit) = unit_opt
         {
             if unit.dim == Dim::Time && allow_duration {
-                return Some(MathVal::Duration(v * unit.to_base, unit.to_base >= 86_400.0));
+                let secs = v * unit.to_base;
+                return secs
+                    .is_finite()
+                    .then_some(MathVal::Duration(secs, unit.to_base >= 86_400.0));
             }
             return Some(MathVal::Scalar(v, None));
         }
@@ -398,11 +401,14 @@ fn extract_line_item_number(stripped: &str) -> Option<(f64, Option<Currency>)> {
         return Some(item);
     }
     // Handle delimiters glued directly before the number (e.g. `Rent:$1,200`, `Item—45`).
-    let split_byte = last_tok
+    let (idx, ch) = last_tok
         .char_indices()
         .rev()
-        .find(|&(_, ch)| matches!(ch, ':' | ';' | '—' | '–' | '|'))
-        .map(|(idx, ch)| idx + ch.len_utf8())?;
+        .find(|&(_, ch)| matches!(ch, ':' | ';' | '—' | '–' | '|'))?;
+    if ch == ':' && idx > 0 && last_tok.as_bytes()[idx - 1].is_ascii_digit() {
+        return None;
+    }
+    let split_byte = idx + ch.len_utf8();
     parse_standalone_item_number(&last_tok[split_byte..])
 }
 
@@ -650,6 +656,10 @@ impl<'a> EvalState<'a> {
         } else {
             self.agg.sum
         };
+        if !val_num.is_finite() {
+            self.agg.reset();
+            return false;
+        }
         let shared_cur = self.agg.shared_currency();
         let agg_val = MathVal::Scalar(val_num, shared_cur);
         let Some((formatted, was_rounded)) = format_math_val(agg_val) else {
@@ -753,7 +763,9 @@ impl<'a> EvalState<'a> {
                 } else {
                     MathVal::Scalar(num, None)
                 });
-                self.agg.push(num, None);
+                if dim != Dim::Time {
+                    self.agg.push(num, None);
+                }
                 return true;
             }
         }
@@ -873,8 +885,11 @@ impl<'a> EvalState<'a> {
             return;
         }
 
-        // Check committed aggregation (`sum = 30`, `total = $1,870`, `avg = 31`) BEFORE var binding!
-        if is_agg_keyword(name)
+        // Check committed aggregation (`sum = 30`, `Subtotal: sum= 30`, `🔥 sum= 30`, `total = $1,870`, `avg = 31`) BEFORE var binding!
+        let (clauses, len) = candidate_clauses_from_stripped(name);
+        if clauses[..len]
+            .iter()
+            .any(|&c| is_agg_keyword(c) && lookup_var_ci(&self.vars, c).is_none())
             && let Some(committed) = parse_committed_value(rhs, None)
         {
             self.last_result = Some(committed);

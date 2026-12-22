@@ -8,7 +8,7 @@ import LocalAuthentication
 
 #if canImport(LocalAuthentication)
 private enum BiometricVerificationHelper {
-    static func biometryLabel() -> String {
+    nonisolated static func biometryLabel() -> String {
         let context = LAContext()
         var error: NSError?
         if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
@@ -83,6 +83,7 @@ public struct SettingsSheet: View {
     @State private var isVerifyingBiometrics = false
     @State private var biometricErrorMessage: String?
     @State private var biometricVerifyTask: Task<Void, Never>?
+    @State private var biometricLockTitle = "Require Passcode"
 
     private var formattedOrphanBytes: String {
         ByteCountFormatter.string(fromByteCount: store.orphanAttachmentsTotalBytes, countStyle: .file)
@@ -103,14 +104,6 @@ public struct SettingsSheet: View {
 
     private var isDaylightOnlyTheme: Bool {
         preferences.themeID == .daylight
-    }
-
-    private var biometricLockTitle: String {
-        #if canImport(LocalAuthentication)
-        BiometricVerificationHelper.biometryLabel()
-        #else
-        "Require Passcode"
-        #endif
     }
 
     private var isLiveTextCameraScanSupported: Bool {
@@ -495,6 +488,14 @@ public struct SettingsSheet: View {
             }
             .task {
                 store.refreshOrphanAttachments(preferences: preferences)
+                #if canImport(LocalAuthentication)
+                let label = await Task.detached(priority: .userInitiated) {
+                    BiometricVerificationHelper.biometryLabel()
+                }.value
+                if !Task.isCancelled {
+                    biometricLockTitle = label
+                }
+                #endif
             }
             .onDisappear {
                 orphanRefreshTask?.cancel()

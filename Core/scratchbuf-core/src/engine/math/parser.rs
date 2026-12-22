@@ -98,7 +98,9 @@ fn scan_radix_number(src: &str, start: usize) -> Option<(f64, usize)> {
 }
 
 /// Scan a decimal number with strict 3-digit comma validation (no `k`/`M`/`B` suffix).
-pub fn scan_decimal_core(src: &str, start: usize) -> Option<(f64, usize)> {
+/// Supports optional scientific notation (`1e-7`, `1e15`, `2.5E+3`) when no commas were seen.
+/// Returns `(value, next_byte_index, has_exponent)`.
+pub fn scan_decimal_core(src: &str, start: usize) -> Option<(f64, usize, bool)> {
     let bytes = src.as_bytes();
     let mut i = start;
     if i >= bytes.len() || !(bytes[i].is_ascii_digit() || bytes[i] == b'.') {
@@ -144,6 +146,22 @@ pub fn scan_decimal_core(src: &str, start: usize) -> Option<(f64, usize)> {
         }
     }
 
+    let mut seen_exp = false;
+    if !seen_comma && i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut exp_i = i + 1;
+        if exp_i < bytes.len() && matches!(bytes[exp_i], b'+' | b'-') {
+            exp_i += 1;
+        }
+        let exp_digits_start = exp_i;
+        while exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
+            exp_i += 1;
+        }
+        if exp_i > exp_digits_start && bytes.get(exp_i) != Some(&b'.') {
+            i = exp_i;
+            seen_exp = true;
+        }
+    }
+
     let raw = &src[start..i];
     let num = if seen_comma {
         raw.replace(',', "").parse::<f64>().ok()?
@@ -153,7 +171,7 @@ pub fn scan_decimal_core(src: &str, start: usize) -> Option<(f64, usize)> {
     if !num.is_finite() {
         return None;
     }
-    Some((num, i))
+    Some((num, i, seen_exp))
 }
 
 /// Parse an entire string as a strict decimal number (with optional leading `-`/`+` and valid 3-digit commas).
@@ -171,7 +189,7 @@ pub fn parse_strict_decimal(s: &str) -> Option<f64> {
     } else {
         (false, trimmed)
     };
-    let (val, end) = scan_decimal_core(rest, 0)?;
+    let (val, end, _) = scan_decimal_core(rest, 0)?;
     if end != rest.len() {
         return None;
     }
@@ -185,9 +203,9 @@ pub fn scan_number(src: &str, start: usize, allow_radix: bool) -> Option<(f64, u
     if allow_radix && let Some((num, end)) = scan_radix_number(src, start) {
         return Some((num, end, true));
     }
-    let (mut num, mut i) = scan_decimal_core(src, start)?;
+    let (mut num, mut i, seen_exp) = scan_decimal_core(src, start)?;
     let bytes = src.as_bytes();
-    if i < bytes.len() {
+    if !seen_exp && i < bytes.len() {
         let next_is_ident = bytes
             .get(i + 1)
             .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');

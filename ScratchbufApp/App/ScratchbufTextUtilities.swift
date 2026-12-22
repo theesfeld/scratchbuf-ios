@@ -201,9 +201,19 @@ public enum ScratchbufSelectionTransform: String, CaseIterable, Sendable {
         "[ ] ", "[x] ", "[X] ", "[-] ",
     ]
 
+    private static let bareCheckboxMarkers = [
+        "- [ ]", "- [x]", "- [X]", "- [-]",
+        "* [ ]", "* [x]", "* [X]", "* [-]",
+        "+ [ ]", "+ [x]", "+ [X]", "+ [-]",
+        "[ ]", "[x]", "[X]", "[-]",
+    ]
+
     private static func matchingCheckboxMarker(in rest: Substring) -> String? {
         for marker in checkboxMarkers where rest.hasPrefix(marker) {
             return marker
+        }
+        for bare in bareCheckboxMarkers where rest == bare {
+            return bare
         }
         return nil
     }
@@ -317,7 +327,7 @@ public enum ScratchbufURLCleaner: Sendable {
     ]
 
     private static let urlTokenRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: "https?://[^\\s<>\"']+",
+        pattern: "https?://(?:(?!\\]\\[)[^\\s<>\"'])+",
         options: [.caseInsensitive]
     )
 
@@ -611,8 +621,16 @@ public enum ScratchbufBufferTools: Sendable {
             ? Set(analysis.checkboxes.filter { !$0.checked }.map(\.line))
             : []
         let linkSpans: [ScratchbufHighlightSpanDTO] = chip == .urls
-            ? analysis.spans.filter { $0.kind == .mdLink || $0.kind == .orgLink }
+            ? analysis.spans
+                .filter { $0.kind == .mdLink || $0.kind == .orgLink }
+                .sorted { lhs, rhs in
+                    if lhs.utf16Start != rhs.utf16Start {
+                        return lhs.utf16Start < rhs.utf16Start
+                    }
+                    return lhs.utf16Len < rhs.utf16Len
+                }
             : []
+        var linkCursor = 0
 
         var matches: [OccurLineMatch] = []
         for span in lines {
@@ -628,7 +646,11 @@ public enum ScratchbufBufferTools: Sendable {
                 case .openTasks:
                     chipMatched = openCheckboxLines.contains(span.index) || isOpenTaskLine(span.text)
                 case .urls:
-                    chipMatched = containsURLLikeLink(line: span, linkSpans: linkSpans)
+                    chipMatched = containsURLLikeLink(
+                        line: span,
+                        linkSpans: linkSpans,
+                        linkCursor: &linkCursor
+                    )
                 case .math:
                     chipMatched = mathLines.contains(span.index)
                 }
@@ -649,14 +671,117 @@ public enum ScratchbufBufferTools: Sendable {
 
     public static func countCompletedTasks(in text: String, formatMode: ScratchbufFormatMode) -> Int {
         guard !text.isEmpty else { return 0 }
+        let checkOrgDone = (formatMode == .orgMode)
+        if let fastCount = text.utf8.withContiguousStorageIfAvailable({ buffer in
+            countCompletedTasksUTF8(buffer, checkOrgDone: checkOrgDone)
+        }) {
+            return fastCount
+        }
+        return countCompletedTasksUTF8(text.utf8, checkOrgDone: checkOrgDone)
+    }
+
+    private static func countCompletedTasksUTF8<C: BidirectionalCollection>(
+        _ bytes: C,
+        checkOrgDone: Bool
+    ) -> Int where C.Element == UInt8 {
         var count = 0
-        for line in text.components(separatedBy: "\n") {
-            let clean = ScratchbufCodec.stripTrailingCR(line)
-            if isCompletedTaskLine(clean, formatMode: formatMode) {
+        var lineStart = bytes.startIndex
+        let end = bytes.endIndex
+
+        while true {
+            var scan = lineStart
+            while scan < end && bytes[scan] != 0x0A { // '\n'
+                bytes.formIndex(after: &scan)
+            }
+            var lineEnd = scan
+            if lineEnd > lineStart {
+                let prev = bytes.index(before: lineEnd)
+                if bytes[prev] == 0x0D { // '\r'
+                    lineEnd = prev
+                }
+            }
+            if isCompletedTaskLineUTF8(bytes, from: lineStart, to: lineEnd, checkOrgDone: checkOrgDone) {
                 count += 1
             }
+            if scan == end { break }
+            lineStart = bytes.index(after: scan)
         }
         return count
+    }
+
+    private static func isCompletedTaskLineUTF8<C: BidirectionalCollection>(
+        _ bytes: C,
+        from lineStart: C.Index,
+        to lineEnd: C.Index,
+        checkOrgDone: Bool
+    ) -> Bool where C.Element == UInt8 {
+        guard lineStart < lineEnd else { return false }
+
+        // 1. Org-Mode DONE heading: ^\*+[ \t]+DONE(?:[ \t]|$)
+        if checkOrgDone && bytes[lineStart] == 0x2A { // '*'
+            var idx = lineStart
+            while idx < lineEnd && bytes[idx] == 0x2A {
+                bytes.formIndex(after: &idx)
+            }
+            let wsStart = idx
+            while idx < lineEnd && (bytes[idx] == 0x20 || bytes[idx] == 0x09) {
+                bytes.formIndex(after: &idx)
+            }
+            if idx > wsStart,
+               idx < lineEnd, bytes[idx] == 0x44 { // 'D'
+                bytes.formIndex(after: &idx)
+                if idx < lineEnd, bytes[idx] == 0x4F { // 'O'
+                    bytes.formIndex(after: &idx)
+                    if idx < lineEnd, bytes[idx] == 0x4E { // 'N'
+                        bytes.formIndex(after: &idx)
+                        if idx < lineEnd, bytes[idx] == 0x45 { // 'E'
+                            bytes.formIndex(after: &idx)
+                            if idx == lineEnd || bytes[idx] == 0x20 || bytes[idx] == 0x09 {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Checked checkbox: ^[ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?\[[xX]\](?:[ \t]|$)
+        var idx = lineStart
+        while idx < lineEnd && (bytes[idx] == 0x20 || bytes[idx] == 0x09) {
+            bytes.formIndex(after: &idx)
+        }
+        guard idx < lineEnd else { return false }
+
+        let first = bytes[idx]
+        if first == 0x2D || first == 0x2A || first == 0x2B { // '-', '*', '+'
+            bytes.formIndex(after: &idx)
+            let wsStart = idx
+            while idx < lineEnd && (bytes[idx] == 0x20 || bytes[idx] == 0x09) {
+                bytes.formIndex(after: &idx)
+            }
+            guard idx > wsStart, idx < lineEnd else { return false }
+        } else if first >= 0x30 && first <= 0x39 { // '0'...'9'
+            while idx < lineEnd && bytes[idx] >= 0x30 && bytes[idx] <= 0x39 {
+                bytes.formIndex(after: &idx)
+            }
+            guard idx < lineEnd, bytes[idx] == 0x2E else { return false } // '.'
+            bytes.formIndex(after: &idx)
+            let wsStart = idx
+            while idx < lineEnd && (bytes[idx] == 0x20 || bytes[idx] == 0x09) {
+                bytes.formIndex(after: &idx)
+            }
+            guard idx > wsStart, idx < lineEnd else { return false }
+        } else if first != 0x5B { // '['
+            return false
+        }
+
+        guard bytes[idx] == 0x5B else { return false } // '['
+        bytes.formIndex(after: &idx)
+        guard idx < lineEnd, bytes[idx] == 0x78 || bytes[idx] == 0x58 else { return false } // 'x' / 'X'
+        bytes.formIndex(after: &idx)
+        guard idx < lineEnd, bytes[idx] == 0x5D else { return false } // ']'
+        bytes.formIndex(after: &idx)
+        return idx == lineEnd || bytes[idx] == 0x20 || bytes[idx] == 0x09
     }
 
     public static func sweepCompletedTasks(
@@ -687,7 +812,7 @@ public enum ScratchbufBufferTools: Sendable {
     public static func dailyDateHeading(
         for date: Date,
         formatMode: ScratchbufFormatMode,
-        calendar: Calendar = .current
+        calendar: Calendar = Calendar(identifier: .gregorian)
     ) -> String {
         let stamp = formattedDayStamp(for: date, calendar: calendar)
         switch formatMode {
@@ -703,7 +828,7 @@ public enum ScratchbufBufferTools: Sendable {
     public static func bufferContainsDailyDivider(
         _ text: String,
         for date: Date,
-        calendar: Calendar = .current
+        calendar: Calendar = Calendar(identifier: .gregorian)
     ) -> Bool {
         guard !text.isEmpty else { return false }
         let stamp = formattedDayStamp(for: date, calendar: calendar)
@@ -731,7 +856,7 @@ public enum ScratchbufBufferTools: Sendable {
         dailyDivider: Bool,
         formatMode: ScratchbufFormatMode,
         date: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = Calendar(identifier: .gregorian)
     ) -> String {
         let normalizedIncoming = incoming
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -834,7 +959,8 @@ public enum ScratchbufBufferTools: Sendable {
 
     private static func containsURLLikeLink(
         line: LineSpan,
-        linkSpans: [ScratchbufHighlightSpanDTO]
+        linkSpans: [ScratchbufHighlightSpanDTO],
+        linkCursor: inout Int
     ) -> Bool {
         let lower = line.text.lowercased()
         if lower.contains("http://") || lower.contains("https://") {
@@ -842,9 +968,16 @@ public enum ScratchbufBufferTools: Sendable {
         }
         let lineStart = line.utf16Start
         let lineEnd = lineStart + line.contentUTF16Len
-        return linkSpans.contains { span in
-            span.utf16Start < lineEnd && (span.utf16Start + span.utf16Len) > lineStart
+        while linkCursor < linkSpans.count {
+            let candidate = linkSpans[linkCursor]
+            if candidate.utf16Start + candidate.utf16Len <= lineStart {
+                linkCursor += 1
+            } else {
+                break
+            }
         }
+        guard linkCursor < linkSpans.count else { return false }
+        return linkSpans[linkCursor].utf16Start < lineEnd
     }
 }
 
@@ -949,7 +1082,7 @@ public enum ScratchbufRichTextBuilder: Sendable {
                 result.append(ParsedLine(kind: .heading(level: level, text: body)))
                 continue
             }
-            if formatMode == .orgMode, let (level, body) = parseOrgHeading(trimmed) {
+            if formatMode == .orgMode, let (level, body) = parseOrgHeading(rawLine) {
                 result.append(ParsedLine(kind: .heading(level: level, text: body)))
                 continue
             }
@@ -966,8 +1099,10 @@ public enum ScratchbufRichTextBuilder: Sendable {
                 continue
             }
 
+            let isStarBullet = trimmed.hasPrefix("* ")
+                && (formatMode == .markdown || (formatMode == .orgMode && (rawLine.hasPrefix(" ") || rawLine.hasPrefix("\t"))))
             if formatMode != .none,
-               trimmed.hasPrefix("- ") || trimmed.hasPrefix("+ ") || (formatMode == .markdown && trimmed.hasPrefix("* ")) {
+               trimmed.hasPrefix("- ") || trimmed.hasPrefix("+ ") || isStarBullet {
                 result.append(ParsedLine(kind: .bullet(text: String(trimmed.dropFirst(2)))))
                 continue
             }
@@ -987,22 +1122,33 @@ public enum ScratchbufRichTextBuilder: Sendable {
         return (hashes, String(trimmed.dropFirst(hashes + 1)))
     }
 
-    private static func parseOrgHeading(_ trimmed: String) -> (level: Int, body: String)? {
+    private static func parseOrgHeading(_ rawLine: String) -> (level: Int, body: String)? {
+        guard !rawLine.hasPrefix(" "), !rawLine.hasPrefix("\t") else { return nil }
         var stars = 0
-        for ch in trimmed {
+        for ch in rawLine {
             if ch == "*" { stars += 1 } else { break }
         }
-        guard (1...6).contains(stars), trimmed.dropFirst(stars).first == " " else { return nil }
-        return (stars, String(trimmed.dropFirst(stars + 1)))
+        guard (1...6).contains(stars), rawLine.dropFirst(stars).first == " " else { return nil }
+        let body = String(rawLine.dropFirst(stars + 1))
+        if stars == 1 {
+            let trimmedBody = body.trimmingCharacters(in: .whitespaces)
+            if trimmedBody.hasPrefix("[ ]")
+                || trimmedBody.hasPrefix("[x]")
+                || trimmedBody.hasPrefix("[X]")
+                || trimmedBody.hasPrefix("[-]") {
+                return nil
+            }
+        }
+        return (stars, body)
     }
 
     private static let markdownInlineRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: "\\[([^\\]\\n]+)\\]\\(([^)\\s]+)\\)|`([^`\\n]+)`|\\*\\*([^*\\n]+)\\*\\*|~~([^~\\n]+)~~|\\*([^*\\n]+)\\*",
+        pattern: "\\[([^\\]\\n]+)\\]\\(([^)\\s]+)\\)|`([^`\\n]+)`|https?://[^\\s<>\"')]+|\\*\\*([^\\s*\\n](?:[^*\\n]*[^\\s*\\n])?)\\*\\*|~~([^\\s~\\n](?:[^~\\n]*[^\\s~\\n])?)~~|(?<![\\w*])\\*([^\\s*\\n](?:[^*\\n]*[^\\s*\\n])?)\\*(?![\\w*])",
         options: []
     )
 
     private static let orgInlineRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: "\\[\\[([^\\]\\n]+)\\]\\[([^\\]\\n]+)\\]\\]|\\[\\[([^\\]\\n]+)\\]\\]|[~=]([^~=\\n]+)[~=]|\\*([^*\\n]+)\\*|/([^/\\n]+)/|\\+([^+\\n]+)\\+",
+        pattern: "\\[\\[([^\\]\\n]+)\\]\\[([^\\]\\n]+)\\]\\]|\\[\\[([^\\]\\n]+)\\]\\]|https?://[^\\s<>\"'\\]]+|(?<![\\w~])~([^\\s~\\n](?:[^~\\n]*[^\\s~\\n])?)~(?![\\w~])|(?<![\\w=])=([^\\s=\\n](?:[^=\\n]*[^\\s=\\n])?)=(?![\\w=])|(?<![\\w*])\\*([^\\s*\\n](?:[^*\\n]*[^\\s*\\n])?)\\*(?![\\w*])|(?<![\\w/:])/([^\\s/\\n](?:[^/\\n]*[^\\s/\\n])?)/(?![\\w/])|(?<![\\w+])\\+([^\\s+\\n](?:[^+\\n]*[^\\s+\\n])?)\\+(?![\\w+])",
         options: []
     )
 
@@ -1035,6 +1181,8 @@ public enum ScratchbufRichTextBuilder: Sendable {
                     segments.append(.strike(ns.substring(with: match.range(at: 5))))
                 } else if match.range(at: 6).location != NSNotFound {
                     segments.append(.italic(ns.substring(with: match.range(at: 6))))
+                } else {
+                    segments.append(.text(ns.substring(with: match.range)))
                 }
             } else {
                 if match.range(at: 1).location != NSNotFound, match.range(at: 2).location != NSNotFound {
@@ -1045,11 +1193,15 @@ public enum ScratchbufRichTextBuilder: Sendable {
                 } else if match.range(at: 4).location != NSNotFound {
                     segments.append(.code(ns.substring(with: match.range(at: 4))))
                 } else if match.range(at: 5).location != NSNotFound {
-                    segments.append(.bold(ns.substring(with: match.range(at: 5))))
+                    segments.append(.code(ns.substring(with: match.range(at: 5))))
                 } else if match.range(at: 6).location != NSNotFound {
-                    segments.append(.italic(ns.substring(with: match.range(at: 6))))
+                    segments.append(.bold(ns.substring(with: match.range(at: 6))))
                 } else if match.range(at: 7).location != NSNotFound {
-                    segments.append(.strike(ns.substring(with: match.range(at: 7))))
+                    segments.append(.italic(ns.substring(with: match.range(at: 7))))
+                } else if match.range(at: 8).location != NSNotFound {
+                    segments.append(.strike(ns.substring(with: match.range(at: 8))))
+                } else {
+                    segments.append(.text(ns.substring(with: match.range)))
                 }
             }
 

@@ -656,6 +656,7 @@ fn scan_markdown_list_line(
     let mut inline_byte_offset = 2usize;
     if let Some(box_bytes) = trimmed.as_bytes().get(2..5)
         && matches!(box_bytes, b"[ ]" | b"[x]" | b"[X]")
+        && matches!(trimmed.as_bytes().get(5), None | Some(b' ' | b'\t'))
     {
         let checked = box_bytes != b"[ ]";
         let box_u16_start = trimmed_u16_start.saturating_add(2);

@@ -165,6 +165,9 @@ pub fn format_days_diff(diff: i64) -> String {
 
 /// Format any `MathVal` into display text and an `is_approximate` flag.
 pub fn format_math_val(val: MathVal) -> Option<(String, bool)> {
+    if !val.is_finite() {
+        return None;
+    }
     match val {
         MathVal::Percent(p) => {
             let num = if p == 0.0 { 0.0 } else { p };

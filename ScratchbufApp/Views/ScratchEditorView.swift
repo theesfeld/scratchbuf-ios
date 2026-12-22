@@ -84,9 +84,9 @@ public struct ScratchEditorView: UIViewRepresentable {
         tv.markdownEnabled = preferences.markdownEnabled
         tv.orgModeEnabled = preferences.orgModeEnabled
         tv.headingFoldingEnabled = preferences.headingFoldingEnabled
-        tv.occurFilterEnabled = preferences.occurFilterEnabled
         tv.arrangeAndSweepTasksEnabled = preferences.arrangeAndSweepTasksEnabled
         tv.cleanTrackingLinksEnabled = preferences.cleanTrackingLinksEnabled
+        tv.prependCapturesEnabled = preferences.prependCapturesEnabled
         tv.onPlainTextPasteRequest = { [weak coord, weak tv] text in
             if let tv { coord?.lastPasteDidApply = coord?.insertText(text, into: tv) ?? false }
         }
@@ -150,6 +150,7 @@ public struct ScratchEditorView: UIViewRepresentable {
         coord.store = store
         coord.preferences = preferences
         coord.palette = palette
+        coord.onHardwareShortcut = onHardwareShortcut
         coord.updatePrivacyLockState(isPrivacyLocked, in: uiView)
         coord.applyAll(to: uiView, palette: palette, forceTextSync: false, allowExternalUndoRegistration: true)
     }
@@ -203,7 +204,7 @@ public struct ScratchEditorView: UIViewRepresentable {
         var palette: ScratchbufPalette = ScratchbufPalette.resolve(theme: .auto, colorScheme: .dark)
         let haptics: HapticsEngine
         var isPrivacyLocked: Bool
-        let onHardwareShortcut: @MainActor (String) -> Void
+        var onHardwareShortcut: @MainActor (String) -> Void
         weak var textView: ScratchUITextView?
         var ownedAccessoryBar: KeyboardAccessoryBar?
 
@@ -266,6 +267,7 @@ public struct ScratchEditorView: UIViewRepresentable {
         var lastHandledLiveTextScanTriggerID = 0
         var lastHandledInsertSnippetID = -1
         var lastPasteDidApply = true
+        var didRewriteBufferDuringReplace = false
         var lastCheckedDayKey = ""
         var lastCheckedDayStart: TimeInterval = 0
         var lastCheckedDayEnd: TimeInterval = 0
@@ -446,9 +448,9 @@ public struct ScratchEditorView: UIViewRepresentable {
                 tv.markdownEnabled = preferences.markdownEnabled
                 tv.orgModeEnabled = preferences.orgModeEnabled
                 tv.headingFoldingEnabled = preferences.headingFoldingEnabled
-                tv.occurFilterEnabled = preferences.occurFilterEnabled
                 tv.arrangeAndSweepTasksEnabled = preferences.arrangeAndSweepTasksEnabled
                 tv.cleanTrackingLinksEnabled = preferences.cleanTrackingLinksEnabled
+                tv.prependCapturesEnabled = preferences.prependCapturesEnabled
                 tv.tintColor = palette.uiAccent
                 tv.linkTextAttributes = [.foregroundColor: palette.uiLink, .underlineStyle: NSUnderlineStyle.single.rawValue]
 
@@ -627,6 +629,7 @@ public struct ScratchEditorView: UIViewRepresentable {
                 preferences: preferences,
                 palette: palette,
                 bufferRevision: currentRevision,
+                foldRevision: currentFoldRevision,
                 dirtyVisibleRange: needsFullStylePass ? nil : effectiveDirtyRange,
                 forceFullPass: needsFullStylePass
             )
@@ -658,7 +661,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             refreshAccessoryBar(in: tv)
             refreshOverlays(in: tv, force: true)
             if preferences.dataDetectionEnabled {
-                styler.scheduleDataDetector(in: tv, analysis: store.analysis, projection: nextProjection, preferences: preferences, palette: palette, bufferRevision: currentRevision, delayMs: 300)
+                styler.scheduleDataDetector(in: tv, analysis: store.analysis, projection: nextProjection, preferences: preferences, palette: palette, bufferRevision: currentRevision, foldRevision: currentFoldRevision, delayMs: 300)
             } else {
                 styler.cancelPendingWork()
             }
@@ -779,8 +782,8 @@ public struct ScratchEditorView: UIViewRepresentable {
             applyAll(to: tv, palette: palette, forceTextSync: false, allowExternalUndoRegistration: false)
             if nextSel.length > 0 {
                 let maxLen = tv.textStorage.length
-                let visStart = mapRawToVisibleCaret(nextSel.location, fallbackLength: maxLen)
-                let visEnd = mapRawToVisibleCaret(nextSel.location + nextSel.length, fallbackLength: maxLen)
+                let visStart = mapRawToVisibleCaret(nextSel.location, fallbackLength: maxLen, isEndBound: false)
+                let visEnd = mapRawToVisibleCaret(nextSel.location + nextSel.length, fallbackLength: maxLen, isEndBound: true)
                 setProgrammaticSelection(NSRange(location: visStart, length: max(0, visEnd - visStart)), in: tv)
             }
         }
@@ -802,6 +805,7 @@ public struct ScratchEditorView: UIViewRepresentable {
 
         @discardableResult
         func replaceRawRangeUndoably(_ rawRange: NSRange, with replacement: String, targetRawCaret: Int? = nil, targetRawSelection: NSRange? = nil, in tv: ScratchUITextView) -> Bool {
+            didRewriteBufferDuringReplace = false
             if unfoldIfMutationTouchesFolded(rawRange, in: tv) { return false }
             if exceedsBufferLimit(replacing: rawRange, with: replacement) { store.showToast("Buffer reached the 1 MB limit.", isError: true); return false }
             if projection.isIdentity,
@@ -811,12 +815,14 @@ public struct ScratchEditorView: UIViewRepresentable {
                 activeCoalesceBox = nil
                 pendingDirtyVisibleRange = NSRange(location: rawRange.location, length: (replacement as NSString).length)
                 tv.replace(textRange, withText: replacement)
-                let maxLen = tv.textStorage.length
-                if let sel = targetRawSelection {
-                    let loc = min(max(0, sel.location), maxLen)
-                    tv.selectedRange = NSRange(location: loc, length: min(max(0, sel.length), maxLen - loc))
-                } else if let caret = targetRawCaret {
-                    tv.selectedRange = NSRange(location: min(max(0, caret), maxLen), length: 0)
+                if !didRewriteBufferDuringReplace {
+                    let maxLen = tv.textStorage.length
+                    if let sel = targetRawSelection {
+                        let loc = min(max(0, sel.location), maxLen)
+                        tv.selectedRange = NSRange(location: loc, length: min(max(0, sel.length), maxLen - loc))
+                    } else if let caret = targetRawCaret {
+                        tv.selectedRange = NSRange(location: min(max(0, caret), maxLen), length: 0)
+                    }
                 }
                 refreshAccessoryBar(in: tv)
             } else {
@@ -905,6 +911,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             guard dividedText.utf8.count <= ScratchbufBranding.maxBufferBytes else { return false }
             guard store.updateBufferText(dividedText, preferences: preferences) else { return false }
 
+            didRewriteBufferDuringReplace = true
             let endOffset = (dividedText as NSString).length
             lastSyncedRawText = newVisibleText
             lastSyncedRawCaret = (newVisibleText as NSString).length
@@ -924,6 +931,7 @@ public struct ScratchEditorView: UIViewRepresentable {
             let beforeRawSel = projection.visibleToRawRange(clampedVisibleSelection(in: tv))
             guard store.ensureDailyDateDividerIfNeeded(preferences: preferences) else { return }
 
+            didRewriteBufferDuringReplace = true
             let afterText = store.bufferText
             var targetRawLoc = beforeRawSel.location
             if let diff = EditorTextTransforms.minimalUTF16Diff(from: beforeText, to: afterText) {
@@ -1042,32 +1050,36 @@ public struct ScratchEditorView: UIViewRepresentable {
                     }
                     customElements.append(copyRichAction)
                 }
-            } else if preferences.blockSectionActionsEnabled,
-                      let blockVisRange = ScratchbufBufferTools.blockRange(in: visibleText, around: clampedRange.location),
-                      blockVisRange.length > 0,
-                      blockVisRange.location + blockVisRange.length <= storageLen {
-                let blockText = ns.substring(with: blockVisRange)
-                let copyBlockAction = UIAction(
-                    title: "Copy Block",
-                    image: UIImage(systemName: "doc.on.doc")
-                ) { [weak self] _ in
-                    guard let self else { return }
-                    UIPasteboard.general.string = blockText
-                    self.haptics.subtleTap()
-                    self.store.showToast("Copied block")
-                }
-                customElements.append(copyBlockAction)
-
-                if let tv = scratchTV {
-                    let copyAndClearBlockAction = UIAction(
-                        title: "Copy & Clear Block",
-                        image: UIImage(systemName: "scissors"),
-                        attributes: .destructive
-                    ) { [weak self, weak tv] _ in
-                        guard let self, let tv else { return }
-                        self.copyAndClearBlock(visibleBlockRange: blockVisRange, in: tv)
+            } else if preferences.blockSectionActionsEnabled {
+                let rawText = store.bufferText
+                let rawNS = rawText as NSString
+                let rawLoc = projection.visibleToRawOffset(clampedRange.location, isEndBound: false)
+                if let rawBlockRange = ScratchbufBufferTools.blockRange(in: rawText, around: rawLoc),
+                   rawBlockRange.length > 0,
+                   rawBlockRange.location + rawBlockRange.length <= rawNS.length {
+                    let blockText = rawNS.substring(with: rawBlockRange)
+                    let copyBlockAction = UIAction(
+                        title: "Copy Block",
+                        image: UIImage(systemName: "doc.on.doc")
+                    ) { [weak self] _ in
+                        guard let self else { return }
+                        UIPasteboard.general.string = blockText
+                        self.haptics.subtleTap()
+                        self.store.showToast("Copied block")
                     }
-                    customElements.append(copyAndClearBlockAction)
+                    customElements.append(copyBlockAction)
+
+                    if let tv = scratchTV {
+                        let copyAndClearBlockAction = UIAction(
+                            title: "Copy & Clear Block",
+                            image: UIImage(systemName: "scissors"),
+                            attributes: .destructive
+                        ) { [weak self, weak tv] _ in
+                            guard let self, let tv else { return }
+                            self.copyAndClearBlock(rawBlockRange: rawBlockRange, in: tv)
+                        }
+                        customElements.append(copyAndClearBlockAction)
+                    }
                 }
             }
 
@@ -1226,7 +1238,7 @@ public struct ScratchEditorView: UIViewRepresentable {
         public func scrollViewDidScroll(_ scrollView: UIScrollView) {
             store.liveScrollOffsetY = scrollView.contentOffset.y.isFinite ? max(0, Double(scrollView.contentOffset.y)) : 0
             if abs(scrollView.contentOffset.y - overlayManager.lastOverlayOffsetY) > 90, let tv = scrollView as? ScratchUITextView {
-                styler.ensureStyledForViewport(in: tv, analysis: store.analysis, projection: projection, preferences: preferences, palette: palette, bufferRevision: store.bufferRevision)
+                styler.ensureStyledForViewport(in: tv, analysis: store.analysis, projection: projection, preferences: preferences, palette: palette, bufferRevision: store.bufferRevision, foldRevision: store.foldRevision)
                 refreshOverlays(in: tv, force: true)
             }
         }
@@ -1238,10 +1250,10 @@ public struct ScratchEditorView: UIViewRepresentable {
         private func finishScrollPass(in scrollView: UIScrollView) {
             store.commitLiveScrollAndCursorToFoldState()
             guard let tv = scrollView as? ScratchUITextView else { return }
-            styler.ensureStyledForViewport(in: tv, analysis: store.analysis, projection: projection, preferences: preferences, palette: palette, bufferRevision: store.bufferRevision)
+            styler.ensureStyledForViewport(in: tv, analysis: store.analysis, projection: projection, preferences: preferences, palette: palette, bufferRevision: store.bufferRevision, foldRevision: store.foldRevision)
             refreshOverlays(in: tv, force: true)
             if preferences.dataDetectionEnabled {
-                styler.scheduleDataDetector(in: tv, analysis: store.analysis, projection: projection, preferences: preferences, palette: palette, bufferRevision: store.bufferRevision, delayMs: 300)
+                styler.scheduleDataDetector(in: tv, analysis: store.analysis, projection: projection, preferences: preferences, palette: palette, bufferRevision: store.bufferRevision, foldRevision: store.foldRevision, delayMs: 300)
             } else {
                 styler.cancelPendingWork()
             }

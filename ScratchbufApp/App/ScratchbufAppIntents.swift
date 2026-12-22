@@ -105,7 +105,7 @@ public struct AppendToScratchIntent: AppIntent {
     }
 
     private static func localTimestampTag(for date: Date = Date()) -> String {
-        let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let comps = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day, .hour, .minute], from: date)
         let y = comps.year ?? 2026
         let m = comps.month ?? 1
         let d = comps.day ?? 1
@@ -128,6 +128,9 @@ public struct ReadScratchIntent: AppIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        guard !(UserDefaults.standard.bool(forKey: "scratchbuf.biometricLockEnabled") || ScratchbufIPCStore.isPrivacyLocked) else {
+            throw ScratchbufIntentError.privacyLocked
+        }
         let fullText = ScratchbufIPCStore.composedFullBufferText()
         let nonEmptyLines = fullText
             .components(separatedBy: .newlines)
@@ -237,6 +240,9 @@ public struct SearchScratchIntent: AppIntent {
     }
 
     public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        guard !(UserDefaults.standard.bool(forKey: "scratchbuf.biometricLockEnabled") || ScratchbufIPCStore.isPrivacyLocked) else {
+            throw ScratchbufIntentError.privacyLocked
+        }
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedQuery.isEmpty else {
             throw ScratchbufIntentError.emptyQuery
@@ -279,6 +285,9 @@ public struct ArchiveAndClearScratchIntent: AppIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard !(UserDefaults.standard.bool(forKey: "scratchbuf.biometricLockEnabled") || ScratchbufIPCStore.isPrivacyLocked) else {
+            throw ScratchbufIntentError.privacyLocked
+        }
         guard ScratchbufIPCStore.enqueueArchiveAndClear() else {
             throw ScratchbufIntentError.saveFailed
         }

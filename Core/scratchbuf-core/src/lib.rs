@@ -11,7 +11,9 @@ pub mod engine;
 use std::ptr;
 use std::slice;
 
-use engine::types::{AnalyzeError, AnalyzeOptions, AnalyzeResponse, BufferStats};
+use engine::types::{
+    AnalyzeError, AnalyzeOptions, AnalyzeResponse, BufferStats, MAX_BUFFER_BYTES,
+};
 use engine::wire;
 
 /// Encode `response` into the flat `#[repr(C)]` packed binary format and return
@@ -66,8 +68,19 @@ pub unsafe extern "C" fn scratchbuf_analyze_bin(
             // SAFETY: `out_len` was checked non-null above.
             return unsafe { into_raw_wire_buffer(&resp, out_len) };
         }
+    } else if text_len > MAX_BUFFER_BYTES {
+        let mut resp = AnalyzeResponse::with_error(
+            AnalyzeError::new(
+                "buffer_limit_exceeded",
+                "Buffer exceeds the 1 MiB maximum analysis size",
+            ),
+            BufferStats::default(),
+        );
+        resp.truncated = true;
+        // SAFETY: `out_len` was checked non-null above.
+        return unsafe { into_raw_wire_buffer(&resp, out_len) };
     } else {
-        // SAFETY: Caller guarantees `text_ptr` is readable for `text_len` bytes.
+        // SAFETY: Caller guarantees `text_ptr` is readable for `text_len` bytes, and `text_len <= MAX_BUFFER_BYTES` (<= `isize::MAX`).
         unsafe { slice::from_raw_parts(text_ptr, text_len) }
     };
 
@@ -158,5 +171,58 @@ mod ffi_tests {
         // NULL out_len returns NULL safely.
         // SAFETY: Null `out_len` is checked before writing.
         assert!(unsafe { scratchbuf_analyze_bin(ptr::null(), 0, 0, ptr::null_mut()) }.is_null());
+    }
+
+    #[test]
+    fn ffi_rejects_oversized_buffer_before_dereference_or_utf8_scan() {
+        // 1. Invalid UTF-8 bytes with length > MAX_BUFFER_BYTES must return
+        //    `buffer_limit_exceeded` (NOT `invalid_utf8`) with `truncated = true`,
+        //    proving the size check runs before `slice::from_raw_parts` / `from_utf8`.
+        let invalid_byte: [u8; 1] = [0xFF];
+        let mut over_len: usize = 0;
+        // SAFETY: `text_len > MAX_BUFFER_BYTES` short-circuits before dereferencing `text_ptr`.
+        let over_raw = unsafe {
+            scratchbuf_analyze_bin(
+                invalid_byte.as_ptr(),
+                MAX_BUFFER_BYTES + 1,
+                OPT_MARKDOWN | OPT_MATH,
+                &raw mut over_len,
+            )
+        };
+        assert!(!over_raw.is_null());
+        // SAFETY: Valid slice for `over_len`.
+        let over_bytes = unsafe { slice::from_raw_parts(over_raw, over_len) }.to_vec();
+        // SAFETY: Freed once.
+        unsafe { scratchbuf_free_buffer(over_raw, over_len) };
+        let over_parsed = wire::decode(&over_bytes).expect("valid oversized error wire");
+        assert_eq!(
+            over_parsed.error.as_ref().map(|e| e.code.as_str()),
+            Some("buffer_limit_exceeded")
+        );
+        assert!(over_parsed.truncated);
+
+        // 2. Extreme corrupted `text_len` (`usize::MAX` > `isize::MAX`) with non-null ptr
+        //    must also safely return `buffer_limit_exceeded` without constructing a slice.
+        let mut max_len: usize = 0;
+        // SAFETY: `text_len > MAX_BUFFER_BYTES` short-circuits before `slice::from_raw_parts`.
+        let max_raw = unsafe {
+            scratchbuf_analyze_bin(
+                invalid_byte.as_ptr(),
+                usize::MAX,
+                OPT_ORG,
+                &raw mut max_len,
+            )
+        };
+        assert!(!max_raw.is_null());
+        // SAFETY: Valid slice for `max_len`.
+        let max_bytes = unsafe { slice::from_raw_parts(max_raw, max_len) }.to_vec();
+        // SAFETY: Freed once.
+        unsafe { scratchbuf_free_buffer(max_raw, max_len) };
+        let max_parsed = wire::decode(&max_bytes).expect("valid usize::MAX error wire");
+        assert_eq!(
+            max_parsed.error.as_ref().map(|e| e.code.as_str()),
+            Some("buffer_limit_exceeded")
+        );
+        assert!(max_parsed.truncated);
     }
 }

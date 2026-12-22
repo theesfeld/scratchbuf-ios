@@ -13,6 +13,7 @@ public enum ScratchbufIntentError: Error, Sendable, CustomLocalizedStringResourc
     case emptyExpression
     case evaluationFailed
     case emptyQuery
+    case privacyLocked
 
     public var localizedStringResource: LocalizedStringResource {
         switch self {
@@ -26,6 +27,8 @@ public enum ScratchbufIntentError: Error, Sendable, CustomLocalizedStringResourc
             return "Could not evaluate that expression in *scratch*."
         case .emptyQuery:
             return "Please provide search text for *scratch*."
+        case .privacyLocked:
+            return "*scratch* is locked. Open and unlock the app first."
         }
     }
 }
@@ -56,6 +59,7 @@ public struct ToggleScratchCheckboxIntent: AppIntent {
         "Toggle a Markdown or Org checkbox line in your persistent *scratch* buffer directly from a Home Screen widget."
     )
     public static let supportedModes: IntentModes = .background
+    public static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
     public static let isDiscoverable: Bool = false
 
     @Parameter(title: "Line Index")
@@ -76,6 +80,9 @@ public struct ToggleScratchCheckboxIntent: AppIntent {
     }
 
     public func perform() async throws -> some IntentResult {
+        guard !ScratchbufIPCStore.isPrivacyLocked else {
+            throw ScratchbufIntentError.privacyLocked
+        }
         let toggle = PendingCheckboxToggle(
             lineIndex: lineIndex,
             lineHash: lineHash,

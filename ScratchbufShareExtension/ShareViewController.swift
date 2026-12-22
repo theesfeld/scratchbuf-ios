@@ -47,6 +47,7 @@ final class ShareViewController: UIViewController {
             },
             onAppend: { [weak self] finalText, attachments in
                 guard let self else { return false }
+                guard !self.isCommitted else { return true }
                 let cleaned = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleaned.isEmpty || !attachments.isEmpty else { return false }
 
@@ -957,10 +958,11 @@ private struct ShareAppendSheet: View {
     @State private var attachments: [PendingAttachmentItem] = []
     @State private var skippedOversizedCount: Int = 0
     @State private var isLoaded = false
+    @State private var hasCommitted = false
     @State private var saveErrorMessage: String?
 
     private var canAppend: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        !hasCommitted && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
     }
 
     var body: some View {
@@ -1039,8 +1041,14 @@ private struct ShareAppendSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Append") {
+                        guard !hasCommitted else { return }
                         let ok = onAppend(text, attachments)
-                        saveErrorMessage = ok ? nil : "Could not save to *scratch*. Please try again."
+                        if ok {
+                            hasCommitted = true
+                            saveErrorMessage = nil
+                        } else {
+                            saveErrorMessage = "Could not save to *scratch*. Please try again."
+                        }
                     }
                     .fontWeight(.semibold)
                     .disabled(!canAppend)

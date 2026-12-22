@@ -847,9 +847,9 @@ public final class ScratchUITextView: UITextView {
             }
         }
     }
-    public var occurFilterEnabled: Bool = false
     public var arrangeAndSweepTasksEnabled: Bool = false
     public var cleanTrackingLinksEnabled: Bool = false
+    public var prependCapturesEnabled: Bool = false
 
     public var onPlainTextPasteRequest: (@MainActor (String) -> Void)?
     public var onCleanedTrackingLinks: (@MainActor (Int) -> Void)?
@@ -1086,7 +1086,12 @@ public final class ScratchUITextView: UITextView {
 
     public override var keyCommands: [UIKeyCommand]? {
         var cmds: [UIKeyCommand] = [
-            UIKeyCommand(title: "Paste & Append to Bottom", action: #selector(cmdPasteAppend), input: "v", modifierFlags: [.command, .shift, .alternate]),
+            UIKeyCommand(
+                title: prependCapturesEnabled ? "Paste & Prepend to Top" : "Paste & Append to Bottom",
+                action: #selector(cmdPasteAppend),
+                input: "v",
+                modifierFlags: [.command, .shift, .alternate]
+            ),
             Self.makePriorityKeyCommand(title: "Insert Literal Newline", action: #selector(cmdLiteralNewline), input: "\r", modifierFlags: .shift),
             Self.makePriorityKeyCommand(title: "Cancel Ghost / Selection", action: #selector(cmdCancel), input: "g", modifierFlags: .control),
             Self.makePriorityKeyCommand(title: "Dismiss Ghost / Hide Keyboard", action: #selector(cmdEscape), input: UIKeyCommand.inputEscape, modifierFlags: []),
@@ -1104,9 +1109,6 @@ public final class ScratchUITextView: UITextView {
         if orgModeEnabled {
             cmds.append(Self.makePriorityKeyCommand(title: "Cycle Org Task State", action: #selector(cmdCycleTodo), input: "t", modifierFlags: [.command, .shift]))
         }
-        if occurFilterEnabled {
-            cmds.append(Self.makePriorityKeyCommand(title: "Filter Lines…", action: #selector(cmdOccurFilter), input: "f", modifierFlags: [.command, .shift]))
-        }
         if arrangeAndSweepTasksEnabled {
             cmds.append(Self.makePriorityKeyCommand(title: "Move Line Up", action: #selector(cmdMoveLineUp), input: UIKeyCommand.inputUpArrow, modifierFlags: .alternate))
             cmds.append(Self.makePriorityKeyCommand(title: "Move Line Down", action: #selector(cmdMoveLineDown), input: UIKeyCommand.inputDownArrow, modifierFlags: .alternate))
@@ -1123,7 +1125,6 @@ public final class ScratchUITextView: UITextView {
     @objc private func cmdShiftTab() { onHardwareShortcut?("shift_tab") }
     @objc private func cmdToggleCheckbox() { onHardwareShortcut?("toggle_checkbox") }
     @objc private func cmdCycleTodo() { onHardwareShortcut?("cycle_todo") }
-    @objc private func cmdOccurFilter() { onHardwareShortcut?("occur_filter") }
     @objc private func cmdMoveLineUp() { onHardwareShortcut?("move_line_up") }
     @objc private func cmdMoveLineDown() { onHardwareShortcut?("move_line_down") }
 }
@@ -1177,9 +1178,16 @@ extension ScratchEditorView.Coordinator: UITextDropDelegate {
             let targetRawCaret = rawRange.location + (combined as NSString).length
             let didApply = self.replaceRawRangeUndoably(rawRange, with: combined, targetRawCaret: targetRawCaret, in: tv)
             guard didApply else { return }
-            let updatedMax = (tv.text as NSString).length
-            let visLoc = self.mapRawToVisibleCaret(targetRawCaret, fallbackLength: updatedMax)
-            EditorOverlayManager.scrollToRangeCleanly(NSRange(location: visLoc, length: 0), in: tv, toBottom: visLoc >= updatedMax)
+            let updatedMax = tv.textStorage.length
+            let scrollRange: NSRange
+            if self.didRewriteBufferDuringReplace {
+                let liveSel = self.clampedVisibleSelection(in: tv)
+                scrollRange = NSRange(location: liveSel.location, length: 0)
+            } else {
+                let visLoc = self.mapRawToVisibleCaret(targetRawCaret, fallbackLength: updatedMax)
+                scrollRange = NSRange(location: visLoc, length: 0)
+            }
+            EditorOverlayManager.scrollToRangeCleanly(scrollRange, in: tv, toBottom: scrollRange.location >= updatedMax)
             if attachmentCount > 1 {
                 self.store.showToast("Attached \(attachmentCount) items")
             } else if cleanedLinksCount > 0 {

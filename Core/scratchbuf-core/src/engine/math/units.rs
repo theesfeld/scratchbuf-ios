@@ -652,7 +652,9 @@ pub fn eval_conversion<'a>(
     }
 
     let evaluated = eval_arithmetic(value_str, vars, last_result, tok_buf)?;
-    let num = evaluated.val.as_scalar()?;
+    let MathVal::Scalar(num, None) = evaluated.val else {
+        return None;
+    };
     let base = num * src.to_base + src.offset;
     let out = (base - dst.offset) / dst.to_base;
     out.is_finite().then_some((out, dst.canonical, dst.dim))

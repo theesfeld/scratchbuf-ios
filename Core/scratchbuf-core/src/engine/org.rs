@@ -596,6 +596,7 @@ fn scan_org_body_line(
     if is_list
         && let Some(box_bytes) = trimmed_start.as_bytes().get(2..5)
         && matches!(box_bytes, b"[ ]" | b"[x]" | b"[X]" | b"[-]")
+        && matches!(trimmed_start.as_bytes().get(5), None | Some(b' ' | b'\t'))
     {
         let checked = matches!(box_bytes, b"[x]" | b"[X]");
         let is_partial = box_bytes == b"[-]";

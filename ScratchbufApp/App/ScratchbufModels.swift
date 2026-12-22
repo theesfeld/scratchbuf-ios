@@ -66,17 +66,26 @@ public struct ScratchbufExportDocument: Transferable, Sendable {
 
     public static var transferRepresentation: some TransferRepresentation {
         DataRepresentation(exportedContentType: .scratchbufMarkdown) { document in
-            Data(document.content.utf8)
+            guard document.format == .md else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            return Data(document.content.utf8)
         }
         .exportingCondition { $0.format == .md }
 
         DataRepresentation(exportedContentType: .scratchbufOrg) { document in
-            Data(document.content.utf8)
+            guard document.format == .org else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            return Data(document.content.utf8)
         }
         .exportingCondition { $0.format == .org }
 
         DataRepresentation(exportedContentType: .plainText) { document in
-            Data(document.content.utf8)
+            guard document.format == .txt else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            return Data(document.content.utf8)
         }
         .exportingCondition { $0.format == .txt }
     }

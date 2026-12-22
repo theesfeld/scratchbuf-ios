@@ -864,8 +864,8 @@ final class EditorOverlayManager: NSObject {
 // MARK: - Coordinator Launch Viewport Restoration, Cursor Navigation & Find Deferral
 
 extension ScratchEditorView.Coordinator {
-    func mapRawToVisibleCaret(_ rawOffset: Int, fallbackLength: Int) -> Int {
-        min(projection.rawToVisible(rawOffset, isEndBound: true) ?? fallbackLength, fallbackLength)
+    func mapRawToVisibleCaret(_ rawOffset: Int, fallbackLength: Int, isEndBound: Bool = false) -> Int {
+        min(projection.rawToVisible(rawOffset, isEndBound: isEndBound) ?? fallbackLength, fallbackLength)
     }
 
     func setProgrammaticSelection(_ range: NSRange, in tv: ScratchUITextView) {
@@ -976,10 +976,18 @@ extension ScratchEditorView.Coordinator {
             self.haptics.subtleTap()
             let rawRange = self.projection.visibleToRawRange(self.resolvedInsertionVisibleRange(dropVisibleOffset: nil, in: tv))
             let targetRawCaret = rawRange.location + (snippet.text as NSString).length
-            self.replaceRawRangeUndoably(rawRange, with: snippet.text, targetRawCaret: targetRawCaret, in: tv)
-            let updatedMax = tv.textStorage.length
-            let visLoc = self.mapRawToVisibleCaret(targetRawCaret, fallbackLength: updatedMax)
-            EditorOverlayManager.scrollToRangeCleanly(NSRange(location: visLoc, length: 0), in: tv, toBottom: visLoc >= updatedMax)
+            if self.replaceRawRangeUndoably(rawRange, with: snippet.text, targetRawCaret: targetRawCaret, in: tv) {
+                let updatedMax = tv.textStorage.length
+                let scrollRange: NSRange
+                if self.didRewriteBufferDuringReplace {
+                    let liveSel = self.clampedVisibleSelection(in: tv)
+                    scrollRange = NSRange(location: liveSel.location, length: 0)
+                } else {
+                    let visLoc = self.mapRawToVisibleCaret(targetRawCaret, fallbackLength: updatedMax)
+                    scrollRange = NSRange(location: visLoc, length: 0)
+                }
+                EditorOverlayManager.scrollToRangeCleanly(scrollRange, in: tv, toBottom: scrollRange.location >= updatedMax)
+            }
             self.store.consumePendingInsertSnippet(id: snippet.id)
         }
     }

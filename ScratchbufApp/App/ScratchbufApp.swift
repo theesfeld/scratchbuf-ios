@@ -105,6 +105,106 @@ private final class SceneBackgroundTaskBox: @unchecked Sendable {
         }
     }
 }
+
+/// Window-level privacy blur shield attached directly above all `presentedViewController`
+/// sheets and QuickLook previews while Biometric Lock is active in `.inactive` / App Switcher
+/// (and `.background` until sheet dismissal finishes).
+@MainActor
+private final class PrivacyWindowShield {
+    static let shared = PrivacyWindowShield()
+
+    private var shields: [ObjectIdentifier: UIVisualEffectView] = [:]
+
+    private init() {}
+
+    func setVisible(_ visible: Bool, accentColor: UIColor, primaryTextColor: UIColor) {
+        guard visible else {
+            removeAll()
+            return
+        }
+
+        let normalWindows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .filter { !$0.isHidden && $0.windowLevel == .normal }
+
+        var activeIDs = Set<ObjectIdentifier>()
+        for window in normalWindows {
+            let key = ObjectIdentifier(window)
+            activeIDs.insert(key)
+            if let existing = shields[key] {
+                existing.frame = window.bounds
+                if existing.superview !== window {
+                    window.addSubview(existing)
+                }
+                window.bringSubviewToFront(existing)
+            } else {
+                let shield = makeShieldView(
+                    frame: window.bounds,
+                    accentColor: accentColor,
+                    primaryTextColor: primaryTextColor
+                )
+                window.addSubview(shield)
+                window.bringSubviewToFront(shield)
+                shields[key] = shield
+            }
+        }
+
+        for (key, shield) in shields where !activeIDs.contains(key) {
+            shield.removeFromSuperview()
+            shields.removeValue(forKey: key)
+        }
+    }
+
+    func removeAll() {
+        for shield in shields.values {
+            shield.removeFromSuperview()
+        }
+        shields.removeAll()
+    }
+
+    private func makeShieldView(
+        frame: CGRect,
+        accentColor: UIColor,
+        primaryTextColor: UIColor
+    ) -> UIVisualEffectView {
+        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+        blurView.frame = frame
+        blurView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        blurView.isUserInteractionEnabled = true
+        blurView.isAccessibilityElement = true
+        blurView.accessibilityLabel = "*scratch* Locked"
+        blurView.accessibilityViewIsModal = true
+
+        let emblemLabel = UILabel()
+        emblemLabel.text = ";;"
+        emblemLabel.font = UIFont.monospacedSystemFont(ofSize: 44, weight: .bold)
+        emblemLabel.textColor = accentColor
+        emblemLabel.textAlignment = .center
+        emblemLabel.adjustsFontForContentSizeCategory = true
+
+        let titleLabel = UILabel()
+        titleLabel.text = "*scratch* Locked"
+        titleLabel.font = UIFont.preferredFont(forTextStyle: .title3)
+        titleLabel.textColor = primaryTextColor
+        titleLabel.textAlignment = .center
+        titleLabel.adjustsFontForContentSizeCategory = true
+
+        let stack = UIStackView(arrangedSubviews: [emblemLabel, titleLabel])
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        blurView.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: blurView.contentView.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: blurView.contentView.centerYAnchor),
+        ])
+
+        return blurView
+    }
+}
 #endif
 
 @main
@@ -304,6 +404,10 @@ private struct ScratchbufSceneContainer: View {
         preferences.biometricLockEnabled && (scenePhase != .active || !isUnlocked)
     }
 
+    private var shouldShowWindowPrivacyShield: Bool {
+        shouldShowPrivacyOverlay && (isUnlocked || scenePhase == .background)
+    }
+
     private var quarantineAlertMessage: String {
         let lines = store.startupQuarantineWarnings.map { warning in
             "• \(warning.originalFilename) → \(warning.quarantinedFilename)"
@@ -352,9 +456,21 @@ private struct ScratchbufSceneContainer: View {
             if isAppPrivacyLocked != locked {
                 isAppPrivacyLocked = locked
             }
+            syncIdleTimer(for: scenePhase)
             if !locked {
                 flushDeferredActionsIfUnlocked()
             }
+        }
+        .onChange(of: shouldShowWindowPrivacyShield, initial: true) { _, showShield in
+            syncWindowPrivacyShield(showShield)
+        }
+        .onChange(of: isUnlocked) { _, _ in
+            syncIdleTimer(for: scenePhase)
+        }
+        .onDisappear {
+            #if canImport(UIKit)
+            PrivacyWindowShield.shared.removeAll()
+            #endif
         }
         .onChange(of: scenePhase) { _, phase in
             syncIdleTimer(for: phase)
@@ -410,6 +526,7 @@ private struct ScratchbufSceneContainer: View {
                 lockErrorIsFailure = false
                 flushDeferredActionsIfUnlocked()
             }
+            syncIdleTimer(for: scenePhase)
         }
         .onChange(of: quickActionRouter.pendingAction) { _, _ in
             dispatchPendingQuickActionIfNeeded()
@@ -480,7 +597,19 @@ private struct ScratchbufSceneContainer: View {
 
     private func syncIdleTimer(for phase: ScenePhase) {
         #if canImport(UIKit)
-        UIApplication.shared.isIdleTimerDisabled = (phase == .active && preferences.keepScreenAwakeEnabled)
+        UIApplication.shared.isIdleTimerDisabled = (phase == .active && preferences.keepScreenAwakeEnabled && !isSessionLocked)
+        #endif
+    }
+
+    private func syncWindowPrivacyShield(_ visible: Bool) {
+        #if canImport(UIKit)
+        PrivacyWindowShield.shared.setVisible(
+            visible,
+            accentColor: UIColor(palette.accent),
+            primaryTextColor: UIColor(palette.fgPrimary)
+        )
+        #else
+        _ = visible
         #endif
     }
 

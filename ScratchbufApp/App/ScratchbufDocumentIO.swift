@@ -101,6 +101,7 @@ public struct ScratchbufDocumentIO: Sendable {
         "scratchbuf-incoming-",
         "scratchbuf-photo-",
         "scratchbuf-scan-",
+        "scratchbuf-attach-",
     ]
 
     public let baseDirectory: URL

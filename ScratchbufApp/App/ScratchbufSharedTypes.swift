@@ -1081,6 +1081,10 @@ public enum ScratchbufIPCStore: Sendable {
         }
     }
 
+    public static var isPrivacyLocked: Bool {
+        loadSnapshot()?.isPrivacyLocked ?? false
+    }
+
     public static func loadSnapshot() -> SharedBufferSnapshot? {
         let data: Data? = ipcLock.withLock {
             if let base = containerURL {
@@ -1121,6 +1125,15 @@ public enum ScratchbufIPCStore: Sendable {
         }
         guard let data else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    public static func clearFullBufferMirror() {
+        ipcLock.withLock {
+            if let base = containerURL {
+                coordinatedDelete(at: fullBufferFileURL(in: base))
+            }
+            keychainDelete(account: fullBufferMirrorAccount)
+        }
     }
 
     // MARK: - Pending Appends IPC (Per-UUID Files / Per-UUID Keychain Items)
@@ -1846,6 +1859,9 @@ public enum ScratchbufIPCStore: Sendable {
     /// and undrained appends for `ReadScratchIntent` and `SearchScratchIntent`.
     public static func composedFullBufferText() -> String {
         let snapshot = loadSnapshot()
+        if snapshot?.isPrivacyLocked == true {
+            return ""
+        }
         let pendingArchiveAndClear = loadPendingArchiveAndClear()
 
         var text: String

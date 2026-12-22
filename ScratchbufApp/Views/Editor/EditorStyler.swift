@@ -55,6 +55,7 @@ public final class EditorStyler {
         let ghostMathEnabled: Bool
         let dataDetectionEnabled: Bool
         let contentSizeCategory: UIContentSizeCategory
+        let foldRevision: Int64
         let projectionIsIdentity: Bool
         let hiddenLineCount: Int
     }
@@ -138,8 +139,17 @@ public final class EditorStyler {
         let url: URL
     }
 
-    private struct DetectorCache {
+    private struct DetectorCacheKey: Equatable, Sendable {
         let revision: Int64
+        let foldRevision: Int64
+        let formatMode: ScratchbufFormatMode
+        let ghostMathEnabled: Bool
+        let projectionIsIdentity: Bool
+        let hiddenLines: Set<Int>
+    }
+
+    private struct DetectorCache {
+        let key: DetectorCacheKey
         let scannedRange: NSRange
         let items: [DetectedLinkItem]
     }
@@ -167,6 +177,7 @@ public final class EditorStyler {
     private var cachedTypingAttrs: [NSAttributedString.Key: Any]?
     private var styledChunks = Set<Int>()
     private var currentBufferRevision: Int64 = -1
+    private var currentDetectorKey: DetectorCacheKey?
     private var detectorCache: DetectorCache?
     private var detectorTask: Task<Void, Never>?
 
@@ -184,6 +195,7 @@ public final class EditorStyler {
         cachedTypingAttrsKey = nil
         cachedTypingAttrs = nil
         styledChunks.removeAll()
+        currentDetectorKey = nil
         detectorCache = nil
     }
 
@@ -451,10 +463,23 @@ public final class EditorStyler {
         preferences: ScratchbufPreferences,
         palette: ScratchbufPalette,
         bufferRevision: Int64,
+        foldRevision: Int64 = 0,
         dirtyVisibleRange: NSRange? = nil,
         forceFullPass: Bool = false
     ) {
+        let detectorKey = DetectorCacheKey(
+            revision: bufferRevision,
+            foldRevision: foldRevision,
+            formatMode: preferences.formatMode,
+            ghostMathEnabled: preferences.ghostMathEnabled,
+            projectionIsIdentity: projection.isIdentity,
+            hiddenLines: projection.hiddenLines
+        )
         currentBufferRevision = bufferRevision
+        currentDetectorKey = detectorKey
+        if detectorCache?.key != detectorKey {
+            detectorCache = nil
+        }
         let storage = tv.textStorage
         let totalLen = storage.length
         let contentSizeCategory = tv.traitCollection.preferredContentSizeCategory
@@ -486,6 +511,7 @@ public final class EditorStyler {
             ghostMathEnabled: preferences.ghostMathEnabled,
             dataDetectionEnabled: preferences.dataDetectionEnabled,
             contentSizeCategory: contentSizeCategory,
+            foldRevision: foldRevision,
             projectionIsIdentity: projection.isIdentity,
             hiddenLineCount: projection.hiddenLines.count
         )
@@ -515,7 +541,7 @@ public final class EditorStyler {
                 fonts: fonts
             )
             if preferences.dataDetectionEnabled {
-                reapplyCachedDetectorLinksIfValid(to: storage, in: spanTargetRange, revision: bufferRevision, palette: palette)
+                reapplyCachedDetectorLinksIfValid(to: storage, in: spanTargetRange, key: detectorKey, palette: palette)
             }
             storage.endEditing()
 
@@ -552,7 +578,7 @@ public final class EditorStyler {
                 fonts: fonts
             )
             if preferences.dataDetectionEnabled {
-                reapplyCachedDetectorLinksIfValid(to: storage, in: targetRange, revision: bufferRevision, palette: palette)
+                reapplyCachedDetectorLinksIfValid(to: storage, in: targetRange, key: detectorKey, palette: palette)
             }
             storage.endEditing()
 
@@ -570,7 +596,8 @@ public final class EditorStyler {
         projection: VisibleProjection,
         preferences: ScratchbufPreferences,
         palette: ScratchbufPalette,
-        bufferRevision: Int64
+        bufferRevision: Int64,
+        foldRevision: Int64 = 0
     ) {
         let storage = tv.textStorage
         let totalLen = storage.length
@@ -611,7 +638,15 @@ public final class EditorStyler {
             fonts: fonts
         )
         if preferences.dataDetectionEnabled {
-            reapplyCachedDetectorLinksIfValid(to: storage, in: targetRange, revision: bufferRevision, palette: palette)
+            let detectorKey = DetectorCacheKey(
+                revision: bufferRevision,
+                foldRevision: foldRevision,
+                formatMode: preferences.formatMode,
+                ghostMathEnabled: preferences.ghostMathEnabled,
+                projectionIsIdentity: projection.isIdentity,
+                hiddenLines: projection.hiddenLines
+            )
+            reapplyCachedDetectorLinksIfValid(to: storage, in: targetRange, key: detectorKey, palette: palette)
         }
         storage.endEditing()
 
@@ -907,13 +942,27 @@ public final class EditorStyler {
         preferences: ScratchbufPreferences,
         palette: ScratchbufPalette,
         bufferRevision: Int64,
+        foldRevision: Int64 = 0,
         delayMs: Int = 300
     ) {
         detectorTask?.cancel()
         detectorTask = nil
+        let detectorKey = DetectorCacheKey(
+            revision: bufferRevision,
+            foldRevision: foldRevision,
+            formatMode: preferences.formatMode,
+            ghostMathEnabled: preferences.ghostMathEnabled,
+            projectionIsIdentity: projection.isIdentity,
+            hiddenLines: projection.hiddenLines
+        )
+        currentBufferRevision = bufferRevision
+        currentDetectorKey = detectorKey
         guard preferences.dataDetectionEnabled, tv.textStorage.length > 0 else {
             detectorCache = nil
             return
+        }
+        if detectorCache?.key != detectorKey {
+            detectorCache = nil
         }
 
         let isPlainMode = !preferences.markdownEnabled && !preferences.orgModeEnabled
@@ -940,7 +989,8 @@ public final class EditorStyler {
                   currentTV.markedTextRange == nil else {
                 return
             }
-            guard currentSelf.currentBufferRevision == bufferRevision else { return }
+            guard currentSelf.currentBufferRevision == bufferRevision,
+                  currentSelf.currentDetectorKey == detectorKey else { return }
 
             let totalLen = currentTV.textStorage.length
             guard totalLen > 0 else { return }
@@ -949,7 +999,7 @@ public final class EditorStyler {
             guard scanRange.length > 0 else { return }
 
             if let cached = currentSelf.detectorCache,
-               cached.revision == bufferRevision,
+               cached.key == detectorKey,
                cached.scannedRange.location <= scanRange.location,
                cached.scannedRange.location + cached.scannedRange.length >= scanRange.location + scanRange.length {
                 return
@@ -974,12 +1024,13 @@ public final class EditorStyler {
                   preferences?.dataDetectionEnabled == true,
                   tv.markedTextRange == nil,
                   self.currentBufferRevision == bufferRevision,
+                  self.currentDetectorKey == detectorKey,
                   tv.textStorage.length == totalLen else {
                 return
             }
 
             self.detectorCache = DetectorCache(
-                revision: bufferRevision,
+                key: detectorKey,
                 scannedRange: scanRange,
                 items: detectedItems
             )
@@ -1090,10 +1141,10 @@ public final class EditorStyler {
     private func reapplyCachedDetectorLinksIfValid(
         to storage: NSTextStorage,
         in targetRange: NSRange,
-        revision: Int64,
+        key: DetectorCacheKey,
         palette: ScratchbufPalette
     ) {
-        guard let cached = detectorCache, cached.revision == revision else { return }
+        guard let cached = detectorCache, cached.key == key else { return }
         let targetStart = targetRange.location
         let targetEnd = targetRange.location + targetRange.length
         for item in cached.items {

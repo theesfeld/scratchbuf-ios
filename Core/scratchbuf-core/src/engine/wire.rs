@@ -495,7 +495,10 @@ fn decode_spans(
         let kind_raw = cur.read_u32()?;
         let url_off = cur.read_u32()?;
         let url_len = cur.read_u32()?;
-        let kind = SpanKind::from_u8(kind_raw as u8).ok_or("wire_bad_span_kind")?;
+        let kind = u8::try_from(kind_raw)
+            .ok()
+            .and_then(SpanKind::from_u8)
+            .ok_or("wire_bad_span_kind")?;
         let target_url = if url_len > 0 {
             Some(read_pool_str(pool, url_off, url_len)?)
         } else {

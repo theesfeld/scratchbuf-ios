@@ -1367,4 +1367,312 @@ ans / 4 * 2=
             assert_eq!(&decoded, resp);
         }
     }
+
+    #[test]
+    fn regression_audit_378_committed_scientific_notation_roundtrips() {
+        let opts = AnalyzeOptions {
+            markdown_enabled: false,
+            org_mode_enabled: false,
+            ghost_math_enabled: true,
+        };
+
+        // 1a. Committed `1e-7` preserves `ans`
+        let r1 = analyze("1 / 10000000 = 1e-7\nans * 10000000=\n", &opts);
+        assert_eq!(r1.ghosts.len(), 1);
+        assert_eq!(r1.ghosts[0].line, 1);
+        assert_eq!(r1.ghosts[0].formatted_result, "1");
+
+        // 1b. Committed `1e15` preserves `ans`
+        let r2 = analyze("10^15 = 1e15\nans / 1000=\n", &opts);
+        assert_eq!(r2.ghosts.len(), 1);
+        assert_eq!(r2.ghosts[0].line, 1);
+        assert_eq!(r2.ghosts[0].formatted_result, "1,000,000,000,000");
+
+        // 1c. Committed variable assignment `eps = ... = 1e-7` preserves binding + MathAssignment span
+        let r3 = analyze("eps = 1 / 10000000 = 1e-7\neps * 10000000=\n", &opts);
+        assert_eq!(r3.ghosts.len(), 1);
+        assert_eq!(r3.ghosts[0].line, 1);
+        assert_eq!(r3.ghosts[0].formatted_result, "1");
+        assert!(
+            r3.spans
+                .iter()
+                .any(|s| s.kind == SpanKind::MathAssignment && s.utf16_start == 0 && s.utf16_len == 3),
+            "expected MathAssignment span on `eps`: {:?}",
+            r3.spans
+        );
+
+        // 1d. Committed currency `$1e-7` preserves currency + value
+        let r4 = analyze("$1 / 10000000 = $1e-7\nans * 10000000=\n", &opts);
+        assert_eq!(r4.ghosts.len(), 1);
+        assert_eq!(r4.ghosts[0].formatted_result, "$1");
+
+        // 1e. Committed percent `1e-7%` preserves percent semantics
+        let r5 = analyze("p = 1e-7%\np of 1000000000=\n", &opts);
+        assert_eq!(r5.ghosts.len(), 1);
+        assert_eq!(r5.ghosts[0].formatted_result, "1");
+        assert!(
+            r5.spans
+                .iter()
+                .any(|s| s.kind == SpanKind::MathAssignment && s.utf16_start == 0 && s.utf16_len == 1)
+        );
+
+        // 1f. Hex `0x1e` stays hex (30); invalid sci/suffix combos stay cleanly rejected
+        let r6 = analyze(
+            "0x1e=\n1e=\n1e+=\n1e500=\n1e16s + 1s=\n1e2k=\n1e2.5=\n",
+            &opts,
+        );
+        let ghosts: Vec<(u32, &str)> = r6
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(ghosts, vec![(0, "30")]);
+    }
+
+    #[test]
+    fn regression_audit_378_uncommitted_time_conversion_excluded_from_agg() {
+        let opts = AnalyzeOptions {
+            markdown_enabled: false,
+            org_mode_enabled: false,
+            ghost_math_enabled: true,
+        };
+
+        // Uncommitted time conversion must NOT push into `sum=`/`avg=` or corrupt `$`
+        let uncommitted = analyze("$100\n60 s to min=\nsum=\n", &opts);
+        let u_ghosts: Vec<(u32, &str)> = uncommitted
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(u_ghosts, vec![(1, "1 min"), (2, "$100")]);
+
+        // Committed time conversion produces identical `sum=`
+        let committed = analyze("$100\n60 s to min = 1 min\nsum=\n", &opts);
+        let c_ghosts: Vec<(u32, &str)> = committed
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(c_ghosts, vec![(2, "$100")]);
+    }
+
+    #[test]
+    fn regression_audit_378_checkboxes_require_whitespace_or_eol_after_bracket() {
+        // Markdown: `- [x](https://x.com)` is a link, `- [x]foo` is plain text; `- [x] done` & `- [ ]` are checkboxes
+        let md_opts = AnalyzeOptions {
+            markdown_enabled: true,
+            org_mode_enabled: false,
+            ghost_math_enabled: false,
+        };
+        let md = analyze(
+            "# Tasks\n- [x](https://x.com)\n- [X](https://example.com)\n- [x]foo\n- [x] real done\n- [ ]\n",
+            &md_opts,
+        );
+        assert_eq!(md.checkboxes.len(), 2, "only real checkboxes emitted: {:?}", md.checkboxes);
+        assert_eq!(md.checkboxes[0].line, 4);
+        assert!(md.checkboxes[0].checked);
+        assert_eq!(md.checkboxes[1].line, 5);
+        assert!(!md.checkboxes[1].checked);
+        assert_eq!(md.headings.len(), 1);
+        assert_eq!(md.headings[0].done_boxes, 1);
+        assert_eq!(md.headings[0].total_boxes, 2);
+        let md_urls: Vec<&str> = md
+            .spans
+            .iter()
+            .filter_map(|s| s.target_url.as_deref())
+            .collect();
+        assert_eq!(md_urls, vec!["https://x.com", "https://example.com"]);
+
+        // Org: `- [x]foo` and `- [-]bar` are NOT checkboxes; `- [x] done` and `- [-]\tpart` ARE
+        let org_opts = AnalyzeOptions {
+            markdown_enabled: false,
+            org_mode_enabled: true,
+            ghost_math_enabled: false,
+        };
+        let org = analyze(
+            "* Tasks\n- [x]foo\n- [-]bar\n- [x] done\n- [-]\tpartial\n- [ ]\n",
+            &org_opts,
+        );
+        assert_eq!(org.checkboxes.len(), 3, "only real org checkboxes emitted: {:?}", org.checkboxes);
+        assert_eq!(org.checkboxes[0].line, 3);
+        assert_eq!(org.checkboxes[1].line, 4);
+        assert_eq!(org.checkboxes[2].line, 5);
+    }
+
+    #[test]
+    fn regression_audit_378_clock_times_and_ratios_do_not_poison_agg() {
+        let opts = AnalyzeOptions {
+            markdown_enabled: false,
+            org_mode_enabled: false,
+            ghost_math_enabled: true,
+        };
+
+        // Clock times `10:30`, `14:30:05`, and ratio `16:9` must not push into `sum=`
+        let r1 = analyze(
+            "$100\n$200\nMeeting at 10:30\nLog 14:30:05\nRatio 16:9\nsum=\n",
+            &opts,
+        );
+        assert_eq!(r1.ghosts.len(), 1);
+        assert_eq!(r1.ghosts[0].formatted_result, "$300");
+
+        // Glued label delimiters `Rent:$1,200` and `Item—45` still work
+        let r2 = analyze("Rent:$1,200\nUtilities:$300\nsum=\n", &opts);
+        assert_eq!(r2.ghosts.len(), 1);
+        assert_eq!(r2.ghosts[0].formatted_result, "$1,500");
+
+        let r3 = analyze("Item—45\nOther—55\nsum=\n", &opts);
+        assert_eq!(r3.ghosts.len(), 1);
+        assert_eq!(r3.ghosts[0].formatted_result, "100");
+    }
+
+    #[test]
+    fn regression_audit_378_unit_conversion_rejects_currency_and_percent_lhs() {
+        let opts = AnalyzeOptions {
+            markdown_enabled: false,
+            org_mode_enabled: false,
+            ghost_math_enabled: true,
+        };
+
+        let r = analyze("$100 km to mi=\n100% km to mi=\n100 km to mi=\n", &opts);
+        let ghosts: Vec<(u32, &str)> = r
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(ghosts, vec![(2, "62.14 mi")]);
+    }
+
+    #[test]
+    fn regression_audit_378_wire_decode_rejects_span_kind_high_bits() {
+        let resp = analyze("# Heading\n", &AnalyzeOptions::default());
+        assert_ne!(resp.spans.len(), 0);
+        assert_eq!(resp.ghosts.len(), 0);
+
+        let mut encoded = wire::encode(&resp);
+        // Header is 68 bytes; with 0 ghosts, first WireSpan starts at byte 68,
+        // and its `kind: u32` field sits at bytes 76..80.
+        let orig_kind = u32::from_le_bytes(encoded[76..80].try_into().expect("4 bytes"));
+        assert_eq!(orig_kind, resp.spans[0].kind as u32);
+
+        // Corrupt high bits (would truncate to a valid SpanKind under `kind_raw as u8`).
+        let corrupted = orig_kind | 0x0001_0000;
+        encoded[76..80].copy_from_slice(&corrupted.to_le_bytes());
+
+        assert_eq!(wire::decode(&encoded), Err("wire_bad_span_kind"));
+    }
+
+    #[test]
+    fn regression_audit_390_non_finite_agg_overflow_and_duration_guard() {
+        let opts = AnalyzeOptions {
+            markdown_enabled: false,
+            org_mode_enabled: false,
+            ghost_math_enabled: true,
+        };
+
+        // 1a. `sum=`/`avg=` overflow resets accumulator and emits no `"inf"`/`"$inf"` ghost
+        let r_sum = analyze("1e308\n1e308\nsum=\n10\n20\nsum=\n", &opts);
+        let sum_ghosts: Vec<(u32, &str)> = r_sum
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(sum_ghosts, vec![(5, "30")]);
+
+        let currency_resp = analyze("$1e308\n$1e308\nsum=\n", &opts);
+        assert!(
+            currency_resp.ghosts.is_empty(),
+            "currency overflow emitted ghost: {:?}",
+            currency_resp.ghosts
+        );
+
+        let r_avg = analyze("5 + 5=\n1e308\n1e308\navg=\nans + 1=\n", &opts);
+        let avg_ghosts: Vec<(u32, &str)> = r_avg
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(avg_ghosts, vec![(0, "10"), (4, "11")]);
+
+        // 1b. `parse_committed_value` rejects non-finite Duration (`1e305 wk` overflows f64 seconds)
+        let duration_resp = analyze("5 + 5 = 10\n1 s to wk = 1e305 wk\nans + 1=\n", &opts);
+        let dur_ghosts: Vec<(u32, &str)> = duration_resp
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(dur_ghosts, vec![(2, "11")]);
+    }
+
+    #[test]
+    fn regression_audit_390_committed_labeled_vertical_agg_resets_and_sets_ans() {
+        let opts = AnalyzeOptions {
+            markdown_enabled: false,
+            org_mode_enabled: false,
+            ghost_math_enabled: true,
+        };
+
+        // Colon-labeled committed aggregation resets RunningAgg (no double-counting)
+        let r_colon = analyze("10\n20\nSubtotal: sum= 30\n5\n5\nsum=\n", &opts);
+        let colon_ghosts: Vec<(u32, &str)> = r_colon
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(colon_ghosts, vec![(5, "10")]);
+
+        // Emoji-labeled committed aggregation resets RunningAgg
+        let r_emoji = analyze("10\n20\n🔥 sum= 30\n5\n5\nsum=\n", &opts);
+        let emoji_ghosts: Vec<(u32, &str)> = r_emoji
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(emoji_ghosts, vec![(5, "10")]);
+
+        // Committed labeled aggregations update `ans`
+        let r_ans_colon = analyze("10\n20\nSubtotal: sum= 30\nans * 2=\n", &opts);
+        assert_eq!(r_ans_colon.ghosts.len(), 1);
+        assert_eq!(r_ans_colon.ghosts[0].formatted_result, "60");
+
+        let r_ans_emoji = analyze("10\n20\n🔥 avg= 15\nans + 5=\n", &opts);
+        assert_eq!(r_ans_emoji.ghosts.len(), 1);
+        assert_eq!(r_ans_emoji.ghosts[0].formatted_result, "20");
+
+        // Bound `total` variable stays a variable rather than being shadowed as a committed agg
+        let r_var = analyze("total = 10 + 5 = 15\ntotal = 20\ntotal * 2=\n", &opts);
+        assert_eq!(r_var.ghosts.len(), 1);
+        assert_eq!(r_var.ghosts[0].formatted_result, "40");
+    }
+
+    #[test]
+    fn regression_audit_390_tab_after_checkbox_evaluates_math_and_vars() {
+        let md_opts = AnalyzeOptions {
+            markdown_enabled: true,
+            org_mode_enabled: false,
+            ghost_math_enabled: true,
+        };
+        let md = analyze("- [x]\t10 + 5=\n- [ ]\ttax = 8.25%\n- [X]\t100 + tax=\n", &md_opts);
+        let md_ghosts: Vec<(u32, &str)> = md
+            .ghosts
+            .iter()
+            .map(|g| (g.line, g.formatted_result.as_str()))
+            .collect();
+        assert_eq!(md_ghosts, vec![(0, "15"), (2, "108.25")]);
+        assert!(
+            md.spans
+                .iter()
+                .any(|s| s.kind == SpanKind::MathAssignment),
+            "expected MathAssignment span for `- [ ]\\ttax = 8.25%`: {:?}",
+            md.spans
+        );
+
+        let org_opts = AnalyzeOptions {
+            markdown_enabled: false,
+            org_mode_enabled: true,
+            ghost_math_enabled: true,
+        };
+        let org = analyze("- [-]\t20 * 3=\n", &org_opts);
+        assert_eq!(org.ghosts.len(), 1);
+        assert_eq!(org.ghosts[0].formatted_result, "60");
+    }
 }

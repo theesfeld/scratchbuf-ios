@@ -1100,36 +1100,36 @@ struct ScratchbufStoreTests {
         #expect(mdDoc.format == .md)
         #expect(try await mdDoc.exported(as: .scratchbufMarkdown) == expected)
         do {
-            _ = try await mdDoc.exported(as: .scratchbufOrg)
-            Issue.record("Expected .md export document to reject .scratchbufOrg")
+            let data = try await mdDoc.exported(as: .scratchbufOrg)
+            #expect(data.isEmpty, "Expected .md export document to reject .scratchbufOrg")
         } catch {
-            // Expected: exportingCondition gates .scratchbufOrg to format == .org
+            // Expected: exportingCondition or format guard rejects .scratchbufOrg for format == .md
         }
 
         let orgDoc = ScratchbufExportDocument(text: sample, format: .org)
         #expect(orgDoc.format == .org)
         #expect(try await orgDoc.exported(as: .scratchbufOrg) == expected)
         do {
-            _ = try await orgDoc.exported(as: .scratchbufMarkdown)
-            Issue.record("Expected .org export document to reject .scratchbufMarkdown")
+            let data = try await orgDoc.exported(as: .scratchbufMarkdown)
+            #expect(data.isEmpty, "Expected .org export document to reject .scratchbufMarkdown")
         } catch {
-            // Expected: exportingCondition gates .scratchbufMarkdown to format == .md
+            // Expected: exportingCondition or format guard rejects .scratchbufMarkdown for format == .org
         }
 
         let txtDoc = ScratchbufExportDocument(content: sample)
         #expect(txtDoc.format == .txt)
         #expect(try await txtDoc.exported(as: .plainText) == expected)
         do {
-            _ = try await txtDoc.exported(as: .scratchbufMarkdown)
-            Issue.record("Expected .txt export document to reject .scratchbufMarkdown")
+            let data = try await txtDoc.exported(as: .scratchbufMarkdown)
+            #expect(data.isEmpty, "Expected .txt export document to reject .scratchbufMarkdown")
         } catch {
-            // Expected: exportingCondition gates .scratchbufMarkdown to format == .md
+            // Expected: exportingCondition or format guard rejects .scratchbufMarkdown for format == .txt
         }
         do {
-            _ = try await txtDoc.exported(as: .scratchbufOrg)
-            Issue.record("Expected .txt export document to reject .scratchbufOrg")
+            let data = try await txtDoc.exported(as: .scratchbufOrg)
+            #expect(data.isEmpty, "Expected .txt export document to reject .scratchbufOrg")
         } catch {
-            // Expected: exportingCondition gates .scratchbufOrg to format == .org
+            // Expected: exportingCondition or format guard rejects .scratchbufOrg for format == .txt
         }
     }
 
@@ -1448,5 +1448,98 @@ struct ScratchbufStoreTests {
         #expect(!FileManager.default.fileExists(atPath: staleOrphanURL.path))
         #expect(FileManager.default.fileExists(atPath: freshOrphanURL.path))
         #expect(FileManager.default.fileExists(atPath: stagedURLs[2].path))
+    }
+
+    @Test("Biometric Lock clears full_buffer.txt mirror, redacts composedFullBufferText, and restores mirror on unlock")
+    func biometricLockRedactsComposedBufferAndClearsFullBufferMirror() async {
+        let (store, prefs, dir, _, _) = makeIsolatedStore()
+        defer {
+            ScratchbufIPCStore.testOverrideContainerURL = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // 1. Unlocked state writes full_buffer.txt and exposes composedFullBufferText()
+        store.updateBufferText("Top secret notes\n- [x] Done task", preferences: prefs)
+        await store.flushPersistenceAsync(preferences: prefs, reloadWidgets: false)
+        #expect(ScratchbufIPCStore.isPrivacyLocked == false)
+        #expect(ScratchbufIPCStore.loadFullBufferMirror() == "Top secret notes\n- [x] Done task")
+        #expect(ScratchbufIPCStore.composedFullBufferText().contains("Top secret notes"))
+
+        // Also confirm completedTaskCount is gated on arrangeAndSweepTasksEnabled
+        #expect(prefs.arrangeAndSweepTasksEnabled == false)
+        #expect(store.completedTaskCount == 0)
+        prefs.arrangeAndSweepTasksEnabled = true
+        store.reanalyze(preferences: prefs)
+        #expect(store.completedTaskCount == 1)
+
+        // 2. Enabling Biometric Lock clears full_buffer.txt & redacts composedFullBufferText() even with pending appends
+        store.setBiometricLockEnabled(true, preferences: prefs)
+        await store.waitForPendingLocalWrites()
+        #expect(ScratchbufIPCStore.isPrivacyLocked == true)
+        #expect(ScratchbufIPCStore.loadFullBufferMirror() == nil)
+        #expect(ScratchbufIPCStore.composedFullBufferText().isEmpty)
+
+        #expect(ScratchbufIPCStore.enqueueAppend(PendingAppendItem(text: "Blind Siri note", source: .siriIntent)) == true)
+        #expect(ScratchbufIPCStore.composedFullBufferText().isEmpty)
+
+        // 3. Subsequent edits while locked must keep full_buffer.txt cleared
+        store.updateBufferText("Top secret notes v2\n- [x] Done task", preferences: prefs)
+        await store.flushPersistenceAsync(preferences: prefs, reloadWidgets: false)
+        #expect(ScratchbufIPCStore.loadFullBufferMirror() == nil)
+        #expect(ScratchbufIPCStore.composedFullBufferText().isEmpty)
+
+        // 4. Disabling Biometric Lock immediately rewrites full_buffer.txt even at the same bufferRevision
+        store.setBiometricLockEnabled(false, preferences: prefs)
+        await store.waitForPendingLocalWrites()
+        #expect(ScratchbufIPCStore.isPrivacyLocked == false)
+        #expect(ScratchbufIPCStore.loadFullBufferMirror() == "Top secret notes v2\n- [x] Done task")
+        #expect(ScratchbufIPCStore.composedFullBufferText().contains("Top secret notes v2"))
+    }
+
+    @Test("drainPendingAttachmentsAsync honors prependCapturesEnabled and dailyDateDividerEnabled")
+    func drainPendingAttachmentsHonorsPrependAndDailyDivider() async throws {
+        let (store, prefs, dir, _, _) = makeIsolatedStore()
+        defer {
+            ScratchbufIPCStore.testOverrideContainerURL = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        prefs.prependCapturesEnabled = true
+        prefs.dailyDateDividerEnabled = true
+        prefs.formatMode = .markdown
+        store.updateBufferText("Older entry below", preferences: prefs)
+        await store.waitForPendingLocalWrites()
+
+        guard let stagedDir = ScratchbufIPCStore.stagedAttachmentsDirectoryURL() else {
+            Issue.record("Expected stagedAttachmentsDirectoryURL")
+            return
+        }
+        let stagedName = "staged-photo-\(UUID().uuidString).txt"
+        let stagedURL = stagedDir.appendingPathComponent(stagedName)
+        try Data("sample attachment payload".utf8).write(to: stagedURL)
+
+        let item = PendingAttachmentItem(
+            id: UUID().uuidString,
+            stagedFilename: stagedName,
+            originalFilename: "receipt.txt",
+            displayLabel: "receipt.txt",
+            byteCount: 25,
+            createdAt: ScratchbufCodec.rfc3339UTC(),
+            isImage: false
+        )
+        #expect(ScratchbufIPCStore.enqueuePendingAttachment(item) == true)
+
+        let drained = await store.drainPendingAttachmentsAsync(preferences: prefs)
+        #expect(drained == 1)
+
+        let expectedHeading = ScratchbufBufferTools.dailyDateHeading(for: Date(), formatMode: .markdown)
+        #expect(store.bufferText.hasPrefix(expectedHeading))
+        let linkPos = (store.bufferText as NSString).range(of: "receipt.txt").location
+        let olderPos = (store.bufferText as NSString).range(of: "Older entry below").location
+        #expect(linkPos != NSNotFound)
+        #expect(olderPos != NSNotFound)
+        #expect(linkPos < olderPos)
+        #expect(store.requestedCursorLocation == 0)
+        #expect(store.liveCursorUTF16 == 0)
     }
 }
