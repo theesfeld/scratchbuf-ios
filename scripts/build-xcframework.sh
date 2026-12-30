@@ -31,9 +31,9 @@ build_xcframework() {
     )
 
     rm -rf "$HEADERS_STAGE" "$OUT_DIR"
-    mkdir -p "$HEADERS_STAGE"
-    cp "$CRATE_DIR/include/$HEADER_NAME" "$HEADERS_STAGE/$HEADER_NAME"
-    cat > "$HEADERS_STAGE/module.modulemap" <<EOF
+    mkdir -p "$HEADERS_STAGE/$MODULE_NAME"
+    cp "$CRATE_DIR/include/$HEADER_NAME" "$HEADERS_STAGE/$MODULE_NAME/$HEADER_NAME"
+    cat > "$HEADERS_STAGE/$MODULE_NAME/module.modulemap" <<EOF
 module ${MODULE_NAME} {
     header "${HEADER_NAME}"
     export *
