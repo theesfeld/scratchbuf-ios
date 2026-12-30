@@ -39,12 +39,20 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<false/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>*scratch* uses Bluetooth LE only when you enable Bluetooth Proximity Sync in Peer Sync settings to sync directly with your own nearby paired devices when offline.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_scratchbuf._tcp</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>*scratch* uses the camera only when you choose Scan Document to save a PDF attachment or Scan Text to insert text into your scratch buffer.</string>
+	<string>*scratch* uses the camera only when you choose Scan Document to save a PDF attachment, Scan Text to insert text into your scratch buffer, or scan a Peer Sync pairing QR code.</string>
 	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
 	<string>*scratch* uses Apple's Calendar sheet only when you explicitly choose Add to Calendar on a note. It never reads your calendars.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>*scratch* uses Face ID only when you enable Require Face ID in Settings to protect your scratch buffer.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>*scratch* uses your local network only when Peer Sync is enabled to discover and sync with your own paired devices directly, with no cloud servers.</string>
 	<key>UIApplicationShortcutItems</key>
 	<array>
 		<dict>

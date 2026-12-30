@@ -70,6 +70,7 @@ private enum SettingsSyncTimestampFormatter {
 public struct SettingsSheet: View {
     @Bindable var store: ScratchbufStore
     @Bindable var preferences: ScratchbufPreferences
+    @Bindable var peerSyncManager: ScratchbufPeerSyncManager
     let haptics: HapticsEngine
     let palette: ScratchbufPalette
     let onLinkSyncFolder: @MainActor () -> Void
@@ -84,6 +85,34 @@ public struct SettingsSheet: View {
     @State private var biometricErrorMessage: String?
     @State private var biometricVerifyTask: Task<Void, Never>?
     @State private var biometricLockTitle = "Require Passcode"
+
+    private var peerSyncSummaryLabel: String {
+        guard preferences.peerSyncEnabled else { return "Off" }
+        switch peerSyncManager.status {
+        case .conflict:
+            return "Conflict"
+        case .error:
+            return "Sync Error"
+        default:
+            let count = peerSyncManager.pairedPeers.count
+            if count == 0 {
+                return peerSyncManager.status.badgeText
+            }
+            return "\(count) paired"
+        }
+    }
+
+    private var peerSyncSummaryColor: Color {
+        guard preferences.peerSyncEnabled else { return palette.fgSecondary }
+        switch peerSyncManager.status {
+        case .conflict:
+            return palette.ghostFG
+        case .error:
+            return palette.danger
+        default:
+            return palette.fgSecondary
+        }
+    }
 
     private var formattedOrphanBytes: String {
         ByteCountFormatter.string(fromByteCount: store.orphanAttachmentsTotalBytes, countStyle: .file)
@@ -369,6 +398,24 @@ public struct SettingsSheet: View {
                         }
                         .listRowBackground(palette.bgElevated)
                     }
+
+                    NavigationLink {
+                        PeerSyncView(
+                            store: store,
+                            preferences: preferences,
+                            peerSyncManager: peerSyncManager,
+                            haptics: haptics,
+                            palette: palette
+                        )
+                    } label: {
+                        LabeledContent {
+                            Text(peerSyncSummaryLabel)
+                                .foregroundStyle(peerSyncSummaryColor)
+                        } label: {
+                            Label("Peer Sync (LAN / P2P)", systemImage: "antenna.radiowaves.left.and.right")
+                        }
+                    }
+                    .listRowBackground(palette.bgElevated)
                 } header: {
                     Text("iCloud / Files Sync & Storage")
                 } footer: {

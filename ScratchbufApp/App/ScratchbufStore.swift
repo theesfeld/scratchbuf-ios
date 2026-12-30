@@ -296,6 +296,9 @@ public final class ScratchbufStore {
     @ObservationIgnored private var quickCaptureObserver: ScratchbufDarwinNotificationObserver?
     @ObservationIgnored private var ipcObserverPreferences: ScratchbufPreferences?
 
+    /// Optional callback notified whenever local user edits modify `bufferText` (used by Peer Sync).
+    @ObservationIgnored public var onLocalBufferEdit: (@MainActor (String) -> Void)?
+
     private static let maxDeepLinkAppendBytes = 8_192
     private static let orgProgressCookieRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: "(?<!\\[)\\[(?:\\d*/\\d*|\\d*%)\\](?!\\])",
@@ -522,6 +525,7 @@ public final class ScratchbufStore {
         lastBufferModifiedAt = ScratchbufCodec.rfc3339UTC()
         reanalyze(preferences: preferences)
         scheduleDebouncedSave(preferences: preferences)
+        onLocalBufferEdit?(newText)
         return true
     }
 
@@ -3716,6 +3720,22 @@ public final class ScratchbufStore {
         shouldScrollToRequestedCursor = scroll
     }
 
+    /// Applies a merged buffer received via Peer Sync without re-triggering the outbound Peer Sync loop.
+    public func applyPeerSyncedBufferText(_ newText: String, preferences: ScratchbufPreferences) {
+        guard newText.utf8.count <= ScratchbufBranding.maxBufferBytes,
+              newText != bufferText else {
+            return
+        }
+        replaceBufferFromExternalSource(
+            newText,
+            caretLocation: nil,
+            clearFolds: false,
+            preferences: preferences,
+            reloadWidgets: true,
+            pushRemote: false
+        )
+    }
+
     private func replaceBufferFromExternalSource(
         _ newText: String,
         caretLocation: Int?,
@@ -3745,6 +3765,9 @@ public final class ScratchbufStore {
             pushRemote: pushRemote,
             immediateSpotlight: false
         )
+        if pushRemote {
+            onLocalBufferEdit?(newText)
+        }
     }
 
     private func makeBookmarkRefreshHandler() -> @Sendable (String) -> Void {

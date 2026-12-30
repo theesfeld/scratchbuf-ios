@@ -3,6 +3,19 @@
 All notable changes to `scratchbuf-ios` are documented here.  
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [2.1.0] - 2026-12-30
+
+### Added
+- **Zero-Server End-to-End Encrypted Peer Sync (`Core/scratchbuf-sync` + `ScratchbufSync.xcframework`):**
+  - **Shared Pure-Rust Protocol Engine (`#![forbid(unsafe_code)]`):** Compiles `ScratchbufSync.xcframework` alongside `ScratchbufCore.xcframework` providing `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` QR pairing with 6-word Short Authentication String (SAS) confirmation, `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` sync sessions with synchronized 16 MiB / 4,096-frame `REKEY`, content-addressed attachment validation, private-IP mDNS allowlisting, and deterministic symmetric 3-way `diff3` buffer merging with zero-loss conflict archiving.
+  - **3 Zero-Server Transports (All Opt-In, Master Toggle Default OFF):**
+    - **LAN Auto-Discovery (mDNS / Bonjour):** `Network.framework` `NWListener` + `NWBrowser` advertising `_scratchbuf._tcp.` with minimal TXT records (`v=1`, `id=<peer_id>` — zero buffer previews), strict private-IP filtering, and simultaneous-dial tie-breaking.
+    - **Direct Remote Endpoints:** Manual per-peer `host:port` endpoints (Tailscale `100.x.y.z:port`, WireGuard, IPv6 `[...]:port`) dialed over TCP on `Sync Now`, foreground activation, and debounced edits.
+    - **Opt-In Bluetooth LE L2CAP CoC Proximity Sync (Default OFF):** Lazy `CoreBluetooth` initialization (never prompts for Bluetooth permission while off) publishing and connecting L2CAP Credit-Based Channels over service `73637261-7463-6862-7566-73796e630001` / PSM characteristic `73637261-7463-6862-7566-73796e630002` carrying identical Noise-encrypted `SSY1` framing.
+  - **Biometric Lock & Keychain Hardening:** Stores device static private keys and per-peer `session_psk` strictly in device-local Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, never backed up to iCloud Keychain, ephemeral `qr_psk` never persisted) and tears down all listeners, connections, BLE radios, and in-memory keys immediately on Biometric Lock or background entry.
+  - **Peer Sync Settings & QR Pairing UI (`PeerSyncView`, `QRScannerSheet`):** Accessible from Settings → *iCloud / Files Sync & Storage* → **Peer Sync (LAN / P2P)** with both QR scanner (initiator, with manual pairing URI paste fallback) and crisp black-on-white `Canvas` QR display (responder), mandatory 6-word SAS confirmation UI, remote endpoint management, and unpair revocation.
+  - **Swift Testing Suite (`ScratchbufPeerSyncTests`):** Exercises the compiled `ScratchbufSync.xcframework` end-to-end across keygen, URI/QR round-trips, `XXpsk3` pairing + SAS + `session_psk` derivation, `IKpsk2` transport + `REKEY`, deterministic 3-way clean/conflict merges, security filters, and Biometric Lock teardown.
+
 ## [2.0.0] - 2026-12-21
 
 ### Added

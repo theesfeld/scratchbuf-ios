@@ -278,6 +278,7 @@ struct ScratchbufApp: App {
     #endif
     @State private var preferences: ScratchbufPreferences
     @State private var store: ScratchbufStore
+    @State private var peerSyncManager: ScratchbufPeerSyncManager
     @State private var importTriggerID: Int = 0
     @State private var isAppPrivacyLocked: Bool
     private let haptics: HapticsEngine
@@ -286,9 +287,11 @@ struct ScratchbufApp: App {
         let prefs = ScratchbufPreferences()
         let hapticsEngine = HapticsEngine(preferences: prefs)
         let bufferStore = ScratchbufStore()
+        let syncManager = ScratchbufPeerSyncManager()
         bufferStore.reanalyze(preferences: prefs)
         _preferences = State(initialValue: prefs)
         _store = State(initialValue: bufferStore)
+        _peerSyncManager = State(initialValue: syncManager)
         _isAppPrivacyLocked = State(initialValue: prefs.biometricLockEnabled)
         self.haptics = hapticsEngine
     }
@@ -298,6 +301,7 @@ struct ScratchbufApp: App {
             ScratchbufSceneContainer(
                 store: store,
                 preferences: preferences,
+                peerSyncManager: peerSyncManager,
                 haptics: haptics,
                 quickActionRouter: ScratchbufQuickActionRouter.shared,
                 importTriggerID: importTriggerID,
@@ -413,6 +417,7 @@ struct ScratchbufApp: App {
 private struct ScratchbufSceneContainer: View {
     @Bindable var store: ScratchbufStore
     @Bindable var preferences: ScratchbufPreferences
+    @Bindable var peerSyncManager: ScratchbufPeerSyncManager
     let haptics: HapticsEngine
     let quickActionRouter: ScratchbufQuickActionRouter
     let importTriggerID: Int
@@ -439,6 +444,7 @@ private struct ScratchbufSceneContainer: View {
     init(
         store: ScratchbufStore,
         preferences: ScratchbufPreferences,
+        peerSyncManager: ScratchbufPeerSyncManager,
         haptics: HapticsEngine,
         quickActionRouter: ScratchbufQuickActionRouter,
         importTriggerID: Int,
@@ -446,6 +452,7 @@ private struct ScratchbufSceneContainer: View {
     ) {
         self.store = store
         self.preferences = preferences
+        self.peerSyncManager = peerSyncManager
         self.haptics = haptics
         self.quickActionRouter = quickActionRouter
         self.importTriggerID = importTriggerID
@@ -485,6 +492,7 @@ private struct ScratchbufSceneContainer: View {
             ScratchbufRootView(
                 store: store,
                 preferences: preferences,
+                peerSyncManager: peerSyncManager,
                 haptics: haptics,
                 importTriggerID: importTriggerID,
                 isPrivacyLocked: isSessionLocked
@@ -543,8 +551,17 @@ private struct ScratchbufSceneContainer: View {
                     isAppPrivacyLocked = locked
                 }
                 syncIdleTimer(for: scenePhase)
-                if !locked {
+                if locked {
+                    peerSyncManager.suspendForLock()
+                } else {
                     flushDeferredActionsIfUnlocked()
+                    if scenePhase == .active {
+                        peerSyncManager.resumeIfEnabled(
+                            store: store,
+                            preferences: preferences,
+                            isPrivacyLocked: false
+                        )
+                    }
                 }
             }
             .onChange(of: shouldShowWindowPrivacyShield, initial: true) { _, showShield in
@@ -603,15 +620,22 @@ private struct ScratchbufSceneContainer: View {
             } else if didEnterBackground {
                 didEnterBackground = false
                 handleForegroundResume()
+            } else if !shouldShowPrivacyOverlay {
+                peerSyncManager.resumeIfEnabled(
+                    store: store,
+                    preferences: preferences,
+                    isPrivacyLocked: false
+                )
             }
             if preferences.biometricLockEnabled && !isUnlocked && shouldAutoPromptUnlock {
                 evaluateBiometricUnlock()
             }
         case .inactive:
-            // Avoid premature persistence flush & duplicate WidgetKit reload on transient interruptions.
-            break
+            // Immediately tear down active Peer Sync sockets/radios whenever leaving foreground active state.
+            peerSyncManager.suspendForLock()
         case .background:
             didEnterBackground = true
+            peerSyncManager.suspendForLock()
             if preferences.biometricLockEnabled {
                 isUnlocked = false
                 shouldAutoPromptUnlock = true
@@ -792,9 +816,27 @@ private struct ScratchbufSceneContainer: View {
         hasBootstrapped = true
 
         haptics.prepare()
+        store.onLocalBufferEdit = { [weak peerSyncManager, weak store, weak preferences] newText in
+            guard let peerSyncManager, let store, let preferences else { return }
+            peerSyncManager.handleLocalBufferEdit(
+                newText: newText,
+                store: store,
+                preferences: preferences,
+                isPrivacyLocked: false
+            )
+        }
         store.activateIPCListeners(preferences: preferences)
         store.updateLinkedFilePresenter(preferences: preferences)
         store.syncWithLinkedFile(preferences: preferences)
+        if scenePhase == .active && !shouldShowPrivacyOverlay {
+            peerSyncManager.resumeIfEnabled(
+                store: store,
+                preferences: preferences,
+                isPrivacyLocked: false
+            )
+        } else {
+            peerSyncManager.suspendForLock()
+        }
         flushDeferredActionsIfUnlocked()
 
         Task { @MainActor in
@@ -813,6 +855,13 @@ private struct ScratchbufSceneContainer: View {
         haptics.prepare()
         store.updateLinkedFilePresenter(preferences: preferences)
         store.syncWithLinkedFile(preferences: preferences)
+        if !shouldShowPrivacyOverlay {
+            peerSyncManager.resumeIfEnabled(
+                store: store,
+                preferences: preferences,
+                isPrivacyLocked: false
+            )
+        }
         flushDeferredActionsIfUnlocked()
         Task { @MainActor in
             _ = await store.drainPendingIPCQueuesAsync(preferences: preferences)
@@ -820,6 +869,7 @@ private struct ScratchbufSceneContainer: View {
     }
 
     private func handleEnterBackground() {
+        peerSyncManager.suspendForLock()
         store.stopLinkedFilePresenter()
         #if canImport(UIKit)
         let bgBox = SceneBackgroundTaskBox(name: "scratchbuf.backgroundFlush")

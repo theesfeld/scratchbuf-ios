@@ -38,7 +38,7 @@ jobs:
             brew install jq
           fi
 
-      - name: Cache Cargo registry & Core build
+      - name: Cache Cargo registry & Core/Sync builds
         uses: actions/cache@v5
         with:
           path: |
@@ -46,25 +46,34 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             Core/scratchbuf-core/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Core/scratchbuf-core/Cargo.toml', 'Core/scratchbuf-core/Cargo.lock') }}
+            Core/scratchbuf-sync/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Core/scratchbuf-core/Cargo.toml', 'Core/scratchbuf-core/Cargo.lock', 'Core/scratchbuf-sync/Cargo.toml', 'Core/scratchbuf-sync/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Lint & test Rust core
+      - name: Lint & test Rust core and sync engines
         shell: sh
         run: |
           set -eu
-          cd Core/scratchbuf-core
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          (
+            cd Core/scratchbuf-core
+            cargo clippy --all-targets -- -D warnings
+            cargo test
+          )
+          (
+            cd Core/scratchbuf-sync
+            cargo clippy --all-targets -- -D warnings
+            cargo test
+          )
 
-      - name: Build ScratchbufCore.xcframework
+      - name: Build ScratchbufCore & ScratchbufSync XCFrameworks
         shell: sh
         run: |
           set -eu
           chmod +x ./scripts/build-xcframework.sh
           ./scripts/build-xcframework.sh
           test -d Core/ScratchbufCore.xcframework
+          test -d Core/ScratchbufSync.xcframework
 
       - name: Generate Xcode project with XcodeGen
         shell: sh

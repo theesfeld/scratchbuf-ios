@@ -1,11 +1,12 @@
 # Privacy Policy — `scratchbuf` (`*scratch*`) for iOS & iPadOS
 
-**Effective Date:** December 19, 2026  
+**Effective Date:** December 30, 2026  
 **Copyright & License:** Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> · MITNC-1.0 (`LicenseRef-MITNC-1.0`)
 
-`scratchbuf` is 100% offline, source-available ([MITNC-1.0](LICENSE)), and collects **zero user data**.
+`scratchbuf` is offline-first, zero-server, source-available ([MITNC-1.0](LICENSE)), and collects **zero user data**.
 
 - **Zero Data Collection:** `scratchbuf` does not collect, transmit, sell, or share any personal information, usage telemetry, analytics, crash reports, advertising identifiers, or scratch buffer text.
-- **Zero Network Requests:** `scratchbuf` makes **zero network calls** and contains zero third-party analytics SDKs and zero advertising networks. Every calculation, unit conversion, Markdown highlight, and Org-mode fold runs strictly on your device.
+- **Zero Cloud Servers or Analytics:** `scratchbuf` operates **zero servers** and contains zero third-party analytics SDKs and zero advertising networks. Every calculation, unit conversion, Markdown highlight, and Org-mode fold runs strictly on your device.
+- **Optional Zero-Server Peer Sync (Off by Default):** If you explicitly enable **Peer Sync** in Settings, `scratchbuf` synchronizes directly device-to-device with your own QR-paired devices over your local network (mDNS `_scratchbuf._tcp`), optional direct endpoints you configure (such as Tailscale, WireGuard, or IPv6 `host:port`), or optional opt-in Bluetooth LE L2CAP proximity channels (disabled by default). All Peer Sync traffic is end-to-end encrypted using the Noise Protocol Framework (`Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` for QR pairing with 6-word SAS confirmation; `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` for recurring sync). Device identity keys and pairwise session keys are stored strictly on-device in the iOS Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, never backed up to iCloud Keychain) and all active sync listeners and sessions immediately tear down when Biometric Lock engages or the app enters the background.
 - **On-Device & Optional Files / iCloud Drive Storage:** Your `*scratch*` buffer, archive snapshots, fold states, and preferences are stored locally on your device. Home Screen and Lock Screen widgets, Control Center controls, Siri/App Intents, and the Share Extension communicate strictly on-device via the private App Group container (`group.com.theesfeld.scratchbuf`, with an encrypted Keychain fallback). Optional Biometric Lock (Face ID, Touch ID, or device Passcode) is evaluated solely on-device via Apple's LocalAuthentication framework and never leaves your device. If you explicitly link a user-selected Files or iCloud Drive plain-text file (`.txt`, `.md`, or `.org`) or Sync Folder, synchronization occurs exclusively through Apple's Files / iCloud Drive framework under Apple's privacy policy.
 - **Contact & Support:** Questions or issues can be filed at https://github.com/theesfeld/scratchbuf-ios/issues.

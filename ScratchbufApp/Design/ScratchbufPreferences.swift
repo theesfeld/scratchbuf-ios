@@ -120,6 +120,18 @@ public final class ScratchbufPreferences {
     public var keepScreenAwakeEnabled: Bool {
         didSet { defaults.set(keepScreenAwakeEnabled, forKey: Keys.keepScreenAwakeEnabled) }
     }
+    public var peerSyncEnabled: Bool {
+        didSet { defaults.set(peerSyncEnabled, forKey: Keys.peerSyncEnabled) }
+    }
+    public var peerSyncMdnsEnabled: Bool {
+        didSet { defaults.set(peerSyncMdnsEnabled, forKey: Keys.peerSyncMdnsEnabled) }
+    }
+    public var peerSyncBluetoothEnabled: Bool {
+        didSet { defaults.set(peerSyncBluetoothEnabled, forKey: Keys.peerSyncBluetoothEnabled) }
+    }
+    public var peerSyncDeviceName: String {
+        didSet { defaults.set(peerSyncDeviceName, forKey: Keys.peerSyncDeviceName) }
+    }
 
     private enum Keys {
         static let formatMode = "scratchbuf.formatMode"
@@ -150,6 +162,10 @@ public final class ScratchbufPreferences {
         static let cameraTextScanEnabled = "scratchbuf.cameraTextScanEnabled"
         static let biometricLockEnabled = "scratchbuf.biometricLockEnabled"
         static let keepScreenAwakeEnabled = "scratchbuf.keepScreenAwakeEnabled"
+        static let peerSyncEnabled = "scratchbuf.peerSyncEnabled"
+        static let peerSyncMdnsEnabled = "scratchbuf.peerSyncMdnsEnabled"
+        static let peerSyncBluetoothEnabled = "scratchbuf.peerSyncBluetoothEnabled"
+        static let peerSyncDeviceName = "scratchbuf.peerSyncDeviceName"
     }
 
     public init(defaults: UserDefaults = .standard) {
@@ -196,6 +212,10 @@ public final class ScratchbufPreferences {
         self.cameraTextScanEnabled = defaults.object(forKey: Keys.cameraTextScanEnabled) as? Bool ?? true
         self.biometricLockEnabled = defaults.object(forKey: Keys.biometricLockEnabled) as? Bool ?? false
         self.keepScreenAwakeEnabled = defaults.object(forKey: Keys.keepScreenAwakeEnabled) as? Bool ?? false
+        self.peerSyncEnabled = defaults.object(forKey: Keys.peerSyncEnabled) as? Bool ?? false
+        self.peerSyncMdnsEnabled = defaults.object(forKey: Keys.peerSyncMdnsEnabled) as? Bool ?? true
+        self.peerSyncBluetoothEnabled = defaults.object(forKey: Keys.peerSyncBluetoothEnabled) as? Bool ?? false
+        self.peerSyncDeviceName = defaults.string(forKey: Keys.peerSyncDeviceName) ?? ""
     }
 
     public var isRawPlainTextMode: Bool {

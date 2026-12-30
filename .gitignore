@@ -8,8 +8,9 @@ DerivedData/
 .DS_Store
 
 # Rust build & XCFramework artifacts
-Core/scratchbuf-core/target/
+Core/*/target/
 Core/ScratchbufCore.xcframework/
+Core/ScratchbufSync.xcframework/
 
 # Superpowers local scratch
 .superpowers/

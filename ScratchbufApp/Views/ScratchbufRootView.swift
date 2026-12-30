@@ -20,6 +20,7 @@ import UIKit
 public struct ScratchbufRootView: View {
     @Bindable var store: ScratchbufStore
     @Bindable var preferences: ScratchbufPreferences
+    @Bindable var peerSyncManager: ScratchbufPeerSyncManager
     let haptics: HapticsEngine
     var importTriggerID: Int = 0
     var isPrivacyLocked: Bool = false
@@ -51,12 +52,14 @@ public struct ScratchbufRootView: View {
     public init(
         store: ScratchbufStore,
         preferences: ScratchbufPreferences,
+        peerSyncManager: ScratchbufPeerSyncManager,
         haptics: HapticsEngine,
         importTriggerID: Int = 0,
         isPrivacyLocked: Bool = false
     ) {
         self.store = store
         self.preferences = preferences
+        self.peerSyncManager = peerSyncManager
         self.haptics = haptics
         self.importTriggerID = importTriggerID
         self.isPrivacyLocked = isPrivacyLocked
@@ -109,6 +112,16 @@ public struct ScratchbufRootView: View {
                 if let busyMessage = stagingStatusMessage {
                     StagingStatusPill(message: busyMessage, palette: palette)
                         .transition(.opacity)
+                }
+
+                if let conflictMsg = peerSyncManager.conflictBannerMessage {
+                    PeerSyncConflictBannerPill(
+                        message: conflictMsg,
+                        palette: palette,
+                        onOpenArchives: { presentOrQueueSheet(.archives) },
+                        onDismiss: { peerSyncManager.dismissConflictBanner() }
+                    )
+                    .transition(.opacity)
                 }
 
                 ToastBannerView(
@@ -396,6 +409,7 @@ public struct ScratchbufRootView: View {
             SettingsSheet(
                 store: store,
                 preferences: preferences,
+                peerSyncManager: peerSyncManager,
                 haptics: haptics,
                 palette: palette,
                 onLinkSyncFolder: {
@@ -1187,6 +1201,46 @@ private struct StagingStatusPill: View {
         .scratchbufGlassSurface(palette: palette, interactive: false)
         .padding(.horizontal, 20)
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct PeerSyncConflictBannerPill: View {
+    let message: String
+    let palette: ScratchbufPalette
+    let onOpenArchives: @MainActor () -> Void
+    let onDismiss: @MainActor () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.footnote)
+                .foregroundStyle(palette.ghostFG)
+            Text(verbatim: message)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(palette.fgPrimary)
+                .lineLimit(2)
+            Button(action: onOpenArchives) {
+                Text("Archives")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(palette.accent)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(palette.fgSecondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss Peer Sync conflict banner")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .scratchbufGlassSurface(palette: palette, cornerRadius: 18, interactive: false)
+        .padding(.horizontal, 20)
     }
 }
 

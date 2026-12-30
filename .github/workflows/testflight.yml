@@ -123,18 +123,25 @@ jobs:
           printf 'marketing_version=%s\n' "$MVER" >> "$GITHUB_OUTPUT"
           printf 'build_number=%s\n' "$BVER" >> "$GITHUB_OUTPUT"
 
-      - name: Install Rust iOS targets & build ScratchbufCore.xcframework
+      - name: Install Rust iOS targets & build ScratchbufCore + ScratchbufSync XCFrameworks
         shell: sh
         run: |
           set -eu
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          cd Core/scratchbuf-core
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          cd ../..
+          (
+            cd Core/scratchbuf-core
+            cargo clippy --all-targets -- -D warnings
+            cargo test
+          )
+          (
+            cd Core/scratchbuf-sync
+            cargo clippy --all-targets -- -D warnings
+            cargo test
+          )
           chmod +x ./scripts/build-xcframework.sh
           ./scripts/build-xcframework.sh
           test -d Core/ScratchbufCore.xcframework
+          test -d Core/ScratchbufSync.xcframework
 
       - name: Generate Xcode project with Development Team
         shell: sh
