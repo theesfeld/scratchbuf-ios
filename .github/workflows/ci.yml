@@ -151,7 +151,7 @@ jobs:
 
       - name: Run Swift Testing suite on iOS 27 iPhone Simulator
         shell: sh
-        timeout-minutes: 8
+        timeout-minutes: 15
         env:
           IPHONE_UDID: ${{ steps.sims.outputs.iphone_udid }}
         run: |

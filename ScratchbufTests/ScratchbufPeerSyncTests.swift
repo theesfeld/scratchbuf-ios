@@ -117,7 +117,7 @@ struct ScratchbufPeerSyncTests {
 
         // 3-message XXpsk3 handshake
         let msg1 = try initiator.writeHandshake()
-        #expect(msg1.count == 32)
+        #expect(msg1.count == 48)
         try responder.readHandshake(msg1)
 
         let msg2 = try responder.writeHandshake()

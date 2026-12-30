@@ -319,8 +319,9 @@ fn xxpsk3_full_qr_pairing_sas_match_and_derived_psk() {
     let mut resp = PairingSession::new_responder(&sk_r, &pk_r, &qr_psk).unwrap();
 
     let mut buf = [0u8; 2048];
-    // Msg 1: I -> R
+    // Msg 1: I -> R (48B in snow XXpsk3)
     let n1 = init.write_handshake(&mut buf).unwrap();
+    assert_eq!(n1, 48);
     resp.read_handshake(&buf[..n1]).unwrap();
     assert!(!init.is_handshake_done());
     assert!(!resp.is_handshake_done());

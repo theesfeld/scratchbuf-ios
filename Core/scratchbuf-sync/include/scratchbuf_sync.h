@@ -14,6 +14,8 @@ extern "C" {
 /** ScratchSync v1 protocol limits. */
 #define SCRATCHSYNC_KEY_LEN                 32u
 #define SCRATCHSYNC_PEER_ID_HEX_BUF_LEN     33u
+#define SCRATCHSYNC_XXPSK3_MSG1_LEN         48u
+#define SCRATCHSYNC_IKPSK2_MSG1_LEN         96u
 #define SCRATCHSYNC_SSY1_HEADER_LEN         20u
 #define SCRATCHSYNC_MAX_HANDSHAKE_BYTES     2048u
 #define SCRATCHSYNC_MIN_TRANSPORT_BYTES     17u

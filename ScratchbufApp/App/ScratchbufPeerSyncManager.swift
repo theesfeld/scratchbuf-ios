@@ -2109,7 +2109,7 @@ public final class ScratchbufPeerSyncManager {
         #endif
     }
 
-    // MARK: - Inbound Connection Dispatcher (32B XXpsk3 Pairing vs 96B IKpsk2 Sync)
+    // MARK: - Inbound Connection Dispatcher (48B XXpsk3 Pairing vs 96B IKpsk2 Sync)
 
     private func handleInboundChannel(_ channel: any FramedByteChannel) async {
         guard !isLockedOrSuspended,
@@ -2121,7 +2121,7 @@ public final class ScratchbufPeerSyncManager {
 
         do {
             let firstFrame = try await channel.readOuterFrame(isHandshake: true)
-            if firstFrame.count == 32 {
+            if firstFrame.count == 48 {
                 await handleInboundPairing(msg1: firstFrame, channel: channel, identity: identity)
             } else if firstFrame.count == 96 {
                 await handleInboundSync(msg1: firstFrame, channel: channel, identity: identity)
