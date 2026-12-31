@@ -4176,7 +4176,7 @@ public final class ScratchbufPeerSyncManager {
 
     private func runPeerSyncAttempt(
         peer: PairedPeerRecord,
-        identity: LocalDeviceIdentity
+        identity: SyncKeypair
     ) async -> PeerSyncAttemptOutcome {
         guard let outcome = await syncSinglePeer(peer: peer, identity: identity) else {
             return .skipped
