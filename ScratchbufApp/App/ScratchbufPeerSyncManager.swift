@@ -2268,8 +2268,8 @@ private struct LocalBufferSnapshot: Sendable {
 @MainActor
 @Observable
 public final class ScratchbufPeerSyncManager {
-    private static let maxSyncBufferJSONBytes = ScratchSyncConstants.maxBufferBytes * 2 + 65_536
-    private static let maxConcurrentPeerDials = 4
+    private nonisolated static let maxSyncBufferJSONBytes = ScratchSyncConstants.maxBufferBytes * 2 + 65_536
+    private nonisolated static let maxConcurrentPeerDials = 4
 
     public private(set) var status: PeerSyncStatus = .offline
     public private(set) var pairedPeers: [PairedPeerRecord] = []
