@@ -4168,6 +4168,27 @@ public final class ScratchbufPeerSyncManager {
         }
     }
 
+    private enum PeerSyncAttemptOutcome: Sendable {
+        case skipped
+        case succeeded
+        case failed(String)
+    }
+
+    private func runPeerSyncAttempt(
+        peer: PairedPeerRecord,
+        identity: LocalDeviceIdentity
+    ) async -> PeerSyncAttemptOutcome {
+        guard let outcome = await syncSinglePeer(peer: peer, identity: identity) else {
+            return .skipped
+        }
+        switch outcome {
+        case .success:
+            return .succeeded
+        case .failure(let err):
+            return .failed(err.localizedDescription)
+        }
+    }
+
     private func syncAllPeersNow() async {
         guard !isLockedOrSuspended,
               boundPreferences?.peerSyncEnabled == true,
@@ -4187,33 +4208,33 @@ public final class ScratchbufPeerSyncManager {
 
         // Dial independent peers concurrently (bounded to maxConcurrentPeerDials) while serializing
         // all state mutations and buffer merges on @MainActor.
-        await withTaskGroup(of: Result<Void, Error>?.self) { group in
+        await withTaskGroup(of: PeerSyncAttemptOutcome.self) { group in
             var nextIdx = 0
             let initialBatch = min(Self.maxConcurrentPeerDials, peersSnapshot.count)
             while nextIdx < initialBatch {
                 let peer = peersSnapshot[nextIdx]
                 nextIdx += 1
-                group.addTask { @MainActor [weak self] in
-                    guard let self else { return nil }
-                    return await self.syncSinglePeer(peer: peer, identity: identity)
+                group.addTask { [weak self] in
+                    guard let self else { return .skipped }
+                    return await self.runPeerSyncAttempt(peer: peer, identity: identity)
                 }
             }
 
             while let outcome = await group.next() {
-                if let outcome {
-                    switch outcome {
-                    case .success:
-                        anySucceeded = true
-                    case .failure(let err):
-                        lastErrorMsg = err.localizedDescription
-                    }
+                switch outcome {
+                case .skipped:
+                    break
+                case .succeeded:
+                    anySucceeded = true
+                case .failed(let message):
+                    lastErrorMsg = message
                 }
                 if nextIdx < peersSnapshot.count && !isLockedOrSuspended && !Task.isCancelled {
                     let peer = peersSnapshot[nextIdx]
                     nextIdx += 1
-                    group.addTask { @MainActor [weak self] in
-                        guard let self else { return nil }
-                        return await self.syncSinglePeer(peer: peer, identity: identity)
+                    group.addTask { [weak self] in
+                        guard let self else { return .skipped }
+                        return await self.runPeerSyncAttempt(peer: peer, identity: identity)
                     }
                 }
             }
