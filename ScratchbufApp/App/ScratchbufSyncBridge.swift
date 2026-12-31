@@ -394,12 +394,9 @@ private struct ParsedPairingMetaJSON: Decodable, Sendable {
 
 // MARK: - ScratchPakeSession (RFC 9382 SPAKE2 over `edwards25519`)
 
-private struct PakeHandleBox: @unchecked Sendable {
-    var handle: OpaquePointer?
-}
-
-public final class ScratchPakeSession: Sendable {
-    private let state: OSAllocatedUnfairLock<PakeHandleBox>
+public final class ScratchPakeSession: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: OpaquePointer?
     public let localMessage: Data
 
     public init(initiatorPIN: String) throws {
@@ -412,7 +409,7 @@ public final class ScratchPakeSession: Sendable {
         guard let created else {
             throw ScratchSyncError.invalidArgument
         }
-        self.state = OSAllocatedUnfairLock(initialState: PakeHandleBox(handle: created))
+        self.handle = created
         self.localMessage = Data(msgBuf)
     }
 
@@ -437,7 +434,7 @@ public final class ScratchPakeSession: Sendable {
         guard let created else {
             throw ScratchSyncError.cryptoFailure
         }
-        self.state = OSAllocatedUnfairLock(initialState: PakeHandleBox(handle: created))
+        self.handle = created
         self.localMessage = Data(msgBuf)
     }
 
@@ -459,11 +456,10 @@ public final class ScratchPakeSession: Sendable {
     }
 
     public func close() {
-        let ptr = state.withLock { box -> OpaquePointer? in
-            let current = box.handle
-            box.handle = nil
-            return current
-        }
+        lock.lock()
+        let ptr = handle
+        handle = nil
+        lock.unlock()
         if let ptr {
             scratchpake_free(ptr)
         }
@@ -480,22 +476,22 @@ public final class ScratchPakeSession: Sendable {
                 pskBuf[idx] = 0
             }
         }
-        let status: Int32 = state.withLock { box in
-            guard let handle = box.handle else {
-                return Int32(SCRATCHSYNC_ERR_INVALID_STATE)
-            }
-            return peerMsg33.withUnsafeBytes { peerRaw in
-                pskBuf.withUnsafeMutableBufferPointer { pskDst in
-                    prologueBuf.withUnsafeMutableBufferPointer { prolDst in
-                        scratchpake_finish_initiator(
-                            handle,
-                            peerRaw.bindMemory(to: UInt8.self).baseAddress,
-                            peerMsg33.count,
-                            pskDst.baseAddress,
-                            prolDst.baseAddress,
-                            prolDst.count
-                        )
-                    }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else {
+            throw ScratchSyncError.invalidState
+        }
+        let status: Int32 = peerMsg33.withUnsafeBytes { peerRaw in
+            pskBuf.withUnsafeMutableBufferPointer { pskDst in
+                prologueBuf.withUnsafeMutableBufferPointer { prolDst in
+                    scratchpake_finish_initiator(
+                        handle,
+                        peerRaw.bindMemory(to: UInt8.self).baseAddress,
+                        peerMsg33.count,
+                        pskDst.baseAddress,
+                        prolDst.baseAddress,
+                        prolDst.count
+                    )
                 }
             }
         }
@@ -513,19 +509,19 @@ public final class ScratchPakeSession: Sendable {
                 pskBuf[idx] = 0
             }
         }
-        let status: Int32 = state.withLock { box in
-            guard let handle = box.handle else {
-                return Int32(SCRATCHSYNC_ERR_INVALID_STATE)
-            }
-            return pskBuf.withUnsafeMutableBufferPointer { pskDst in
-                prologueBuf.withUnsafeMutableBufferPointer { prolDst in
-                    scratchpake_finish_responder(
-                        handle,
-                        pskDst.baseAddress,
-                        prolDst.baseAddress,
-                        prolDst.count
-                    )
-                }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else {
+            throw ScratchSyncError.invalidState
+        }
+        let status: Int32 = pskBuf.withUnsafeMutableBufferPointer { pskDst in
+            prologueBuf.withUnsafeMutableBufferPointer { prolDst in
+                scratchpake_finish_responder(
+                    handle,
+                    pskDst.baseAddress,
+                    prolDst.baseAddress,
+                    prolDst.count
+                )
             }
         }
         guard status == Int32(SCRATCHSYNC_OK) else {
