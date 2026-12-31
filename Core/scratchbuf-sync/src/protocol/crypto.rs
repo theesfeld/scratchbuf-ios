@@ -4,13 +4,18 @@
 //! Cryptographic primitives, zeroizing key wrappers, peer IDs, session PSK
 //! derivation, and 6-word Short Authentication Strings (SAS) for `ScratchSync` v1.
 
-use blake2::{Blake2s256, Digest};
+use blake2::{Blake2b512, Blake2s256, Digest};
 use core::fmt;
+use ml_kem::{
+    B32, Decapsulate, DecapsulationKey1024, EncapsulationKey1024, Key, KeyExport, Seed,
+    ml_kem_1024::Ciphertext as MlKem1024Ciphertext,
+};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::error::SyncError;
+use super::wire::{MLKEM1024_CT_LEN, MLKEM1024_EK_LEN};
 use super::wordlist::{SAS_WORDLIST, SAS_WORDLIST_LEN};
 
 /// Exact byte length of X25519 keys, PSKs, pairing nonces, and BLAKE2s/SHA-256 digests.
@@ -31,8 +36,20 @@ const DOMAIN_SESSION_PSK: &[u8] = b"SSY1-PSK-v1";
 /// Domain separation label for 6-word SAS derivation.
 const DOMAIN_SAS: &[u8] = b"SSY1-SAS-v1";
 
+/// Domain separation label for symmetric 6-word identity safety words.
+const DOMAIN_IDENTITY_SAS: &[u8] = b"SSY1-ID-SAS-v1";
+
 /// Domain separation label for pairing confirmation tag derivation.
 const DOMAIN_PAIR_CONFIRM: &[u8] = b"SSY1-CONFIRM-v1";
+
+/// Domain separation label for hybrid PQ pairing confirmation tag (`BLAKE2b-512`).
+const DOMAIN_PQ_PAIR_CONFIRM: &[u8] = b"SSY1-PQCONFIRM-v2";
+
+/// Domain separation label for hybrid PQ pairwise session PSK (`BLAKE2b-512`).
+const DOMAIN_PQ_SESSION_PSK: &[u8] = b"SSY1-PQPSK-v2";
+
+/// Domain separation label for per-session PQ-PFS transport rekey (`BLAKE2b-512`).
+const DOMAIN_PQ_TRANSPORT: &[u8] = b"SSY1-PQ-TRANSPORT-v2";
 
 /// Noise pattern used solely to invoke `snow`'s X25519 keypair generator.
 const KEYGEN_NOISE_PATTERN: &str = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s";
@@ -254,6 +271,26 @@ pub fn derive_pair_confirm_tag(
     Ok(out)
 }
 
+/// Extract 6 consecutive 11-bit big-endian indices from `digest[0..9]` into `SAS_WORDLIST`.
+pub(crate) fn words_from_digest(digest: &[u8]) -> [String; SAS_WORD_COUNT] {
+    assert!(digest.len() >= 9);
+    assert_eq!(SAS_WORDLIST.len(), SAS_WORDLIST_LEN);
+
+    core::array::from_fn(|word_idx| {
+        let start_bit = word_idx * 11;
+        let mut idx: usize = 0;
+        for bit_offset in 0..11 {
+            let bit = start_bit + bit_offset;
+            let byte = digest[bit / 8];
+            let shift = 7 - (bit % 8);
+            let bit_val = usize::from((byte >> shift) & 1);
+            idx = (idx << 1) | bit_val;
+        }
+        debug_assert!(idx < SAS_WORDLIST_LEN);
+        SAS_WORDLIST[idx].to_owned()
+    })
+}
+
 /// Derive a deterministic 6-word Short Authentication String (66 bits of entropy)
 /// bound to the Noise handshake hash and ordered `(pk_initiator, pk_responder)`.
 pub fn derive_sas_words(
@@ -271,18 +308,217 @@ pub fn derive_sas_words(
     hasher.update(pk_r);
     let digest = hasher.finalize();
 
-    // Extract 6 consecutive 11-bit big-endian indices (66 bits from digest[0..9]).
-    core::array::from_fn(|word_idx| {
-        let start_bit = word_idx * 11;
-        let mut idx: usize = 0;
-        for bit_offset in 0..11 {
-            let bit = start_bit + bit_offset;
-            let byte = digest[bit / 8];
-            let shift = 7 - (bit % 8);
-            let bit_val = usize::from((byte >> shift) & 1);
-            idx = (idx << 1) | bit_val;
+    words_from_digest(&digest)
+}
+
+/// Derive symmetric, order-independent 6-word identity safety words over two
+/// X25519 static public keys:
+/// `BLAKE2s-256("SSY1-ID-SAS-v1" || min(pk_a, pk_b) || max(pk_a, pk_b))`.
+pub fn compute_identity_safety_words(
+    pk_a: &[u8; KEY_LEN],
+    pk_b: &[u8; KEY_LEN],
+) -> Result<String, SyncError> {
+    if is_all_zero_32(pk_a) || is_all_zero_32(pk_b) {
+        return Err(SyncError::WeakKey);
+    }
+    let (min_pk, max_pk) = if pk_a <= pk_b {
+        (pk_a, pk_b)
+    } else {
+        (pk_b, pk_a)
+    };
+    let mut hasher = Blake2s256::new();
+    hasher.update(DOMAIN_IDENTITY_SAS);
+    hasher.update(min_pk);
+    hasher.update(max_pk);
+    let digest = hasher.finalize();
+    Ok(words_from_digest(&digest).join(" "))
+}
+
+/// Generate an ephemeral FIPS 203 `ML-KEM-1024` keypair `(dk, ek_bytes)` using the OS CSPRNG.
+/// The returned `DecapsulationKey1024` implements `ZeroizeOnDrop`.
+pub fn mlkem1024_generate() -> Result<(Box<DecapsulationKey1024>, [u8; MLKEM1024_EK_LEN]), SyncError> {
+    let mut raw_seed = [0u8; 64];
+    for _ in 0..MAX_KEYGEN_ATTEMPTS {
+        getrandom::fill(&mut raw_seed).map_err(|_| SyncError::RngFailure)?;
+        if raw_seed.iter().any(|&b| b != 0) {
+            let mut seed = Seed::from(raw_seed);
+            raw_seed.zeroize();
+            let dk = Box::new(DecapsulationKey1024::from_seed(seed));
+            seed.zeroize();
+            let ek_encoded = dk.encapsulation_key().to_bytes();
+            let mut ek_out = [0u8; MLKEM1024_EK_LEN];
+            if ek_encoded.len() != MLKEM1024_EK_LEN {
+                return Err(SyncError::CryptoFailure);
+            }
+            ek_out.copy_from_slice(ek_encoded.as_slice());
+            return Ok((dk, ek_out));
         }
-        debug_assert!(idx < SAS_WORDLIST_LEN);
-        SAS_WORDLIST[idx].to_owned()
-    })
+    }
+    raw_seed.zeroize();
+    Err(SyncError::RngFailure)
+}
+
+/// Validate a 1568-byte FIPS 203 `ML-KEM-1024` encapsulation key and encapsulate a fresh
+/// 32-byte shared secret using OS CSPRNG randomness.
+pub fn mlkem1024_encapsulate(
+    ek_bytes: &[u8],
+) -> Result<([u8; MLKEM1024_CT_LEN], [u8; KEY_LEN]), SyncError> {
+    if ek_bytes.len() != MLKEM1024_EK_LEN {
+        return Err(SyncError::WireFormat);
+    }
+    let key_arr = Key::<EncapsulationKey1024>::try_from(ek_bytes)
+        .map_err(|_| SyncError::WireFormat)?;
+    let ek = EncapsulationKey1024::new(&key_arr).map_err(|_| SyncError::CryptoFailure)?;
+
+    let mut m_raw = [0u8; KEY_LEN];
+    let mut got_nonzero = false;
+    for _ in 0..MAX_KEYGEN_ATTEMPTS {
+        getrandom::fill(&mut m_raw).map_err(|_| SyncError::RngFailure)?;
+        if !is_all_zero_32(&m_raw) {
+            got_nonzero = true;
+            break;
+        }
+    }
+    if !got_nonzero {
+        m_raw.zeroize();
+        return Err(SyncError::RngFailure);
+    }
+    let mut m_arr = B32::from(m_raw);
+    m_raw.zeroize();
+    let (ct, mut ss) = ek.encapsulate_deterministic(&m_arr);
+    m_arr.zeroize();
+
+    let mut ct_out = [0u8; MLKEM1024_CT_LEN];
+    ct_out.copy_from_slice(ct.as_slice());
+    let mut ss_out = [0u8; KEY_LEN];
+    ss_out.copy_from_slice(ss.as_slice());
+    ss.zeroize();
+    if is_all_zero_32(&ss_out) {
+        return Err(SyncError::WeakKey);
+    }
+    Ok((ct_out, ss_out))
+}
+
+/// Decapsulate a 1568-byte FIPS 203 `ML-KEM-1024` ciphertext with `dk` (constant-time
+/// implicit rejection on tampered ciphertext).
+pub fn mlkem1024_decapsulate(
+    dk: &DecapsulationKey1024,
+    ct_bytes: &[u8],
+) -> Result<[u8; KEY_LEN], SyncError> {
+    if ct_bytes.len() != MLKEM1024_CT_LEN {
+        return Err(SyncError::WireFormat);
+    }
+    let ct_arr = MlKem1024Ciphertext::try_from(ct_bytes).map_err(|_| SyncError::WireFormat)?;
+    let mut ss = dk.decapsulate(&ct_arr);
+    let mut ss_out = [0u8; KEY_LEN];
+    ss_out.copy_from_slice(ss.as_slice());
+    ss.zeroize();
+    if is_all_zero_32(&ss_out) {
+        return Err(SyncError::WeakKey);
+    }
+    Ok(ss_out)
+}
+
+/// Derive the hybrid PQ pairing confirmation tag (`BLAKE2b-512` truncated to 32 bytes):
+/// `BLAKE2b-512("SSY1-PQCONFIRM-v2" || h || pq_ss || r_i || r_r)[..32]`.
+pub fn derive_pq_pair_confirm_tag(
+    handshake_hash: &[u8],
+    pq_ss: &[u8; KEY_LEN],
+    r_i: &[u8; KEY_LEN],
+    r_r: &[u8; KEY_LEN],
+) -> Result<[u8; KEY_LEN], SyncError> {
+    if handshake_hash.len() != KEY_LEN
+        || is_all_zero_32(pq_ss)
+        || is_all_zero_32(r_i)
+        || is_all_zero_32(r_r)
+    {
+        return Err(SyncError::WeakKey);
+    }
+    let mut hasher = Blake2b512::new();
+    hasher.update(DOMAIN_PQ_PAIR_CONFIRM);
+    hasher.update(handshake_hash);
+    hasher.update(pq_ss);
+    hasher.update(r_i);
+    hasher.update(r_r);
+    let mut digest = hasher.finalize();
+    let mut out = [0u8; KEY_LEN];
+    out.copy_from_slice(&digest[..KEY_LEN]);
+    digest.as_mut_slice().zeroize();
+    Ok(out)
+}
+
+/// Derive the hybrid PQ long-lived pairwise session PSK (`BLAKE2b-512` truncated to 32 bytes):
+/// `BLAKE2b-512("SSY1-PQPSK-v2" || h || qr_or_pake_psk || pq_ss || ek_sha || ct_sha || r_i || r_r)[..32]`.
+pub fn derive_pq_session_psk(
+    handshake_hash: &[u8],
+    qr_or_pake_psk: &[u8; KEY_LEN],
+    pq_ss: &[u8; KEY_LEN],
+    ek_sha: &[u8; KEY_LEN],
+    ct_sha: &[u8; KEY_LEN],
+    r_i: &[u8; KEY_LEN],
+    r_r: &[u8; KEY_LEN],
+) -> Result<Psk32, SyncError> {
+    if handshake_hash.len() != KEY_LEN
+        || is_all_zero_32(qr_or_pake_psk)
+        || is_all_zero_32(pq_ss)
+        || is_all_zero_32(r_i)
+        || is_all_zero_32(r_r)
+    {
+        return Err(SyncError::WeakKey);
+    }
+    let mut hasher = Blake2b512::new();
+    hasher.update(DOMAIN_PQ_SESSION_PSK);
+    hasher.update(handshake_hash);
+    hasher.update(qr_or_pake_psk);
+    hasher.update(pq_ss);
+    hasher.update(ek_sha);
+    hasher.update(ct_sha);
+    hasher.update(r_i);
+    hasher.update(r_r);
+    let mut digest = hasher.finalize();
+    let mut out = [0u8; KEY_LEN];
+    out.copy_from_slice(&digest[..KEY_LEN]);
+    digest.as_mut_slice().zeroize();
+    let res = Psk32::from_bytes(out);
+    out.zeroize();
+    res
+}
+
+/// Derive per-session directional PQ-PFS Noise transport cipher keys `(k_i2r, k_r2i)`:
+/// `material[64] = BLAKE2b-512("SSY1-PQ-TRANSPORT-v2" || h || pq_ss || k_bind_i || k_bind_r || ek_sha || ct_sha)`.
+pub fn derive_pq_transport_keys(
+    handshake_hash: &[u8],
+    pq_ss: &[u8; KEY_LEN],
+    k_bind_i: &[u8; KEY_LEN],
+    k_bind_r: &[u8; KEY_LEN],
+    ek_sha: &[u8; KEY_LEN],
+    ct_sha: &[u8; KEY_LEN],
+) -> Result<([u8; KEY_LEN], [u8; KEY_LEN]), SyncError> {
+    if handshake_hash.len() != KEY_LEN
+        || is_all_zero_32(pq_ss)
+        || is_all_zero_32(k_bind_i)
+        || is_all_zero_32(k_bind_r)
+    {
+        return Err(SyncError::WeakKey);
+    }
+    let mut hasher = Blake2b512::new();
+    hasher.update(DOMAIN_PQ_TRANSPORT);
+    hasher.update(handshake_hash);
+    hasher.update(pq_ss);
+    hasher.update(k_bind_i);
+    hasher.update(k_bind_r);
+    hasher.update(ek_sha);
+    hasher.update(ct_sha);
+    let mut material = hasher.finalize();
+    let mut k_i2r = [0u8; KEY_LEN];
+    let mut k_r2i = [0u8; KEY_LEN];
+    k_i2r.copy_from_slice(&material[..KEY_LEN]);
+    k_r2i.copy_from_slice(&material[KEY_LEN..]);
+    material.as_mut_slice().zeroize();
+    if is_all_zero_32(&k_i2r) || is_all_zero_32(&k_r2i) {
+        k_i2r.zeroize();
+        k_r2i.zeroize();
+        return Err(SyncError::WeakKey);
+    }
+    Ok((k_i2r, k_r2i))
 }

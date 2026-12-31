@@ -14,6 +14,13 @@ extern "C" {
 /** ScratchSync v1 protocol limits. */
 #define SCRATCHSYNC_KEY_LEN                 32u
 #define SCRATCHSYNC_PEER_ID_HEX_BUF_LEN     33u
+#define SCRATCHSYNC_PIN_LEN                 6u
+#define SCRATCHSYNC_PIN_BUF_LEN             7u
+#define SCRATCHSYNC_PAKE_MSG_LEN            33u
+#define SCRATCHSYNC_PAKE_FRAME_TAG          0x03u
+#define SCRATCHSYNC_PAKE_PROLOGUE_LEN       83u
+#define SCRATCHSYNC_HLC_MAX_LEN             54u
+#define SCRATCHSYNC_HLC_BUF_LEN             55u
 #define SCRATCHSYNC_XXPSK3_MSG1_LEN         48u
 #define SCRATCHSYNC_IKPSK2_MSG1_LEN         96u
 #define SCRATCHSYNC_SSY1_HEADER_LEN         20u
@@ -28,10 +35,15 @@ extern "C" {
 #define SCRATCHSYNC_REKEY_BYTES             16777216u
 #define SCRATCHSYNC_REKEY_FRAMES            4096u
 #define SCRATCHSYNC_MAX_SESSION_BYTES       67108864u
+#define SCRATCHSYNC_MLKEM1024_EK_LEN        1568u
+#define SCRATCHSYNC_MLKEM1024_CT_LEN        1568u
+#define SCRATCHSYNC_PQ_KEM_MSG_LEN          1600u
 
 /** Inner SSY1 message type codes. */
 #define SCRATCHSYNC_MSG_PAIR_NONCE          0x01u
 #define SCRATCHSYNC_MSG_PAIR_CONFIRM        0x02u
+#define SCRATCHSYNC_MSG_PAIR_PQ_EK          0x05u
+#define SCRATCHSYNC_MSG_PAIR_PQ_CT          0x06u
 #define SCRATCHSYNC_MSG_HELLO               0x10u
 #define SCRATCHSYNC_MSG_SYNC_OFFER          0x11u
 #define SCRATCHSYNC_MSG_SYNC_REQUEST        0x12u
@@ -40,6 +52,8 @@ extern "C" {
 #define SCRATCHSYNC_MSG_ATTACH_CHUNK        0x15u
 #define SCRATCHSYNC_MSG_ATTACH_DONE         0x16u
 #define SCRATCHSYNC_MSG_SYNC_ACK            0x17u
+#define SCRATCHSYNC_MSG_PQ_KEM_EK           0x18u
+#define SCRATCHSYNC_MSG_PQ_KEM_CT           0x19u
 #define SCRATCHSYNC_MSG_REKEY               0x20u
 #define SCRATCHSYNC_MSG_BYE                 0x21u
 
@@ -78,7 +92,10 @@ extern "C" {
 #define SCRATCHSYNC_MERGE_OUTCOME_CLEAN     0u
 #define SCRATCHSYNC_MERGE_OUTCOME_CONFLICT  1u
 
-/** Opaque QR pairing session handle (`Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`). */
+/** Opaque RFC 9382 SPAKE2 (`edwards25519`) session handle. */
+typedef struct ScratchPakeHandle ScratchPakeHandle;
+
+/** Opaque QR or PAKE pairing session handle (`Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`). */
 typedef struct ScratchPairHandle ScratchPairHandle;
 
 /** Opaque paired-peer sync session handle (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`). */
@@ -90,6 +107,23 @@ int32_t scratchsync_generate_keypair(uint8_t *out_priv_32, uint8_t *out_pub_32);
 int32_t scratchsync_random_bytes_32(uint8_t *out_32);
 int32_t scratchsync_peer_id(const uint8_t *pub_32, char *out_hex_33);
 int32_t scratchsync_sha256(const uint8_t *data, size_t len, uint8_t *out_32);
+
+/**
+ * Generate a uniform CSPRNG 6-digit ASCII pairing PIN + NUL terminator into `out_pin_buf`.
+ * Requires `out_pin_cap >= SCRATCHSYNC_PIN_BUF_LEN` (7).
+ */
+int32_t scratchsync_generate_pin(char *out_pin_buf, size_t out_pin_cap);
+
+/**
+ * Compute symmetric, order-independent 6-word identity safety words over two static
+ * X25519 public keys (`pk_a32`, `pk_b32`) and write a NUL-terminated UTF-8 string into `out_buf`.
+ */
+int32_t scratchsync_identity_safety_words(
+    const uint8_t *pk_a32,
+    const uint8_t *pk_b32,
+    char *out_buf,
+    size_t out_cap
+);
 
 /** Returns 1 if allowed LAN/ULA/Link-Local/CGNAT IP, 0 if rejected, <0 on invalid arg. */
 int32_t scratchsync_is_allowed_mdns_ip(const char *ip_cstr);
@@ -151,6 +185,59 @@ uint8_t *scratchsync_qr_matrix(
     size_t *out_len
 );
 
+/* =========================== RFC 9382 SPAKE2 =========================== */
+
+/**
+ * Create an RFC 9382 SPAKE2 Initiator handle from a 6-digit ASCII PIN and write
+ * the 33-byte wire share (`0x03 || pA`) into `out_msg33`. Returns NULL on error.
+ */
+ScratchPakeHandle *scratchpake_new_initiator(
+    const char *pin,
+    uint8_t *out_msg33,
+    size_t out_msg_cap
+);
+
+/**
+ * Create an RFC 9382 SPAKE2 Responder handle from a 6-digit ASCII PIN and the
+ * Initiator's 33-byte wire share (`0x03 || pA`), writing the Responder's 33-byte
+ * wire share (`0x03 || pB`) into `out_msg33`. Returns NULL on error.
+ */
+ScratchPakeHandle *scratchpake_new_responder(
+    const char *pin,
+    const uint8_t *peer_msg33,
+    size_t peer_msg_len,
+    uint8_t *out_msg33,
+    size_t out_msg_cap
+);
+
+/**
+ * Complete an Initiator SPAKE2 exchange with the Responder's 33-byte share `peer_msg33`,
+ * writing the 32-byte `pake_psk` into `out_psk32` and the 83-byte Noise prologue into
+ * `out_prologue83` (`out_prologue_cap >= SCRATCHSYNC_PAKE_PROLOGUE_LEN`).
+ */
+int32_t scratchpake_finish_initiator(
+    ScratchPakeHandle *handle,
+    const uint8_t *peer_msg33,
+    size_t peer_msg_len,
+    uint8_t *out_psk32,
+    uint8_t *out_prologue83,
+    size_t out_prologue_cap
+);
+
+/**
+ * Complete a Responder SPAKE2 exchange, writing the 32-byte `pake_psk` into `out_psk32`
+ * and the 83-byte Noise prologue into `out_prologue83`.
+ */
+int32_t scratchpake_finish_responder(
+    ScratchPakeHandle *handle,
+    uint8_t *out_psk32,
+    uint8_t *out_prologue83,
+    size_t out_prologue_cap
+);
+
+/** Destroy a `ScratchPakeHandle`, zeroizing all internal secrets. Safe with NULL. */
+void scratchpake_free(ScratchPakeHandle *handle);
+
 /* =========================== ScratchPairHandle =========================== */
 
 ScratchPairHandle *scratchpair_new_initiator(
@@ -164,6 +251,28 @@ ScratchPairHandle *scratchpair_new_responder(
     const uint8_t *local_priv_32,
     const uint8_t *local_pub_32,
     const uint8_t *qr_psk_32
+);
+
+/**
+ * Create a PAKE-bound `Noise_XXpsk3` pairing Initiator handle from the local 32-byte
+ * X25519 secret key, 32-byte `pake_psk`, and 83-byte PAKE transcript prologue.
+ */
+ScratchPairHandle *scratchpair_new_pake_initiator(
+    const uint8_t *local_sk32,
+    const uint8_t *pake_psk32,
+    const uint8_t *prologue,
+    size_t prologue_len
+);
+
+/**
+ * Create a PAKE-bound `Noise_XXpsk3` pairing Responder handle from the local 32-byte
+ * X25519 secret key, 32-byte `pake_psk`, and 83-byte PAKE transcript prologue.
+ */
+ScratchPairHandle *scratchpair_new_pake_responder(
+    const uint8_t *local_sk32,
+    const uint8_t *pake_psk32,
+    const uint8_t *prologue,
+    size_t prologue_len
 );
 
 int32_t scratchpair_write_handshake(
@@ -218,6 +327,39 @@ int32_t scratchpair_finalize_credentials(
     size_t *out_sas_len
 );
 
+/**
+ * Pairing Initiator: generate ephemeral FIPS 203 ML-KEM-1024 keypair and write
+ * encrypted `PAIR_PQ_EK` (0x05, 1604 B) frame into `out_buf`.
+ */
+int32_t scratchpair_build_pq_ek(
+    ScratchPairHandle *h,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/**
+ * Pairing Responder: decrypt `PAIR_PQ_EK`, encapsulate ML-KEM-1024, and write
+ * encrypted `PAIR_PQ_CT` (0x06, 1604 B) frame into `out_buf`.
+ */
+int32_t scratchpair_process_pq_ek_build_ct(
+    ScratchPairHandle *h,
+    const uint8_t *in_frame,
+    size_t in_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/**
+ * Pairing Initiator: decrypt `PAIR_PQ_CT` (0x06) and decapsulate ML-KEM-1024 shared secret.
+ */
+int32_t scratchpair_process_pq_ct(
+    ScratchPairHandle *h,
+    const uint8_t *in_frame,
+    size_t in_len
+);
+
 void scratchpair_free(ScratchPairHandle *handle);
 
 /* =========================== ScratchSyncHandle =========================== */
@@ -260,6 +402,41 @@ int32_t scratchsync_initiator_read_msg2(
     ScratchSyncHandle *handle,
     const uint8_t *msg2_ptr,
     size_t msg2_len
+);
+
+/**
+ * Sync Initiator (seq 0): generate ephemeral FIPS 203 ML-KEM-1024 keypair + `k_bind_i`
+ * and write encrypted `PQ_KEM_EK` (0x18, 1636 B) frame into `out_buf`.
+ */
+int32_t scratchsync_build_pq_kem_ek(
+    ScratchSyncHandle *h,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/**
+ * Sync Responder (seq 0): decrypt `PQ_KEM_EK`, encapsulate ML-KEM-1024, write encrypted
+ * `PQ_KEM_CT` (0x19, 1636 B) frame into `out_buf`, and immediately rekey both Noise
+ * directional ciphers with BLAKE2b-512 PQ-PFS keys.
+ */
+int32_t scratchsync_process_pq_kem_ek_build_ct(
+    ScratchSyncHandle *h,
+    const uint8_t *in_frame,
+    size_t in_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/**
+ * Sync Initiator (seq 0): decrypt `PQ_KEM_CT` (0x19), decapsulate ML-KEM-1024, and
+ * immediately rekey both Noise directional ciphers with BLAKE2b-512 PQ-PFS keys.
+ */
+int32_t scratchsync_process_pq_kem_ct(
+    ScratchSyncHandle *h,
+    const uint8_t *in_frame,
+    size_t in_len
 );
 
 int32_t scratchsync_encrypt_ssy1_frame(
@@ -306,6 +483,51 @@ uint8_t *scratchsync_merge_text(
     const uint8_t *base_text_ptr_or_null,
     size_t base_text_len,
     size_t *out_result_len
+);
+
+/**
+ * Advance a canonical 54-char Hybrid Logical Clock (`{ms:016x}-{cnt:04x}-{peer_id}`)
+ * monotonically into `out_hlc_buf` (`out_hlc_cap >= SCRATCHSYNC_HLC_BUF_LEN`).
+ * `prev_hlc` may be NULL or empty `""` for initial tick.
+ */
+int32_t scratchsync_hlc_tick(
+    const char *prev_hlc,
+    uint64_t now_unix_ms,
+    const char *peer_id,
+    char *out_hlc_buf,
+    size_t out_hlc_cap
+);
+
+/**
+ * Strictly symmetric LCA selection over two JSON arrays of `<= 16` 64-hex SHA-256 hashes.
+ * Writes the winning 64-hex hash + NUL (or empty `""` if none) into `out_sha_buf`
+ * (`out_sha_cap >= 65`) and returns `SCRATCHSYNC_OK`.
+ */
+int32_t scratchsync_select_lca_json(
+    const char *local_ancestors_json,
+    const char *remote_ancestors_json,
+    char *out_sha_buf,
+    size_t out_sha_cap
+);
+
+/**
+ * SMR-2 deterministic multi-device merge writing a packed `SMR1` binary payload into
+ * caller-provided `out_buf[0..out_cap]`. Sets `*out_len` to the required byte count and
+ * returns `SCRATCHSYNC_ERR_BUFFER_TOO_SMALL` if `out_cap < *out_len`.
+ */
+int32_t scratchsync_merge_text_v2(
+    const char *local_peer_id,
+    const char *local_text,
+    const char *local_vv_json,
+    const char *local_hlc,
+    const char *remote_peer_id,
+    const char *remote_text,
+    const char *remote_vv_json,
+    const char *remote_hlc,
+    const char *base_text_nullable,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
 );
 
 #ifdef __cplusplus

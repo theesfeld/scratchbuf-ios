@@ -432,6 +432,8 @@ private struct ScratchbufSceneContainer: View {
 
     @State private var hasBootstrapped = false
     @State private var didEnterBackground = false
+    @State private var isPeerSyncResumed = false
+    @State private var hasPendingUnlockedSyncAndDrain = false
     @State private var showQuarantineAlert = false
     @State private var isUnlocked: Bool
     @State private var isAuthenticating = false
@@ -546,22 +548,19 @@ private struct ScratchbufSceneContainer: View {
 
     private func withPrivacyObservers<Content: View>(_ content: Content) -> some View {
         content
-            .onChange(of: shouldShowPrivacyOverlay, initial: true) { _, locked in
+            .onChange(of: shouldShowPrivacyOverlay) { _, locked in
+                guard hasBootstrapped else { return }
                 if isAppPrivacyLocked != locked {
                     isAppPrivacyLocked = locked
                 }
                 syncIdleTimer(for: scenePhase)
                 if locked {
-                    peerSyncManager.suspendForLock()
+                    suspendPeerSyncIfNeeded()
                 } else {
-                    flushDeferredActionsIfUnlocked()
                     if scenePhase == .active {
-                        peerSyncManager.resumeIfEnabled(
-                            store: store,
-                            preferences: preferences,
-                            isPrivacyLocked: false
-                        )
+                        resumePeerSyncIfNeeded()
                     }
+                    flushDeferredActionsIfUnlocked()
                 }
             }
             .onChange(of: shouldShowWindowPrivacyShield, initial: true) { _, showShield in
@@ -621,21 +620,22 @@ private struct ScratchbufSceneContainer: View {
                 didEnterBackground = false
                 handleForegroundResume()
             } else if !shouldShowPrivacyOverlay {
-                peerSyncManager.resumeIfEnabled(
-                    store: store,
-                    preferences: preferences,
-                    isPrivacyLocked: false
-                )
+                resumePeerSyncIfNeeded()
+                flushDeferredActionsIfUnlocked()
             }
             if preferences.biometricLockEnabled && !isUnlocked && shouldAutoPromptUnlock {
                 evaluateBiometricUnlock()
             }
         case .inactive:
-            // Immediately tear down active Peer Sync sockets/radios whenever leaving foreground active state.
-            peerSyncManager.suspendForLock()
+            // Only suspend Peer Sync on `.inactive` when Biometric Lock is enabled so transient
+            // Local Network / Bluetooth permission prompts and Control Center never break pairing.
+            if preferences.biometricLockEnabled {
+                suspendPeerSyncIfNeeded()
+            }
         case .background:
             didEnterBackground = true
-            peerSyncManager.suspendForLock()
+            peerSyncManager.flushPendingVersionVector()
+            suspendPeerSyncIfNeeded(force: true)
             if preferences.biometricLockEnabled {
                 isUnlocked = false
                 shouldAutoPromptUnlock = true
@@ -811,6 +811,23 @@ private struct ScratchbufSceneContainer: View {
         #endif
     }
 
+    private func resumePeerSyncIfNeeded() {
+        guard hasBootstrapped, scenePhase == .active, !shouldShowPrivacyOverlay else { return }
+        guard !isPeerSyncResumed else { return }
+        isPeerSyncResumed = true
+        peerSyncManager.resumeIfEnabled(
+            store: store,
+            preferences: preferences,
+            isPrivacyLocked: false
+        )
+    }
+
+    private func suspendPeerSyncIfNeeded(force: Bool = false) {
+        guard force || isPeerSyncResumed else { return }
+        isPeerSyncResumed = false
+        peerSyncManager.suspendForLock()
+    }
+
     private func bootstrapIfNeeded() {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
@@ -825,24 +842,21 @@ private struct ScratchbufSceneContainer: View {
                 isPrivacyLocked: false
             )
         }
-        store.activateIPCListeners(preferences: preferences)
-        store.updateLinkedFilePresenter(preferences: preferences)
-        store.syncWithLinkedFile(preferences: preferences)
         if scenePhase == .active && !shouldShowPrivacyOverlay {
-            peerSyncManager.resumeIfEnabled(
-                store: store,
-                preferences: preferences,
-                isPrivacyLocked: false
-            )
+            resumePeerSyncIfNeeded()
+            store.activateIPCListeners(preferences: preferences)
+            store.updateLinkedFilePresenter(preferences: preferences)
+            store.syncWithLinkedFile(preferences: preferences)
+            flushDeferredActionsIfUnlocked()
+            Task { @MainActor in
+                // Load initial drained append IDs + drain pending IPC queues off `@MainActor`,
+                // then publish the snapshot/mirror only if dirty compared to disk.
+                _ = await store.drainPendingIPCQueuesAsync(preferences: preferences)
+                store.publishKeychainSnapshot(preferences: preferences, reloadWidgets: false)
+            }
         } else {
-            peerSyncManager.suspendForLock()
-        }
-        flushDeferredActionsIfUnlocked()
-
-        Task { @MainActor in
-            // Load initial drained append IDs + drain pending IPC queues off `@MainActor`,
-            // then publish the snapshot/mirror only if dirty compared to disk.
-            _ = await store.drainPendingIPCQueuesAsync(preferences: preferences)
+            hasPendingUnlockedSyncAndDrain = true
+            suspendPeerSyncIfNeeded(force: true)
             store.publishKeychainSnapshot(preferences: preferences, reloadWidgets: false)
         }
 
@@ -853,15 +867,14 @@ private struct ScratchbufSceneContainer: View {
 
     private func handleForegroundResume() {
         haptics.prepare()
+        if shouldShowPrivacyOverlay {
+            hasPendingUnlockedSyncAndDrain = true
+            return
+        }
+        resumePeerSyncIfNeeded()
+        store.activateIPCListeners(preferences: preferences)
         store.updateLinkedFilePresenter(preferences: preferences)
         store.syncWithLinkedFile(preferences: preferences)
-        if !shouldShowPrivacyOverlay {
-            peerSyncManager.resumeIfEnabled(
-                store: store,
-                preferences: preferences,
-                isPrivacyLocked: false
-            )
-        }
         flushDeferredActionsIfUnlocked()
         Task { @MainActor in
             _ = await store.drainPendingIPCQueuesAsync(preferences: preferences)
@@ -869,7 +882,6 @@ private struct ScratchbufSceneContainer: View {
     }
 
     private func handleEnterBackground() {
-        peerSyncManager.suspendForLock()
         store.stopLinkedFilePresenter()
         #if canImport(UIKit)
         let bgBox = SceneBackgroundTaskBox(name: "scratchbuf.backgroundFlush")
@@ -884,6 +896,19 @@ private struct ScratchbufSceneContainer: View {
 
     private func flushDeferredActionsIfUnlocked() {
         guard hasBootstrapped, !shouldShowPrivacyOverlay else { return }
+        if scenePhase == .active {
+            resumePeerSyncIfNeeded()
+        }
+        if hasPendingUnlockedSyncAndDrain {
+            hasPendingUnlockedSyncAndDrain = false
+            store.activateIPCListeners(preferences: preferences)
+            store.updateLinkedFilePresenter(preferences: preferences)
+            store.syncWithLinkedFile(preferences: preferences)
+            Task { @MainActor in
+                _ = await store.drainPendingIPCQueuesAsync(preferences: preferences)
+                store.publishKeychainSnapshot(preferences: preferences, reloadWidgets: false)
+            }
+        }
         dispatchPendingQuickActionIfNeeded()
         if let url = pendingDeepLinkURL {
             pendingDeepLinkURL = nil

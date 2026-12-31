@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf-sync
 
-//! Deterministic Version Vector + content-addressed LCA `BaseStore` + symmetric
-//! line-level `diff3` merge engine for `ScratchSync` v1.
+//! Deterministic SMR-2 multi-device merge engine for `ScratchSync` v1:
+//! - Canonical 54-char Hybrid Logical Clock (`HLC`)
+//! - Strictly symmetric LCA selection over ancestor hash histories
+//! - Version Vector + content-addressed LCA `BaseStore`
+//! - EOF missing-newline normalization & fence-aware paragraph clump-record merge
+//! - Partial hunk-preserving `diff3_enhanced` + zero-loss conflict archival
 
+use core::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use super::crypto::{hex_encode, sha256};
@@ -19,7 +24,19 @@ pub const MAX_VV_KEY_BYTES: usize = 64;
 /// Maximum content-addressed base snapshots retained in `BaseStore`.
 pub const MAX_BASE_STORE_ENTRIES: usize = 32;
 
-/// Maximum DP table cells allowed for bounded line-level LCS (`<= 4M` cells).
+/// Exact byte length of a canonical Hybrid Logical Clock string (`{ms:016x}-{cnt:04x}-{peer_id}`).
+pub const HLC_LEN: usize = 54;
+
+/// Exact hex length of a canonical peer ID embedded in an HLC string.
+pub const HLC_PEER_ID_LEN: usize = 32;
+
+/// Maximum ancestor SHA-256 hashes accepted in a JSON ancestor array for LCA selection.
+pub const MAX_ANCESTOR_HASHES: usize = 16;
+
+/// Exact lowercase hex length of a SHA-256 state hash.
+pub const SHA256_HEX_LEN: usize = 64;
+
+/// Maximum DP table cells allowed for bounded line/block LCS (`<= 4M` cells).
 const MAX_LCS_CELLS: usize = 4_000_000;
 
 /// Packed binary magic for C FFI merge results (`"SMR1"`).
@@ -27,6 +44,173 @@ pub const MERGE_RESULT_MAGIC: [u8; 4] = *b"SMR1";
 
 /// Fixed header length of `SMR1` binary merge result.
 pub const MERGE_RESULT_HEADER_LEN: usize = 24;
+
+/// Return `true` iff every byte is lowercase ASCII hexadecimal (`0-9`, `a-f`).
+fn is_lower_hex(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validate an HLC string: accepts empty `""` (legacy v1 peers) or the canonical
+/// 54-char ASCII format `"{ms:016x}-{cnt:04x}-{peer_id}"` (32 lowercase hex peer ID).
+pub fn hlc_is_valid(hlc: &str) -> bool {
+    if hlc.is_empty() {
+        return true;
+    }
+    let bytes = hlc.as_bytes();
+    if bytes.len() != HLC_LEN {
+        return false;
+    }
+    bytes[16] == b'-'
+        && bytes[21] == b'-'
+        && is_lower_hex(&bytes[0..16])
+        && is_lower_hex(&bytes[17..21])
+        && is_lower_hex(&bytes[22..54])
+}
+
+/// Parse `(ms, cnt)` from a canonical 54-char HLC string, or `None` if empty/invalid.
+fn parse_hlc_ms_cnt(hlc: &str) -> Option<(u64, u16)> {
+    if hlc.len() != HLC_LEN || !hlc_is_valid(hlc) {
+        return None;
+    }
+    let ms = u64::from_str_radix(&hlc[0..16], 16).ok()?;
+    let cnt = u16::from_str_radix(&hlc[17..21], 16).ok()?;
+    Some((ms, cnt))
+}
+
+/// Advance a Hybrid Logical Clock monotonically for a local edit event.
+///
+/// Parses `(prev_ms, prev_cnt)` from `prev_hlc` when valid (defaulting to `(0, 0)`),
+/// picks `(now_unix_ms, 0)` if `now_unix_ms > prev_ms` or `(prev_ms, prev_cnt.saturating_add(1))`
+/// otherwise, and formats canonical 54-char ASCII `"{ms:016x}-{cnt:04x}-{peer_id}"`.
+pub fn hlc_tick(prev_hlc: &str, now_unix_ms: u64, peer_id: &str) -> Result<String, SyncError> {
+    if peer_id.len() != HLC_PEER_ID_LEN || !is_lower_hex(peer_id.as_bytes()) {
+        return Err(SyncError::InvalidArgument);
+    }
+    let (prev_ms, prev_cnt) = parse_hlc_ms_cnt(prev_hlc).unwrap_or((0, 0));
+    let (next_ms, next_cnt) = if now_unix_ms > prev_ms {
+        (now_unix_ms, 0u16)
+    } else {
+        (prev_ms, prev_cnt.saturating_add(1))
+    };
+    Ok(format!("{next_ms:016x}-{next_cnt:04x}-{peer_id}"))
+}
+
+/// Associative, commutative, idempotent HLC join (`a.max(b)`).
+pub fn hlc_merge<'a>(a: &'a str, b: &'a str) -> &'a str {
+    a.max(b)
+}
+
+/// Strictly symmetric LCA selection over two ordered ancestor hash lists:
+/// returns `argmin_{h in local_ancestors ∩ remote_ancestors} (idx_local + idx_remote, h)`.
+pub fn select_symmetric_lca(
+    local_ancestors: &[String],
+    remote_ancestors: &[String],
+) -> Option<String> {
+    let local_bound = local_ancestors.len().min(MAX_VV_ENTRIES);
+    let remote_bound = remote_ancestors.len().min(MAX_VV_ENTRIES);
+    let mut best: Option<(usize, &str)> = None;
+
+    for (idx_l, h_l) in local_ancestors[..local_bound].iter().enumerate() {
+        for (idx_r, h_r) in remote_ancestors[..remote_bound].iter().enumerate() {
+            if h_l == h_r {
+                let candidate = (idx_l + idx_r, h_l.as_str());
+                let is_better = match best {
+                    None => true,
+                    Some(cur) => candidate < cur,
+                };
+                if is_better {
+                    best = Some(candidate);
+                }
+            }
+        }
+    }
+    best.map(|(_, h)| h.to_owned())
+}
+
+/// Parse a strict JSON array of `<= 16` canonical 64-char lowercase hex SHA-256 hashes.
+fn parse_ancestor_hash_json(input: &str) -> Result<Vec<String>, SyncError> {
+    let bytes = input.as_bytes();
+    if bytes.len() > 4096 {
+        return Err(SyncError::LimitExceeded);
+    }
+    let mut pos = 0usize;
+    let skip_ws = |p: &mut usize| {
+        while *p < bytes.len() && matches!(bytes[*p], b' ' | b'\t' | b'\r' | b'\n') {
+            *p += 1;
+        }
+    };
+    skip_ws(&mut pos);
+    if bytes.get(pos) != Some(&b'[') {
+        return Err(SyncError::InvalidArgument);
+    }
+    pos += 1;
+    skip_ws(&mut pos);
+    let mut out = Vec::new();
+    if bytes.get(pos) == Some(&b']') {
+        pos += 1;
+        skip_ws(&mut pos);
+        if pos != bytes.len() {
+            return Err(SyncError::InvalidArgument);
+        }
+        return Ok(out);
+    }
+    for _ in 0..=MAX_ANCESTOR_HASHES {
+        skip_ws(&mut pos);
+        if bytes.get(pos) != Some(&b'"') {
+            return Err(SyncError::InvalidArgument);
+        }
+        pos += 1;
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'"' {
+            if bytes[pos] == b'\\' || bytes[pos] < 0x20 {
+                return Err(SyncError::InvalidArgument);
+            }
+            pos += 1;
+            if pos - start > SHA256_HEX_LEN {
+                return Err(SyncError::InvalidArgument);
+            }
+        }
+        if bytes.get(pos) != Some(&b'"') {
+            return Err(SyncError::InvalidArgument);
+        }
+        let hash_bytes = &bytes[start..pos];
+        if hash_bytes.len() != SHA256_HEX_LEN || !is_lower_hex(hash_bytes) {
+            return Err(SyncError::InvalidArgument);
+        }
+        let hash_str = std::str::from_utf8(hash_bytes).map_err(|_| SyncError::InvalidUtf8)?;
+        if out.len() >= MAX_ANCESTOR_HASHES {
+            return Err(SyncError::LimitExceeded);
+        }
+        out.push(hash_str.to_owned());
+        pos += 1;
+        skip_ws(&mut pos);
+        match bytes.get(pos) {
+            Some(&b',') => pos += 1,
+            Some(&b']') => {
+                pos += 1;
+                skip_ws(&mut pos);
+                if pos != bytes.len() {
+                    return Err(SyncError::InvalidArgument);
+                }
+                return Ok(out);
+            }
+            _ => return Err(SyncError::InvalidArgument),
+        }
+    }
+    Err(SyncError::LimitExceeded)
+}
+
+/// Strictly symmetric LCA selection from JSON arrays of `<= 16` 64-hex SHA-256 hashes.
+pub fn select_symmetric_lca_json(
+    local_json: &str,
+    remote_json: &str,
+) -> Result<Option<String>, SyncError> {
+    let local_anc = parse_ancestor_hash_json(local_json)?;
+    let remote_anc = parse_ancestor_hash_json(remote_json)?;
+    Ok(select_symmetric_lca(&local_anc, &remote_anc))
+}
 
 /// Normalize `\r\n` and bare `\r` line endings into canonical LF (`\n`).
 pub fn normalize_line_endings(input: &str) -> String {
@@ -534,6 +718,449 @@ const fn hunks_overlap(a: &LineHunk<'_>, b: &LineHunk<'_>) -> bool {
     a.b_start < b.b_end && b.b_start < a.b_end
 }
 
+/// Return `true` when hunk `h` overlaps an existing non-empty colliding base span `[c_start, c_end)`.
+const fn hunk_overlaps_span(h: &LineHunk<'_>, c_start: usize, c_end: usize) -> bool {
+    if h.b_start == h.b_end {
+        return h.b_start > c_start && h.b_start < c_end;
+    }
+    h.b_start < c_end && c_start < h.b_end
+}
+
+/// Active code/quote fence tracked while splitting paragraph blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FenceState {
+    Markdown { ch: u8, len: usize },
+    Org(String),
+}
+
+/// Detect whether `line` opens a Markdown (`` ``` `` / `~~~`) or Org (`#+begin_*`) fence.
+fn detect_fence_open(line: &str) -> Option<FenceState> {
+    let trimmed = line.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3 && (bytes[0] == b'`' || bytes[0] == b'~') {
+        let ch = bytes[0];
+        let run_len = bytes.iter().take_while(|&&b| b == ch).count();
+        if run_len >= 3 {
+            // Per CommonMark, backtick fence info strings cannot contain backticks.
+            if ch == b'`' && bytes[run_len..].contains(&b'`') {
+                return None;
+            }
+            return Some(FenceState::Markdown { ch, len: run_len });
+        }
+    }
+    if bytes.len() > 8 && trimmed.is_char_boundary(8) && trimmed[..8].eq_ignore_ascii_case("#+begin_")
+    {
+        let rest = &trimmed[8..];
+        let kind: String = rest
+            .chars()
+            .take_while(|c| !c.is_ascii_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if !kind.is_empty() {
+            return Some(FenceState::Org(kind));
+        }
+    }
+    None
+}
+
+/// Detect whether `line` closes the currently active `fence`.
+fn is_fence_close(line: &str, fence: &FenceState) -> bool {
+    let trimmed = line.trim();
+    match fence {
+        FenceState::Markdown { ch, len } => {
+            let bytes = trimmed.as_bytes();
+            bytes.len() >= *len && bytes.iter().all(|&b| b == *ch)
+        }
+        FenceState::Org(expected_kind) => {
+            if trimmed.len() < 6 || !trimmed.is_char_boundary(6) {
+                return false;
+            }
+            if !trimmed[..6].eq_ignore_ascii_case("#+end_") {
+                return false;
+            }
+            let rest = &trimmed[6..];
+            let kind_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            rest[..kind_end].eq_ignore_ascii_case(expected_kind)
+                && rest[kind_end..].trim().is_empty()
+        }
+    }
+}
+
+/// Split normalized LF text into atomic paragraph blocks separated by blank lines,
+/// preserving blank lines inside Markdown (`` ``` `` / `~~~`) and Org (`#+begin_`/`#+end_`)
+/// fences. Each returned block is normalized to end with `\n`.
+fn split_fence_aware_blocks(text: &str) -> (bool, Vec<String>, bool) {
+    let lines = split_lines_lossless(text);
+    if lines.is_empty() {
+        return (false, Vec::new(), false);
+    }
+
+    let leading_blank = lines[0].trim().is_empty();
+
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut fence: Option<FenceState> = None;
+
+    for &line in &lines {
+        if let Some(ref active) = fence {
+            current.push_str(line);
+            if is_fence_close(line, active) {
+                fence = None;
+            }
+        } else if line.trim().is_empty() {
+            if !current.is_empty() {
+                if !current.ends_with('\n') {
+                    current.push('\n');
+                }
+                blocks.push(core::mem::take(&mut current));
+            }
+        } else {
+            current.push_str(line);
+            fence = detect_fence_open(line);
+        }
+    }
+
+    let trailing_blank =
+        fence.is_none() && lines.len() > 1 && lines[lines.len() - 1].trim().is_empty();
+
+    if !current.is_empty() {
+        if !current.ends_with('\n') {
+            current.push('\n');
+        }
+        blocks.push(current);
+    }
+
+    (leading_blank, blocks, trailing_blank)
+}
+
+/// Compute bounded LCS anchor indices `(i, j)` between two block slices.
+/// Falls back to no anchors when `s1.len() * s2.len() > MAX_LCS_CELLS`.
+fn lcs_block_anchors(s1: &[String], s2: &[String]) -> Vec<(usize, usize)> {
+    let m = s1.len();
+    let n = s2.len();
+    if m == 0 || n == 0 {
+        return Vec::new();
+    }
+    let Some(cells) = m.checked_mul(n) else {
+        return Vec::new();
+    };
+    if cells > MAX_LCS_CELLS {
+        return Vec::new();
+    }
+
+    let cols = n + 1;
+    let mut dp = vec![0u32; (m + 1) * cols];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            let val = if s1[i] == s2[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+            dp[i * cols + j] = val;
+        }
+    }
+
+    let mut anchors = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let max_steps = m + n + 1;
+    for _ in 0..max_steps {
+        if i >= m || j >= n {
+            break;
+        }
+        if s1[i] == s2[j] {
+            anchors.push((i, j));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    anchors
+}
+
+/// Merge two disjoint block slices using deterministic Clump-Record Head-Compare
+/// keyed by `K(block) = (sha256(block), block)`.
+fn merge_clump_slices<'a>(x: &'a [String], y: &'a [String], out: &mut Vec<&'a str>) {
+    let keys_x: Vec<([u8; 32], &str)> = x
+        .iter()
+        .map(|b| (sha256(b.as_bytes()), b.as_str()))
+        .collect();
+    let keys_y: Vec<([u8; 32], &str)> = y
+        .iter()
+        .map(|b| (sha256(b.as_bytes()), b.as_str()))
+        .collect();
+
+    let mut ix = 0usize;
+    let mut iy = 0usize;
+    let max_steps = x.len() + y.len();
+    for _ in 0..max_steps {
+        match (keys_x.get(ix), keys_y.get(iy)) {
+            (Some(kx), Some(ky)) => match kx.cmp(ky) {
+                Ordering::Equal => {
+                    out.push(kx.1);
+                    ix += 1;
+                    iy += 1;
+                }
+                Ordering::Less => {
+                    out.push(kx.1);
+                    ix += 1;
+                }
+                Ordering::Greater => {
+                    out.push(ky.1);
+                    iy += 1;
+                }
+            },
+            (Some(kx), None) => {
+                out.push(kx.1);
+                ix += 1;
+            }
+            (None, Some(ky)) => {
+                out.push(ky.1);
+                iy += 1;
+            }
+            (None, None) => break,
+        }
+    }
+}
+
+/// Commutative, associative, fence-aware paragraph clump-record merge for
+/// same-gap insertions or missing-LCA dual-content buffers.
+///
+/// Shared blocks (e.g. across diamond topologies `S_AC ⊕ S_BC`) are anchored via
+/// bounded LCS so they appear exactly once; disjoint blocks between anchors are
+/// interleaved by `K(block) = (sha256(block), block)` and joined with a single
+/// blank line so downstream peers parse identical block boundaries.
+pub fn merge_same_gap_blocks(a: &str, b: &str) -> String {
+    let (lead_a, blocks_a, trail_a) = split_fence_aware_blocks(a);
+    let (lead_b, blocks_b, trail_b) = split_fence_aware_blocks(b);
+    let leading_blank = lead_a || lead_b;
+    let trailing_blank = trail_a || trail_b;
+
+    if blocks_a.is_empty() && blocks_b.is_empty() {
+        return if leading_blank || trailing_blank {
+            "\n".to_owned()
+        } else {
+            String::new()
+        };
+    }
+
+    // Canonicalize input order before LCS so anchor tie-breaks are strictly symmetric.
+    let (s1, s2) = if blocks_a <= blocks_b {
+        (&blocks_a, &blocks_b)
+    } else {
+        (&blocks_b, &blocks_a)
+    };
+
+    let anchors = lcs_block_anchors(s1, s2);
+    let mut merged: Vec<&str> = Vec::with_capacity(s1.len() + s2.len());
+    let mut prev_i = 0usize;
+    let mut prev_j = 0usize;
+
+    for (ai, aj) in anchors {
+        merge_clump_slices(&s1[prev_i..ai], &s2[prev_j..aj], &mut merged);
+        merged.push(s1[ai].as_str());
+        prev_i = ai + 1;
+        prev_j = aj + 1;
+    }
+    merge_clump_slices(&s1[prev_i..], &s2[prev_j..], &mut merged);
+
+    let mut out = String::with_capacity(a.len() + b.len() + 2);
+    if leading_blank {
+        out.push('\n');
+    }
+    for (idx, blk) in merged.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(blk);
+    }
+    if trailing_blank {
+        out.push('\n');
+    }
+    out
+}
+
+/// Compute base-relative diff hunks with EOF missing-newline normalization:
+/// when `base` is non-empty without a trailing `\n` and `side` starts with `base`
+/// followed by `\n`, match `base`'s last line unchanged and emit a pure insertion
+/// hunk at `b_start = b_end = base_lines.len()`.
+fn diff_hunks_normalized<'a>(
+    base: &str,
+    base_lines: &[&'a str],
+    side: &'a str,
+) -> Option<Vec<LineHunk<'a>>> {
+    if !base.is_empty()
+        && !base.ends_with('\n')
+        && side.starts_with(base)
+        && side.as_bytes().get(base.len()) == Some(&b'\n')
+    {
+        let rest = &side[base.len()..];
+        return Some(vec![LineHunk {
+            b_start: base_lines.len(),
+            b_end: base_lines.len(),
+            replacement: split_lines_lossless(rest),
+        }]);
+    }
+    let side_lines = split_lines_lossless(side);
+    diff_hunks(base_lines, &side_lines)
+}
+
+/// Emit `base_lines[b_pos..hunk.b_start]` followed by `hunk.replacement`, returning `hunk.b_end`.
+fn emit_single_hunk(base_lines: &[&str], b_pos: usize, hunk: &LineHunk<'_>, out: &mut String) -> usize {
+    for line in &base_lines[b_pos..hunk.b_start] {
+        out.push_str(line);
+    }
+    for line in &hunk.replacement {
+        out.push_str(line);
+    }
+    hunk.b_end
+}
+
+/// Expand an overlapping collision cluster starting at `(iw, il)`, emit `win_side`'s
+/// hunks across `[c_start..c_end)`, and return `(new_b_pos, win_end, lose_end)`.
+fn emit_collision_cluster(
+    base_lines: &[&str],
+    b_pos: usize,
+    hunks_win: &[LineHunk<'_>],
+    hunks_lose: &[LineHunk<'_>],
+    iw: usize,
+    il: usize,
+    out: &mut String,
+) -> (usize, usize, usize) {
+    let mut win_end = iw + 1;
+    let mut lose_end = il + 1;
+    let mut c_start = hunks_win[iw].b_start.min(hunks_lose[il].b_start);
+    let mut c_end = hunks_win[iw].b_end.max(hunks_lose[il].b_end);
+    let cluster_limit = (hunks_win.len() - iw) + (hunks_lose.len() - il);
+
+    for _ in 0..cluster_limit {
+        let mut expanded = false;
+        while let Some(next_w) = hunks_win.get(win_end) {
+            if hunk_overlaps_span(next_w, c_start, c_end) {
+                c_start = c_start.min(next_w.b_start);
+                c_end = c_end.max(next_w.b_end);
+                win_end += 1;
+                expanded = true;
+            } else {
+                break;
+            }
+        }
+        while let Some(next_l) = hunks_lose.get(lose_end) {
+            if hunk_overlaps_span(next_l, c_start, c_end) {
+                c_start = c_start.min(next_l.b_start);
+                c_end = c_end.max(next_l.b_end);
+                lose_end += 1;
+                expanded = true;
+            } else {
+                break;
+            }
+        }
+        if !expanded {
+            break;
+        }
+    }
+
+    for line in &base_lines[b_pos..c_start] {
+        out.push_str(line);
+    }
+    let mut pos = c_start;
+    for w_hunk in &hunks_win[iw..win_end] {
+        pos = emit_single_hunk(base_lines, pos, w_hunk, out);
+    }
+    for line in &base_lines[pos..c_end] {
+        out.push_str(line);
+    }
+    (c_end, win_end, lose_end)
+}
+
+/// Enhanced SMR-2 `diff3(base, win_side, lose_side)` returning `(merged_text, had_collision)`.
+///
+/// - Disjoint hunks from both sides are applied cleanly.
+/// - Identical overlapping hunks are applied once cleanly.
+/// - Same-gap pure insertions are merged cleanly via [`merge_same_gap_blocks`].
+/// - True overlapping edit collisions take `win_side`'s hunks across the colliding
+///   cluster and set `had_collision = true` while preserving all other disjoint hunks.
+pub fn diff3_enhanced(base: &str, win_side: &str, lose_side: &str) -> Option<(String, bool)> {
+    let base_lines = split_lines_lossless(base);
+    let hunks_win = diff_hunks_normalized(base, &base_lines, win_side)?;
+    let hunks_lose = diff_hunks_normalized(base, &base_lines, lose_side)?;
+
+    let mut out = String::with_capacity(win_side.len().max(lose_side.len()));
+    let mut b_pos = 0usize;
+    let mut iw = 0usize;
+    let mut il = 0usize;
+    let mut had_collision = false;
+
+    let max_steps = hunks_win.len() + hunks_lose.len() + 1;
+    for _ in 0..max_steps {
+        match (hunks_win.get(iw), hunks_lose.get(il)) {
+            (None, None) => break,
+            (Some(hw), None) => {
+                b_pos = emit_single_hunk(&base_lines, b_pos, hw, &mut out);
+                iw += 1;
+            }
+            (None, Some(hl)) => {
+                b_pos = emit_single_hunk(&base_lines, b_pos, hl, &mut out);
+                il += 1;
+            }
+            (Some(hw), Some(hl)) => {
+                if !hunks_overlap(hw, hl) {
+                    if (hw.b_start, hw.b_end) <= (hl.b_start, hl.b_end) {
+                        b_pos = emit_single_hunk(&base_lines, b_pos, hw, &mut out);
+                        iw += 1;
+                    } else {
+                        b_pos = emit_single_hunk(&base_lines, b_pos, hl, &mut out);
+                        il += 1;
+                    }
+                } else if hw.b_start == hl.b_start
+                    && hw.b_end == hl.b_end
+                    && hw.replacement == hl.replacement
+                {
+                    b_pos = emit_single_hunk(&base_lines, b_pos, hw, &mut out);
+                    iw += 1;
+                    il += 1;
+                } else if hw.b_start == hw.b_end
+                    && hl.b_start == hl.b_end
+                    && hw.b_start == hl.b_start
+                {
+                    for line in &base_lines[b_pos..hw.b_start] {
+                        out.push_str(line);
+                    }
+                    let text_w: String = hw.replacement.iter().copied().collect();
+                    let text_l: String = hl.replacement.iter().copied().collect();
+                    out.push_str(&merge_same_gap_blocks(&text_w, &text_l));
+                    b_pos = hw.b_end;
+                    iw += 1;
+                    il += 1;
+                } else {
+                    had_collision = true;
+                    let (next_b, next_w, next_l) = emit_collision_cluster(
+                        &base_lines,
+                        b_pos,
+                        &hunks_win,
+                        &hunks_lose,
+                        iw,
+                        il,
+                        &mut out,
+                    );
+                    b_pos = next_b;
+                    iw = next_w;
+                    il = next_l;
+                }
+            }
+        }
+    }
+
+    for line in &base_lines[b_pos..] {
+        out.push_str(line);
+    }
+    Some((out, had_collision))
+}
+
 /// Symmetric deterministic line-level `diff3(base, side_a, side_b)`.
 /// Returns `Some(merged)` on clean disjoint (or identical) edits, or `None` on collision.
 pub fn diff3_lines(base: &str, side_a: &str, side_b: &str) -> Option<String> {
@@ -620,42 +1247,115 @@ pub fn diff3_lines(base: &str, side_a: &str, side_b: &str) -> Option<String> {
     Some(out)
 }
 
-/// Deterministically merge local and remote scratch buffers using Version Vectors,
-/// canonical `(peer_id, state_id)` ordering, optional LCA `diff3`, and zero-loss
-/// conflict archival keyed by `(vv.sum(), state_id)`.
-pub fn merge_buffers(
-    local_peer_id: &str,
+/// Handle concurrent missing-LCA merges (SMR-2 Cases 4a & 4b):
+/// blank fast-forward or fence-aware dual-content clump-record union.
+fn merge_without_base(
+    local_norm: String,
+    remote_norm: String,
+    local_state_id: &str,
+    remote_state_id: &str,
+    local_wins: bool,
+    merged_vv: VersionVector,
+) -> MergeOutcome {
+    let local_blank = local_norm.trim().is_empty();
+    let remote_blank = remote_norm.trim().is_empty();
+    if local_blank && !remote_blank {
+        return MergeOutcome::Clean {
+            merged_text: remote_norm,
+            merged_vv,
+            changed: true,
+        };
+    }
+    if remote_blank && !local_blank {
+        return MergeOutcome::Clean {
+            merged_text: local_norm,
+            merged_vv,
+            changed: false,
+        };
+    }
+    if local_blank && remote_blank {
+        let winner = if local_norm <= remote_norm {
+            local_norm.clone()
+        } else {
+            remote_norm.clone()
+        };
+        let changed = winner != local_norm;
+        return MergeOutcome::Clean {
+            merged_text: winner,
+            merged_vv,
+            changed,
+        };
+    }
+
+    let merged_text = merge_same_gap_blocks(&local_norm, &remote_norm);
+    if merged_text.len() <= MAX_BUFFER_BYTES {
+        let changed = merged_text != local_norm;
+        return MergeOutcome::Clean {
+            merged_text,
+            merged_vv,
+            changed,
+        };
+    }
+    let (winner_text, archived_loser_text, loser_id) = if local_wins {
+        (local_norm, remote_norm, remote_state_id)
+    } else {
+        (remote_norm, local_norm, local_state_id)
+    };
+    MergeOutcome::Conflict {
+        winner_text,
+        archived_loser_text,
+        loser_hash16: loser_id[..16].to_owned(),
+        merged_vv,
+    }
+}
+
+/// Build a deterministic `MergeOutcome::Conflict` archiving the full loser text.
+fn build_conflict(
+    winner_text: String,
+    archived_loser_text: String,
+    loser_state_id: &str,
+    merged_vv: VersionVector,
+) -> MergeOutcome {
+    MergeOutcome::Conflict {
+        winner_text,
+        archived_loser_text,
+        loser_hash16: loser_state_id[..16].to_owned(),
+        merged_vv,
+    }
+}
+
+/// SMR-2 deterministic multi-device merge using Version Vectors, canonical HLCs,
+/// EOF missing-newline normalization, fence-aware paragraph clump-record merge,
+/// partial hunk-preserving `diff3_enhanced`, and zero-loss conflict archival.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_buffers_v2(
+    _local_peer_id: &str,
     local_text: &str,
     local_vv: &VersionVector,
-    remote_peer_id: &str,
+    local_hlc: &str,
+    _remote_peer_id: &str,
     remote_text: &str,
     remote_vv: &VersionVector,
+    remote_hlc: &str,
     base_text: Option<&str>,
 ) -> Result<MergeOutcome, SyncError> {
-    if local_text.len() > MAX_BUFFER_BYTES || remote_text.len() > MAX_BUFFER_BYTES {
-        return Err(SyncError::LimitExceeded);
-    }
-    if let Some(base) = base_text
-        && base.len() > MAX_BUFFER_BYTES
+    if local_text.len() > MAX_BUFFER_BYTES
+        || remote_text.len() > MAX_BUFFER_BYTES
+        || base_text.is_some_and(|b| b.len() > MAX_BUFFER_BYTES)
     {
         return Err(SyncError::LimitExceeded);
+    }
+    if !hlc_is_valid(local_hlc) || !hlc_is_valid(remote_hlc) {
+        return Err(SyncError::InvalidArgument);
     }
 
     let local_norm = normalize_line_endings(local_text);
     let remote_norm = normalize_line_endings(remote_text);
     let merged_vv = local_vv.merge_max(remote_vv)?;
 
-    if local_norm == remote_norm {
-        return Ok(MergeOutcome::Clean {
-            merged_text: local_norm,
-            merged_vv,
-            changed: false,
-        });
-    }
-
     let local_dom = local_vv.dominates(remote_vv);
     let remote_dom = remote_vv.dominates(local_vv);
-    if local_dom && !remote_dom {
+    if local_norm == remote_norm || (local_dom && !remote_dom) {
         return Ok(MergeOutcome::Clean {
             merged_text: local_norm,
             merged_vv,
@@ -670,24 +1370,55 @@ pub fn merge_buffers(
         });
     }
 
-    // Concurrent (or equal-VV divergent) states: sort inputs strictly by (peer_id, state_id)
-    // so diff3 is 100% symmetric regardless of which node initiated the sync.
     let local_state_id = compute_state_id(&local_norm);
     let remote_state_id = compute_state_id(&remote_norm);
 
-    let (side_a, side_b) = if (local_peer_id, local_state_id.as_str())
-        <= (remote_peer_id, remote_state_id.as_str())
-    {
-        (local_norm.as_str(), remote_norm.as_str())
-    } else {
-        (remote_norm.as_str(), local_norm.as_str())
+    // Equal-VV divergent safety net: strict total order `(hlc, state_id)` prevents sync loops.
+    if local_dom && remote_dom {
+        let local_wins =
+            (local_hlc, local_state_id.as_str()) >= (remote_hlc, remote_state_id.as_str());
+        return Ok(if local_wins {
+            build_conflict(local_norm, remote_norm, &remote_state_id, merged_vv)
+        } else {
+            build_conflict(remote_norm, local_norm, &local_state_id, merged_vv)
+        });
+    }
+
+    let use_legacy_vv = local_hlc.is_empty() && remote_hlc.is_empty();
+    let local_rank = (
+        local_hlc,
+        if use_legacy_vv { local_vv.sum() } else { 0 },
+        local_state_id.as_str(),
+    );
+    let remote_rank = (
+        remote_hlc,
+        if use_legacy_vv { remote_vv.sum() } else { 0 },
+        remote_state_id.as_str(),
+    );
+    let local_wins = local_rank >= remote_rank;
+
+    let Some(base_raw) = base_text else {
+        return Ok(merge_without_base(
+            local_norm,
+            remote_norm,
+            &local_state_id,
+            &remote_state_id,
+            local_wins,
+            merged_vv,
+        ));
     };
 
-    if let Some(base_raw) = base_text {
-        let base_norm = normalize_line_endings(base_raw);
-        if let Some(merged_text) = diff3_lines(&base_norm, side_a, side_b)
-            && merged_text.len() <= MAX_BUFFER_BYTES
-        {
+    let base_norm = normalize_line_endings(base_raw);
+    let (win_text, lose_text, loser_id) = if local_wins {
+        (&local_norm, &remote_norm, &remote_state_id)
+    } else {
+        (&remote_norm, &local_norm, &local_state_id)
+    };
+
+    if let Some((merged_text, had_collision)) = diff3_enhanced(&base_norm, win_text, lose_text)
+        && merged_text.len() <= MAX_BUFFER_BYTES
+    {
+        if !had_collision {
             let changed = merged_text != local_norm;
             return Ok(MergeOutcome::Clean {
                 merged_text,
@@ -695,24 +1426,34 @@ pub fn merge_buffers(
                 changed,
             });
         }
+        return Ok(build_conflict(merged_text, lose_text.clone(), loser_id, merged_vv));
     }
 
-    // True collision or missing LCA: deterministic winner by (vv.sum(), state_id), zero wall-clock!
-    let local_rank = (local_vv.sum(), local_state_id.as_str());
-    let remote_rank = (remote_vv.sum(), remote_state_id.as_str());
-    let (winner_text, archived_loser_text, loser_id) = if local_rank >= remote_rank {
-        (local_norm, remote_norm, remote_state_id)
-    } else {
-        (remote_norm, local_norm, local_state_id)
-    };
-    let loser_hash16 = loser_id[..16].to_owned();
+    Ok(build_conflict(win_text.clone(), lose_text.clone(), loser_id, merged_vv))
+}
 
-    Ok(MergeOutcome::Conflict {
-        winner_text,
-        archived_loser_text,
-        loser_hash16,
-        merged_vv,
-    })
+/// Deterministically merge local and remote scratch buffers (SMR-1 compatible wrapper
+/// delegating to [`merge_buffers_v2`] with empty legacy HLCs).
+pub fn merge_buffers(
+    local_peer_id: &str,
+    local_text: &str,
+    local_vv: &VersionVector,
+    remote_peer_id: &str,
+    remote_text: &str,
+    remote_vv: &VersionVector,
+    base_text: Option<&str>,
+) -> Result<MergeOutcome, SyncError> {
+    merge_buffers_v2(
+        local_peer_id,
+        local_text,
+        local_vv,
+        "",
+        remote_peer_id,
+        remote_text,
+        remote_vv,
+        "",
+        base_text,
+    )
 }
 
 /// Encode `MergeOutcome` into the compact big-endian binary `SMR1` format for C17 & Swift 6 FFI.

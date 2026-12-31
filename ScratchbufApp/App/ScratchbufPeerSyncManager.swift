@@ -30,7 +30,7 @@ public enum PeerSyncStatus: Equatable, Sendable {
         case .listening: "Listening"
         case .syncing: "Syncing…"
         case .synced: "Synced"
-        case .conflict: "Conflict"
+        case .conflict: "Saved Copy"
         case .error: "Error"
         }
     }
@@ -41,9 +41,42 @@ public enum PeerSyncStatus: Equatable, Sendable {
         case .listening: "antenna.radiowaves.left.and.right"
         case .syncing: "arrow.triangle.2.circlepath"
         case .synced: "checkmark.circle.fill"
-        case .conflict: "exclamationmark.triangle.fill"
+        case .conflict: "doc.on.doc.fill"
         case .error: "xmark.octagon.fill"
         }
+    }
+}
+
+public struct NearbyPairablePeer: Identifiable, Hashable, Sendable {
+    public let peerID: String
+    public let name: String
+    public let readyToPair: Bool
+
+    public var id: String { peerID }
+
+    public init(peerID: String, name: String, readyToPair: Bool) {
+        self.peerID = peerID
+        self.name = name
+        self.readyToPair = readyToPair
+    }
+}
+
+public enum PairingProgressStep: Equatable, Sendable {
+    case idle
+    case connecting
+    case securing
+    case syncing
+    case succeeded(peerName: String, peerID: String)
+    case failed(message: String)
+}
+
+public struct RecentlyPairedBanner: Equatable, Sendable {
+    public let peerID: String
+    public let peerName: String
+
+    public init(peerID: String, peerName: String) {
+        self.peerID = peerID
+        self.peerName = peerName
     }
 }
 
@@ -161,9 +194,8 @@ private final class PeerSyncKeychainVault: Sendable {
         guard useInMemoryVault else { return }
         memoryStore.withLock { store in
             for key in Array(store.keys) {
-                if var val = store[key] {
+                if var val = store.removeValue(forKey: key) {
                     ScratchbufSyncBridge.zeroize(&val)
-                    store[key] = nil
                 }
             }
         }
@@ -230,6 +262,11 @@ private struct BaseStoreIndexDocument: Codable, Sendable {
     var order: [String]
 }
 
+private struct SyncStateFileDocument: Codable, Sendable {
+    var vv: [String: UInt64]
+    var hlc: String
+}
+
 private struct PeerSyncLocalStorage: Sendable {
     private static let maxBaseStoreEntries = 32
 
@@ -237,6 +274,7 @@ private struct PeerSyncLocalStorage: Sendable {
     private let baseStoreDir: URL
     private let peersURL: URL
     private let vvURL: URL
+    private let syncStateURL: URL
     private let peerBasesURL: URL
     private let baseIndexURL: URL
 
@@ -253,6 +291,7 @@ private struct PeerSyncLocalStorage: Sendable {
         self.baseStoreDir = self.baseDirectory.appendingPathComponent("base_store", isDirectory: true)
         self.peersURL = self.baseDirectory.appendingPathComponent("peers.json")
         self.vvURL = self.baseDirectory.appendingPathComponent("sync_vv.json")
+        self.syncStateURL = self.baseDirectory.appendingPathComponent("sync_state.json")
         self.peerBasesURL = self.baseDirectory.appendingPathComponent("peer_bases.json")
         self.baseIndexURL = self.baseStoreDir.appendingPathComponent("index.json")
 
@@ -286,6 +325,28 @@ private struct PeerSyncLocalStorage: Sendable {
         let filtered = vv.filter { $0.value > 0 }
         guard let data = try? ScratchbufCodec.makeSortedEncoder().encode(filtered) else { return }
         writeAtomic(data, to: vvURL)
+    }
+
+    func loadSyncState() -> (vv: [String: UInt64], hlc: String) {
+        if let data = try? Data(contentsOf: syncStateURL),
+           let decoded = try? JSONDecoder().decode(SyncStateFileDocument.self, from: data) {
+            return (
+                decoded.vv.filter { $0.value > 0 },
+                ScratchbufPeerSyncManager.sanitizedHLC(decoded.hlc)
+            )
+        }
+        return (loadVersionVector(), "")
+    }
+
+    func saveSyncState(vv: [String: UInt64], hlc: String) {
+        let filtered = vv.filter { $0.value > 0 }
+        let doc = SyncStateFileDocument(vv: filtered, hlc: hlc)
+        if let stateData = try? ScratchbufCodec.makeSortedEncoder().encode(doc) {
+            writeAtomic(stateData, to: syncStateURL)
+        }
+        if let vvData = try? ScratchbufCodec.makeSortedEncoder().encode(filtered) {
+            writeAtomic(vvData, to: vvURL)
+        }
     }
 
     func encodeVersionVectorJSON(_ vv: [String: UInt64]) -> String {
@@ -362,7 +423,28 @@ private struct PeerSyncLocalStorage: Sendable {
     }
 
     func recentAncestors(limit: Int = 16) -> [String] {
-        Array(loadBaseIndex().order.reversed().prefix(limit))
+        Array(loadBaseIndex().order.reversed().filter { hasBaseBlob(sha256: $0) }.prefix(limit))
+    }
+
+    func hasBaseBlob(sha256: String) -> Bool {
+        guard Self.isValidSHA256Hex(sha256) else { return false }
+        let url = baseStoreDir.appendingPathComponent("\(sha256).txt")
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func recentAncestorsIncluding(pinnedHash: String?, limit: Int = 16) -> [String] {
+        var result = recentAncestors(limit: limit)
+        if let pinnedHash,
+           Self.isValidSHA256Hex(pinnedHash),
+           hasBaseBlob(sha256: pinnedHash),
+           !result.contains(pinnedHash) {
+            if result.count >= limit && !result.isEmpty {
+                result[result.count - 1] = pinnedHash
+            } else {
+                result.append(pinnedHash)
+            }
+        }
+        return Array(result.prefix(limit))
     }
 
     func findLCA(remoteAncestors: [String], fallbackHash: String?) -> String? {
@@ -397,6 +479,7 @@ private struct PeerSyncLocalStorage: Sendable {
         #else
         try? data.write(to: url, options: [.atomic])
         #endif
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     private static func isValidSHA256Hex(_ s: String) -> Bool {
@@ -433,16 +516,16 @@ private extension FramedByteChannel {
         try await writeAll(packet)
     }
 
-    func readOuterFrame(isHandshake: Bool) async throws -> Data {
-        let timeoutSeconds: Double = isHandshake ? 5.0 : 15.0
-        let prefix = try await readExact(2, timeoutSeconds: timeoutSeconds)
+    func readOuterFrame(isHandshake: Bool, timeoutSeconds: Double? = nil) async throws -> Data {
+        let resolvedTimeout: Double = timeoutSeconds ?? (isHandshake ? 5.0 : 15.0)
+        let prefix = try await readExact(2, timeoutSeconds: resolvedTimeout)
         let len = (Int(prefix[0]) << 8) | Int(prefix[1])
         let minLen = isHandshake ? 1 : ScratchSyncConstants.minTransportBytes
         let maxLen = isHandshake ? ScratchSyncConstants.maxHandshakeBytes : ScratchSyncConstants.maxTransportBytes
         guard len >= minLen, len <= maxLen else {
             throw ScratchSyncError.wireFormat
         }
-        return try await readExact(len, timeoutSeconds: timeoutSeconds)
+        return try await readExact(len, timeoutSeconds: resolvedTimeout)
     }
 }
 
@@ -464,9 +547,42 @@ private enum TransportChannelError: LocalizedError, Sendable {
 
 // MARK: - TCP Framed Channel (`Network.framework` `NWConnection`)
 
-private struct ReadTimeoutState: Sendable {
+private struct TimedContinuationState: Sendable {
     var resumed: Bool = false
     var timeoutTask: Task<Void, Never>?
+}
+
+private final class CancellationRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled: Bool = false
+    private var handler: (@Sendable () -> Void)?
+
+    func setHandler(_ newHandler: @escaping @Sendable () -> Void) {
+        lock.lock()
+        let alreadyCancelled = cancelled
+        if !alreadyCancelled {
+            handler = newHandler
+        }
+        lock.unlock()
+        if alreadyCancelled {
+            newHandler()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let pending = handler
+        handler = nil
+        lock.unlock()
+        pending?()
+    }
+
+    func clear() {
+        lock.lock()
+        handler = nil
+        lock.unlock()
+    }
 }
 
 private final class TCPFramedChannel: FramedByteChannel, @unchecked Sendable {
@@ -500,49 +616,87 @@ private final class TCPFramedChannel: FramedByteChannel, @unchecked Sendable {
         }
     }
 
+    private static func isNonTransientWaitingError(_ error: NWError) -> Bool {
+        if case .posix(let code) = error {
+            switch code {
+            case .ECONNREFUSED, .EHOSTUNREACH, .ENETUNREACH, .EHOSTDOWN, .ECONNRESET, .EACCES, .EPERM:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
     func startAndWaitReady(timeoutSeconds: Double = 8.0) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let resumed = OSAllocatedUnfairLock<Bool>(initialState: false)
-            let resumeOnce: @Sendable (Result<Void, Error>) -> Void = { result in
-                let shouldResume = resumed.withLock { already -> Bool in
-                    if already { return false }
-                    already = true
-                    return true
+        if closedFlag.withLock({ $0 }) {
+            throw TransportChannelError.closed
+        }
+        let channel = self
+        let relay = CancellationRelay()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let state = OSAllocatedUnfairLock<TimedContinuationState>(initialState: TimedContinuationState())
+                let finishOnce: @Sendable (Result<Void, Error>) -> Void = { result in
+                    let (won, taskToCancel) = state.withLock { s -> (Bool, Task<Void, Never>?) in
+                        if s.resumed { return (false, nil) }
+                        s.resumed = true
+                        let task = s.timeoutTask
+                        s.timeoutTask = nil
+                        return (true, task)
+                    }
+                    taskToCancel?.cancel()
+                    relay.clear()
+                    guard won else { return }
+                    switch result {
+                    case .success:
+                        continuation.resume()
+                    case .failure(let err):
+                        continuation.resume(throwing: err)
+                    }
                 }
-                guard shouldResume else { return }
-                switch result {
-                case .success:
-                    continuation.resume()
-                case .failure(let err):
-                    continuation.resume(throwing: err)
-                }
-            }
 
-            self.connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    resumeOnce(.success(()))
-                case .failed(let error):
-                    resumeOnce(.failure(TransportChannelError.connectionFailed(error.localizedDescription)))
-                case .cancelled:
-                    resumeOnce(.failure(TransportChannelError.closed))
-                default:
-                    break
+                let timeoutTask = Task {
+                    try? await Task.sleep(for: .seconds(timeoutSeconds))
+                    guard !Task.isCancelled else { return }
+                    channel.close()
+                    finishOnce(.failure(TransportChannelError.timedOut))
                 }
-            }
-            self.connection.start(queue: self.queue)
+                let alreadyFinished = state.withLock { s -> Bool in
+                    if s.resumed { return true }
+                    s.timeoutTask = timeoutTask
+                    return false
+                }
+                if alreadyFinished {
+                    timeoutTask.cancel()
+                }
 
-            self.queue.asyncAfter(deadline: .now() + timeoutSeconds) {
-                let didTimeout = resumed.withLock { already -> Bool in
-                    if already { return false }
-                    already = true
-                    return true
+                relay.setHandler {
+                    channel.close()
+                    finishOnce(.failure(CancellationError()))
                 }
-                if didTimeout {
-                    self.connection.cancel()
-                    continuation.resume(throwing: TransportChannelError.timedOut)
+
+                channel.connection.stateUpdateHandler = { connState in
+                    switch connState {
+                    case .ready:
+                        finishOnce(.success(()))
+                    case .waiting(let error):
+                        if Self.isNonTransientWaitingError(error) {
+                            channel.close()
+                            finishOnce(.failure(TransportChannelError.connectionFailed(error.localizedDescription)))
+                        }
+                    case .failed(let error):
+                        finishOnce(.failure(TransportChannelError.connectionFailed(error.localizedDescription)))
+                    case .cancelled:
+                        finishOnce(.failure(TransportChannelError.closed))
+                    default:
+                        break
+                    }
                 }
+                channel.connection.start(queue: channel.queue)
             }
+        } onCancel: {
+            relay.cancel()
         }
     }
 
@@ -552,11 +706,10 @@ private final class TCPFramedChannel: FramedByteChannel, @unchecked Sendable {
             throw TransportChannelError.closed
         }
         let channel = self
+        let relay = CancellationRelay()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
-                let state = OSAllocatedUnfairLock<ReadTimeoutState>(
-                    initialState: ReadTimeoutState()
-                )
+                let state = OSAllocatedUnfairLock<TimedContinuationState>(initialState: TimedContinuationState())
                 let finishOnce: @Sendable (Result<Data, Error>) -> Void = { result in
                     let (won, taskToCancel) = state.withLock { s -> (Bool, Task<Void, Never>?) in
                         if s.resumed { return (false, nil) }
@@ -566,6 +719,7 @@ private final class TCPFramedChannel: FramedByteChannel, @unchecked Sendable {
                         return (true, task)
                     }
                     taskToCancel?.cancel()
+                    relay.clear()
                     guard won else { return }
                     switch result {
                     case .success(let data):
@@ -578,25 +732,21 @@ private final class TCPFramedChannel: FramedByteChannel, @unchecked Sendable {
                 let timeoutTask = Task {
                     try? await Task.sleep(for: .seconds(timeoutSeconds))
                     guard !Task.isCancelled else { return }
-                    let shouldTimeout = state.withLock { s -> Bool in
-                        if s.resumed { return false }
-                        s.resumed = true
-                        s.timeoutTask = nil
-                        return true
-                    }
-                    if shouldTimeout {
-                        channel.close()
-                        continuation.resume(throwing: TransportChannelError.timedOut)
-                    }
+                    channel.close()
+                    finishOnce(.failure(TransportChannelError.timedOut))
                 }
-
-                let alreadyResumed = state.withLock { s -> Bool in
+                let alreadyFinished = state.withLock { s -> Bool in
                     if s.resumed { return true }
                     s.timeoutTask = timeoutTask
                     return false
                 }
-                if alreadyResumed {
+                if alreadyFinished {
                     timeoutTask.cancel()
+                }
+
+                relay.setHandler {
+                    channel.close()
+                    finishOnce(.failure(CancellationError()))
                 }
 
                 channel.connection.receive(minimumIncompleteLength: count, maximumLength: count) { data, _, isComplete, error in
@@ -612,29 +762,70 @@ private final class TCPFramedChannel: FramedByteChannel, @unchecked Sendable {
                 }
             }
         } onCancel: {
-            channel.close()
+            relay.cancel()
         }
     }
 
     func writeAll(_ data: Data) async throws {
+        guard !data.isEmpty else { return }
         if closedFlag.withLock({ $0 }) {
             throw TransportChannelError.closed
         }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let resumed = OSAllocatedUnfairLock<Bool>(initialState: false)
-            self.connection.send(content: data, completion: .contentProcessed { error in
-                let shouldResume = resumed.withLock { already -> Bool in
-                    if already { return false }
-                    already = true
-                    return true
+        let channel = self
+        let relay = CancellationRelay()
+        let timeoutSeconds = 15.0
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let state = OSAllocatedUnfairLock<TimedContinuationState>(initialState: TimedContinuationState())
+                let finishOnce: @Sendable (Result<Void, Error>) -> Void = { result in
+                    let (won, taskToCancel) = state.withLock { s -> (Bool, Task<Void, Never>?) in
+                        if s.resumed { return (false, nil) }
+                        s.resumed = true
+                        let task = s.timeoutTask
+                        s.timeoutTask = nil
+                        return (true, task)
+                    }
+                    taskToCancel?.cancel()
+                    relay.clear()
+                    guard won else { return }
+                    switch result {
+                    case .success:
+                        continuation.resume()
+                    case .failure(let err):
+                        continuation.resume(throwing: err)
+                    }
                 }
-                guard shouldResume else { return }
-                if let error {
-                    continuation.resume(throwing: TransportChannelError.connectionFailed(error.localizedDescription))
-                } else {
-                    continuation.resume()
+
+                let timeoutTask = Task {
+                    try? await Task.sleep(for: .seconds(timeoutSeconds))
+                    guard !Task.isCancelled else { return }
+                    channel.close()
+                    finishOnce(.failure(TransportChannelError.timedOut))
                 }
-            })
+                let alreadyFinished = state.withLock { s -> Bool in
+                    if s.resumed { return true }
+                    s.timeoutTask = timeoutTask
+                    return false
+                }
+                if alreadyFinished {
+                    timeoutTask.cancel()
+                }
+
+                relay.setHandler {
+                    channel.close()
+                    finishOnce(.failure(CancellationError()))
+                }
+
+                channel.connection.send(content: data, completion: .contentProcessed { error in
+                    if let error {
+                        finishOnce(.failure(TransportChannelError.connectionFailed(error.localizedDescription)))
+                    } else {
+                        finishOnce(.success(()))
+                    }
+                })
+            }
+        } onCancel: {
+            relay.cancel()
         }
     }
 
@@ -651,136 +842,458 @@ private final class TCPFramedChannel: FramedByteChannel, @unchecked Sendable {
     }
 }
 
-// MARK: - BLE L2CAP Stream Framed Channel (`InputStream` / `OutputStream`)
+// MARK: - BLE L2CAP Stream Framed Channel (`StreamDelegate`-Driven, Monotonic Deadlines)
 
-private struct L2CAPStreamPairBox: @unchecked Sendable {
-    let input: InputStream
-    let output: OutputStream
-}
+private final class L2CAPStreamFramedChannel: NSObject, StreamDelegate, FramedByteChannel, @unchecked Sendable {
+    private static let maxPumpIterations = 256
+    private static let readChunkSize = 4096
 
-private final class L2CAPStreamFramedChannel: FramedByteChannel, @unchecked Sendable {
-    private let streams: L2CAPStreamPairBox
-    private let ioQueue: DispatchQueue
-    private let closedFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private struct PendingRead {
+        let targetCount: Int
+        var collected: Data
+        let deadlineUptime: TimeInterval
+        let continuation: CheckedContinuation<Data, Error>
+    }
 
-    init(inputStream: InputStream, outputStream: OutputStream) {
-        self.streams = L2CAPStreamPairBox(input: inputStream, output: outputStream)
-        self.ioQueue = DispatchQueue(label: "com.theesfeld.scratchbuf.ble.l2cap.io.\(UUID().uuidString)")
-        self.streams.input.open()
-        self.streams.output.open()
+    private struct PendingWrite {
+        let data: Data
+        var offset: Int
+        let deadlineUptime: TimeInterval
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private let inputStream: InputStream
+    private let outputStream: OutputStream
+    private let onCloseCallback: (@Sendable () -> Void)?
+    private let lock = NSLock()
+    private var closed: Bool = false
+    private var runLoop: CFRunLoop?
+    private var pendingRead: PendingRead?
+    private var pendingWrite: PendingWrite?
+    private var readTimer: Timer?
+    private var writeTimer: Timer?
+    private var scratchReadBuf = [UInt8](repeating: 0, count: L2CAPStreamFramedChannel.readChunkSize)
+
+    init(
+        inputStream: InputStream,
+        outputStream: OutputStream,
+        onClose: (@Sendable () -> Void)? = nil
+    ) {
+        self.inputStream = inputStream
+        self.outputStream = outputStream
+        self.onCloseCallback = onClose
+        super.init()
+
+        let thread = Thread { [self] in
+            self.runLoopThreadMain()
+        }
+        thread.name = "com.theesfeld.scratchbuf.ble.l2cap"
+        thread.qualityOfService = .userInitiated
+        thread.start()
     }
 
     deinit {
         close()
     }
 
+    private func runLoopThreadMain() {
+        let currentCFRunLoop = CFRunLoopGetCurrent()
+        let currentRunLoop = RunLoop.current
+
+        lock.lock()
+        let alreadyClosed = closed
+        if !alreadyClosed {
+            runLoop = currentCFRunLoop
+        }
+        lock.unlock()
+
+        if alreadyClosed {
+            inputStream.close()
+            outputStream.close()
+            return
+        }
+
+        inputStream.delegate = self
+        outputStream.delegate = self
+        inputStream.schedule(in: currentRunLoop, forMode: .default)
+        outputStream.schedule(in: currentRunLoop, forMode: .default)
+        inputStream.open()
+        outputStream.open()
+
+        pumpReadOnRunLoop()
+        pumpWriteOnRunLoop()
+
+        while true {
+            lock.lock()
+            let shouldStop = closed
+            lock.unlock()
+            if shouldStop { break }
+            CFRunLoopRunInMode(.defaultMode, 0.25, true)
+            checkTimeoutsOnRunLoop()
+        }
+
+        invalidateTimersOnRunLoop()
+        inputStream.delegate = nil
+        outputStream.delegate = nil
+        inputStream.remove(from: currentRunLoop, forMode: .default)
+        outputStream.remove(from: currentRunLoop, forMode: .default)
+        inputStream.close()
+        outputStream.close()
+
+        lock.lock()
+        runLoop = nil
+        lock.unlock()
+    }
+
+    private func scheduleOnRunLoop(_ block: @escaping @Sendable () -> Void) {
+        lock.lock()
+        let rl = runLoop
+        lock.unlock()
+        guard let rl else { return }
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) {
+            block()
+        }
+        CFRunLoopWakeUp(rl)
+    }
+
+    func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
+        if eventCode.contains(.hasBytesAvailable) {
+            pumpReadOnRunLoop()
+        }
+        if eventCode.contains(.hasSpaceAvailable) {
+            pumpWriteOnRunLoop()
+        }
+        if eventCode.contains(.endEncountered) {
+            failAllPending(with: TransportChannelError.closed)
+        } else if eventCode.contains(.errorOccurred) {
+            let msg = aStream.streamError?.localizedDescription ?? "L2CAP stream error."
+            failAllPending(with: TransportChannelError.connectionFailed(msg))
+        }
+    }
+
+    private func invalidateTimersOnRunLoop() {
+        readTimer?.invalidate()
+        readTimer = nil
+        writeTimer?.invalidate()
+        writeTimer = nil
+    }
+
+    private func checkTimeoutsOnRunLoop() {
+        let now = ProcessInfo.processInfo.systemUptime
+        var timedOutRead: CheckedContinuation<Data, Error>?
+        var timedOutWrite: CheckedContinuation<Void, Error>?
+
+        lock.lock()
+        if let pr = pendingRead, now >= pr.deadlineUptime {
+            timedOutRead = pr.continuation
+            pendingRead = nil
+        }
+        if let pw = pendingWrite, now >= pw.deadlineUptime {
+            timedOutWrite = pw.continuation
+            pendingWrite = nil
+        }
+        lock.unlock()
+
+        if timedOutRead != nil {
+            readTimer?.invalidate()
+            readTimer = nil
+        }
+        if timedOutWrite != nil {
+            writeTimer?.invalidate()
+            writeTimer = nil
+        }
+        timedOutRead?.resume(throwing: TransportChannelError.timedOut)
+        timedOutWrite?.resume(throwing: TransportChannelError.timedOut)
+    }
+
+    private func failAllPending(with error: Error) {
+        lock.lock()
+        let pr = pendingRead
+        pendingRead = nil
+        let pw = pendingWrite
+        pendingWrite = nil
+        lock.unlock()
+
+        invalidateTimersOnRunLoop()
+        pr?.continuation.resume(throwing: error)
+        pw?.continuation.resume(throwing: error)
+    }
+
+    private func pumpReadOnRunLoop() {
+        var iterations = 0
+        while iterations < Self.maxPumpIterations {
+            iterations += 1
+            lock.lock()
+            if closed {
+                let pr = pendingRead
+                pendingRead = nil
+                lock.unlock()
+                readTimer?.invalidate()
+                readTimer = nil
+                pr?.continuation.resume(throwing: TransportChannelError.closed)
+                return
+            }
+            guard let pr = pendingRead else {
+                lock.unlock()
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now >= pr.deadlineUptime {
+                pendingRead = nil
+                lock.unlock()
+                readTimer?.invalidate()
+                readTimer = nil
+                pr.continuation.resume(throwing: TransportChannelError.timedOut)
+                return
+            }
+            let remainingBytes = pr.targetCount - pr.collected.count
+            let remainingTime = max(0.01, pr.deadlineUptime - now)
+            lock.unlock()
+
+            if readTimer == nil {
+                let timer = Timer(timeInterval: remainingTime, repeats: false) { [weak self] _ in
+                    self?.checkTimeoutsOnRunLoop()
+                }
+                RunLoop.current.add(timer, forMode: .default)
+                readTimer = timer
+            }
+
+            if remainingBytes <= 0 {
+                lock.lock()
+                let done = pendingRead
+                pendingRead = nil
+                lock.unlock()
+                readTimer?.invalidate()
+                readTimer = nil
+                if let done {
+                    done.continuation.resume(returning: done.collected)
+                }
+                return
+            }
+
+            if inputStream.hasBytesAvailable {
+                let toRead = min(remainingBytes, scratchReadBuf.count)
+                let readCount = scratchReadBuf.withUnsafeMutableBufferPointer { buf -> Int in
+                    guard let base = buf.baseAddress else { return -1 }
+                    return inputStream.read(base, maxLength: toRead)
+                }
+                if readCount > 0 {
+                    var completed: PendingRead?
+                    lock.lock()
+                    if pendingRead != nil {
+                        pendingRead?.collected.append(contentsOf: scratchReadBuf.prefix(readCount))
+                        if let current = pendingRead, current.collected.count >= current.targetCount {
+                            completed = current
+                            pendingRead = nil
+                        }
+                    }
+                    lock.unlock()
+                    if let completed {
+                        readTimer?.invalidate()
+                        readTimer = nil
+                        completed.continuation.resume(returning: completed.collected)
+                        return
+                    }
+                    continue
+                } else if readCount == 0 {
+                    failAllPending(with: TransportChannelError.closed)
+                    return
+                } else {
+                    let msg = inputStream.streamError?.localizedDescription ?? "L2CAP read failed."
+                    failAllPending(with: TransportChannelError.connectionFailed(msg))
+                    return
+                }
+            }
+
+            let status = inputStream.streamStatus
+            if status == .atEnd || status == .closed || status == .error {
+                failAllPending(with: TransportChannelError.closed)
+            }
+            return
+        }
+
+        lock.lock()
+        let shouldContinue = !closed && pendingRead != nil
+        lock.unlock()
+        if shouldContinue {
+            scheduleOnRunLoop { self.pumpReadOnRunLoop() }
+        }
+    }
+
+    private func pumpWriteOnRunLoop() {
+        var iterations = 0
+        while iterations < Self.maxPumpIterations {
+            iterations += 1
+            lock.lock()
+            if closed {
+                let pw = pendingWrite
+                pendingWrite = nil
+                lock.unlock()
+                writeTimer?.invalidate()
+                writeTimer = nil
+                pw?.continuation.resume(throwing: TransportChannelError.closed)
+                return
+            }
+            guard let pw = pendingWrite else {
+                lock.unlock()
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now >= pw.deadlineUptime {
+                pendingWrite = nil
+                lock.unlock()
+                writeTimer?.invalidate()
+                writeTimer = nil
+                pw.continuation.resume(throwing: TransportChannelError.timedOut)
+                return
+            }
+            let data = pw.data
+            let offset = pw.offset
+            let remainingTime = max(0.01, pw.deadlineUptime - now)
+            lock.unlock()
+
+            if writeTimer == nil {
+                let timer = Timer(timeInterval: remainingTime, repeats: false) { [weak self] _ in
+                    self?.checkTimeoutsOnRunLoop()
+                }
+                RunLoop.current.add(timer, forMode: .default)
+                writeTimer = timer
+            }
+
+            if offset >= data.count {
+                lock.lock()
+                let done = pendingWrite
+                pendingWrite = nil
+                lock.unlock()
+                writeTimer?.invalidate()
+                writeTimer = nil
+                done?.continuation.resume()
+                return
+            }
+
+            if outputStream.hasSpaceAvailable {
+                let remaining = data.count - offset
+                let written: Int = data.withUnsafeBytes { raw in
+                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                    return outputStream.write(base.advanced(by: offset), maxLength: remaining)
+                }
+                if written > 0 {
+                    var completed: PendingWrite?
+                    lock.lock()
+                    if pendingWrite != nil {
+                        pendingWrite?.offset += written
+                        if let current = pendingWrite, current.offset >= current.data.count {
+                            completed = current
+                            pendingWrite = nil
+                        }
+                    }
+                    lock.unlock()
+                    if let completed {
+                        writeTimer?.invalidate()
+                        writeTimer = nil
+                        completed.continuation.resume()
+                        return
+                    }
+                    continue
+                } else {
+                    let msg = outputStream.streamError?.localizedDescription ?? "L2CAP write failed."
+                    failAllPending(with: TransportChannelError.connectionFailed(msg))
+                    return
+                }
+            }
+
+            let status = outputStream.streamStatus
+            if status == .atEnd || status == .closed || status == .error {
+                failAllPending(with: TransportChannelError.closed)
+            }
+            return
+        }
+
+        lock.lock()
+        let shouldContinue = !closed && pendingWrite != nil
+        lock.unlock()
+        if shouldContinue {
+            scheduleOnRunLoop { self.pumpWriteOnRunLoop() }
+        }
+    }
+
     func readExact(_ count: Int, timeoutSeconds: Double = 15.0) async throws -> Data {
         guard count > 0 else { return Data() }
-        let pair = streams
-        let flag = closedFlag
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
-            ioQueue.async {
-                let input = pair.input
-                var collected = Data(capacity: count)
-                var scratch = [UInt8](repeating: 0, count: min(count, 4096))
-                let deadlineUptime = ProcessInfo.processInfo.systemUptime + timeoutSeconds
-                while collected.count < count {
-                    if flag.withLock({ $0 }) {
-                        continuation.resume(throwing: TransportChannelError.closed)
-                        return
-                    }
-                    if ProcessInfo.processInfo.systemUptime > deadlineUptime {
-                        continuation.resume(throwing: TransportChannelError.timedOut)
-                        return
-                    }
-                    let remaining = count - collected.count
-                    let toRead = min(remaining, scratch.count)
-                    if input.hasBytesAvailable {
-                        let readCount = scratch.withUnsafeMutableBufferPointer { buf -> Int in
-                            guard let base = buf.baseAddress else { return -1 }
-                            return input.read(base, maxLength: toRead)
-                        }
-                        if readCount > 0 {
-                            collected.append(contentsOf: scratch.prefix(readCount))
-                        } else if readCount == 0 {
-                            continuation.resume(throwing: TransportChannelError.closed)
-                            return
-                        } else {
-                            let msg = input.streamError?.localizedDescription ?? "L2CAP read failed."
-                            continuation.resume(throwing: TransportChannelError.connectionFailed(msg))
-                            return
-                        }
-                    } else {
-                        let status = input.streamStatus
-                        if status == .atEnd || status == .closed || status == .error {
-                            continuation.resume(throwing: TransportChannelError.closed)
-                            return
-                        }
-                        Thread.sleep(forTimeInterval: 0.005)
-                    }
+        let channel = self
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+                let deadline = ProcessInfo.processInfo.systemUptime + timeoutSeconds
+                channel.lock.lock()
+                if channel.closed || channel.pendingRead != nil {
+                    channel.lock.unlock()
+                    continuation.resume(throwing: TransportChannelError.closed)
+                    return
                 }
-                continuation.resume(returning: collected)
+                channel.pendingRead = PendingRead(
+                    targetCount: count,
+                    collected: Data(capacity: count),
+                    deadlineUptime: deadline,
+                    continuation: continuation
+                )
+                channel.lock.unlock()
+                channel.scheduleOnRunLoop {
+                    channel.pumpReadOnRunLoop()
+                }
             }
+        } onCancel: {
+            channel.close()
         }
     }
 
     func writeAll(_ data: Data) async throws {
         guard !data.isEmpty else { return }
-        let pair = streams
-        let flag = closedFlag
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            ioQueue.async {
-                let output = pair.output
-                let bytes = [UInt8](data)
-                var offset = 0
-                let deadline = Date().addingTimeInterval(15.0)
-                while offset < bytes.count {
-                    if flag.withLock({ $0 }) {
-                        continuation.resume(throwing: TransportChannelError.closed)
-                        return
-                    }
-                    if Date() > deadline {
-                        continuation.resume(throwing: TransportChannelError.timedOut)
-                        return
-                    }
-                    if output.hasSpaceAvailable {
-                        let written = bytes.withUnsafeBufferPointer { buf -> Int in
-                            guard let base = buf.baseAddress else { return -1 }
-                            return output.write(base.advanced(by: offset), maxLength: bytes.count - offset)
-                        }
-                        if written > 0 {
-                            offset += written
-                        } else {
-                            let msg = output.streamError?.localizedDescription ?? "L2CAP write failed."
-                            continuation.resume(throwing: TransportChannelError.connectionFailed(msg))
-                            return
-                        }
-                    } else {
-                        let status = output.streamStatus
-                        if status == .atEnd || status == .closed || status == .error {
-                            continuation.resume(throwing: TransportChannelError.closed)
-                            return
-                        }
-                        Thread.sleep(forTimeInterval: 0.005)
-                    }
+        let channel = self
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let deadline = ProcessInfo.processInfo.systemUptime + 15.0
+                channel.lock.lock()
+                if channel.closed || channel.pendingWrite != nil {
+                    channel.lock.unlock()
+                    continuation.resume(throwing: TransportChannelError.closed)
+                    return
                 }
-                continuation.resume()
+                channel.pendingWrite = PendingWrite(
+                    data: data,
+                    offset: 0,
+                    deadlineUptime: deadline,
+                    continuation: continuation
+                )
+                channel.lock.unlock()
+                channel.scheduleOnRunLoop {
+                    channel.pumpWriteOnRunLoop()
+                }
             }
+        } onCancel: {
+            channel.close()
         }
     }
 
     func close() {
-        let shouldClose = closedFlag.withLock { already -> Bool in
-            if already { return false }
-            already = true
-            return true
+        lock.lock()
+        if closed {
+            lock.unlock()
+            return
         }
-        guard shouldClose else { return }
-        let pair = streams
-        ioQueue.async {
-            pair.input.close()
-            pair.output.close()
+        closed = true
+        let rl = runLoop
+        let pr = pendingRead
+        pendingRead = nil
+        let pw = pendingWrite
+        pendingWrite = nil
+        lock.unlock()
+
+        if let rl {
+            CFRunLoopStop(rl)
+            CFRunLoopWakeUp(rl)
         }
+        pr?.continuation.resume(throwing: TransportChannelError.closed)
+        pw?.continuation.resume(throwing: TransportChannelError.closed)
+        onCloseCallback?()
     }
 }
 
@@ -795,22 +1308,39 @@ private final class LANTransportController: @unchecked Sendable {
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var activeConnections: [UUID: NWConnection] = [:]
+    private var inboundConnectionIDs: Set<UUID> = []
     private var unauthenticatedInboundIDs: Set<UUID> = []
     private var pairedPeerIDs: Set<String> = []
     private var discoveredByPeerID: [String: NWEndpoint] = [:]
 
     private let onListeningPort: @Sendable (UInt16?) -> Void
     private let onInboundConnection: @Sendable (TCPFramedChannel) -> Void
-    private let onDiscoveredPeersUpdated: @Sendable (Set<String>) -> Void
+    private let onDiscoveredPeersUpdated: @Sendable (Set<String>, [NearbyPairablePeer]) -> Void
 
     init(
         onListeningPort: @escaping @Sendable (UInt16?) -> Void,
         onInboundConnection: @escaping @Sendable (TCPFramedChannel) -> Void,
-        onDiscoveredPeersUpdated: @escaping @Sendable (Set<String>) -> Void
+        onDiscoveredPeersUpdated: @escaping @Sendable (Set<String>, [NearbyPairablePeer]) -> Void
     ) {
         self.onListeningPort = onListeningPort
         self.onInboundConnection = onInboundConnection
         self.onDiscoveredPeersUpdated = onDiscoveredPeersUpdated
+    }
+
+    private static func makeTXTRecord(
+        localPeerID: String,
+        deviceName: String,
+        readyToPair: Bool
+    ) -> NWTXTRecord {
+        var txt = NWTXTRecord()
+        txt["v"] = "1"
+        txt["id"] = localPeerID
+        let truncatedName = ScratchbufPeerSyncManager.truncateUTF8(deviceName, maxBytes: 48)
+        txt["name"] = truncatedName.isEmpty ? "scratchbuf" : truncatedName
+        if readyToPair {
+            txt["pair"] = "1"
+        }
+        return txt
     }
 
     func updatePairedPeerIDs(_ peerIDs: Set<String>) {
@@ -819,11 +1349,39 @@ private final class LANTransportController: @unchecked Sendable {
         }
     }
 
+    func updateBonjourService(
+        localPeerID: String,
+        deviceName: String,
+        enableBonjourDiscovery: Bool,
+        readyToPair: Bool = false
+    ) {
+        queue.async { [weak self] in
+            guard let self, let listener = self.listener else { return }
+            if enableBonjourDiscovery {
+                let txt = Self.makeTXTRecord(
+                    localPeerID: localPeerID,
+                    deviceName: deviceName,
+                    readyToPair: readyToPair
+                )
+                let serviceName = ScratchbufPeerSyncManager.truncateUTF8(deviceName, maxBytes: 48)
+                listener.service = NWListener.Service(
+                    name: serviceName.isEmpty ? "scratchbuf" : serviceName,
+                    type: ScratchSyncConstants.bonjourServiceType,
+                    domain: nil,
+                    txtRecord: txt
+                )
+            } else {
+                listener.service = nil
+            }
+        }
+    }
+
     func start(
         localPeerID: String,
         deviceName: String,
         enableBonjourDiscovery: Bool,
-        pairedPeerIDs: Set<String>
+        pairedPeerIDs: Set<String>,
+        readyToPair: Bool = false
     ) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -839,10 +1397,12 @@ private final class LANTransportController: @unchecked Sendable {
             do {
                 let newListener = try NWListener(using: params)
                 if enableBonjourDiscovery {
-                    var txt = NWTXTRecord()
-                    txt["v"] = "1"
-                    txt["id"] = localPeerID
-                    let serviceName = String(deviceName.prefix(48))
+                    let txt = Self.makeTXTRecord(
+                        localPeerID: localPeerID,
+                        deviceName: deviceName,
+                        readyToPair: readyToPair
+                    )
+                    let serviceName = ScratchbufPeerSyncManager.truncateUTF8(deviceName, maxBytes: 48)
                     newListener.service = NWListener.Service(
                         name: serviceName.isEmpty ? "scratchbuf" : serviceName,
                         type: ScratchSyncConstants.bonjourServiceType,
@@ -870,12 +1430,13 @@ private final class LANTransportController: @unchecked Sendable {
                     }
                     // Immediately reject excess unauthenticated/total inbound sockets before reading.
                     guard self.unauthenticatedInboundIDs.count < Self.maxUnauthenticatedInboundConnections,
-                          self.activeConnections.count < Self.maxTotalInboundConnections else {
+                          self.inboundConnectionIDs.count < Self.maxTotalInboundConnections else {
                         conn.cancel()
                         return
                     }
                     let id = UUID()
                     self.activeConnections[id] = conn
+                    self.inboundConnectionIDs.insert(id)
                     self.unauthenticatedInboundIDs.insert(id)
                     let channel = TCPFramedChannel(
                         connection: conn,
@@ -888,6 +1449,7 @@ private final class LANTransportController: @unchecked Sendable {
                         onClose: { [weak self] in
                             self?.queue.async { [weak self] in
                                 self?.unauthenticatedInboundIDs.remove(id)
+                                self?.inboundConnectionIDs.remove(id)
                                 self?.activeConnections.removeValue(forKey: id)
                             }
                         }
@@ -896,6 +1458,7 @@ private final class LANTransportController: @unchecked Sendable {
                         switch state {
                         case .failed, .cancelled:
                             self?.unauthenticatedInboundIDs.remove(id)
+                            self?.inboundConnectionIDs.remove(id)
                             self?.activeConnections.removeValue(forKey: id)
                         default:
                             break
@@ -921,8 +1484,9 @@ private final class LANTransportController: @unchecked Sendable {
                 let newBrowser = NWBrowser(for: descriptor, using: browseParams)
                 newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
                     guard let self else { return }
-                    var pairedResults: [(String, NWEndpoint)] = []
-                    var unknownResults: [(String, NWEndpoint)] = []
+                    var pairedResults: [(NearbyPairablePeer, NWEndpoint)] = []
+                    var readyResults: [(NearbyPairablePeer, NWEndpoint)] = []
+                    var otherResults: [(NearbyPairablePeer, NWEndpoint)] = []
                     for result in results {
                         guard case .bonjour(let txt) = result.metadata,
                               let version = txt["v"], version == "1",
@@ -931,31 +1495,58 @@ private final class LANTransportController: @unchecked Sendable {
                               remoteID != localPeerID else {
                             continue
                         }
-                        if self.pairedPeerIDs.contains(remoteID) {
-                            pairedResults.append((remoteID, result.endpoint))
+                        let txtName = ScratchbufPeerSyncManager.sanitizeDiscoveryName(txt["name"])
+                        let resolvedName: String
+                        if !txtName.isEmpty {
+                            resolvedName = txtName
+                        } else if case .service(let svcName, _, _, _) = result.endpoint {
+                            let sanitizedSvc = ScratchbufPeerSyncManager.sanitizeDiscoveryName(svcName)
+                            resolvedName = sanitizedSvc.isEmpty ? "Nearby Device" : sanitizedSvc
                         } else {
-                            unknownResults.append((remoteID, result.endpoint))
+                            resolvedName = "Nearby Device"
+                        }
+                        let readyToPair = (txt["pair"] == "1")
+                        let peerMeta = NearbyPairablePeer(
+                            peerID: remoteID,
+                            name: resolvedName,
+                            readyToPair: readyToPair
+                        )
+                        if self.pairedPeerIDs.contains(remoteID) {
+                            pairedResults.append((peerMeta, result.endpoint))
+                        } else if readyToPair {
+                            readyResults.append((peerMeta, result.endpoint))
+                        } else {
+                            otherResults.append((peerMeta, result.endpoint))
                         }
                     }
 
-                    // Cap at 64 entries, always retaining paired peer IDs first so unknown LAN beacons
-                    // can never evict paired peers.
+                    // Cap at 64 entries, always retaining paired peers first, then ready-to-pair peers.
                     var updated: [String: NWEndpoint] = [:]
-                    for (peerID, endpoint) in pairedResults {
-                        if updated.count < Self.maxDiscoveredPeers || updated[peerID] != nil {
-                            updated[peerID] = endpoint
+                    var metadataByID: [String: NearbyPairablePeer] = [:]
+                    for (peerMeta, endpoint) in pairedResults {
+                        if updated.count < Self.maxDiscoveredPeers || updated[peerMeta.peerID] != nil {
+                            updated[peerMeta.peerID] = endpoint
+                            metadataByID[peerMeta.peerID] = peerMeta
                         }
                     }
-                    for (peerID, endpoint) in unknownResults {
+                    for (peerMeta, endpoint) in readyResults {
+                        if updated.count >= Self.maxDiscoveredPeers && updated[peerMeta.peerID] == nil {
+                            break
+                        }
+                        updated[peerMeta.peerID] = endpoint
+                        metadataByID[peerMeta.peerID] = peerMeta
+                    }
+                    for (peerMeta, endpoint) in otherResults {
                         if updated.count >= Self.maxDiscoveredPeers {
                             break
                         }
-                        if updated[peerID] == nil {
-                            updated[peerID] = endpoint
+                        if updated[peerMeta.peerID] == nil {
+                            updated[peerMeta.peerID] = endpoint
+                            metadataByID[peerMeta.peerID] = peerMeta
                         }
                     }
                     self.discoveredByPeerID = updated
-                    self.onDiscoveredPeersUpdated(Set(updated.keys))
+                    self.onDiscoveredPeersUpdated(Set(updated.keys), Array(metadataByID.values))
                 }
                 newBrowser.start(queue: self.queue)
                 self.browser = newBrowser
@@ -979,8 +1570,25 @@ private final class LANTransportController: @unchecked Sendable {
         let params = NWParameters.tcp
         params.includePeerToPeer = true
         let conn = NWConnection(to: endpoint, using: params)
-        let channel = TCPFramedChannel(connection: conn, queue: queue)
-        try await channel.startAndWaitReady(timeoutSeconds: 6.0)
+        let connID = UUID()
+        queue.sync {
+            activeConnections[connID] = conn
+        }
+        let channel = TCPFramedChannel(
+            connection: conn,
+            queue: queue,
+            onClose: { [weak self] in
+                self?.queue.async { [weak self] in
+                    self?.activeConnections.removeValue(forKey: connID)
+                }
+            }
+        )
+        do {
+            try await channel.startAndWaitReady(timeoutSeconds: 6.0)
+        } catch {
+            channel.close()
+            throw error
+        }
 
         // Enforce strict fail-closed private-IP mDNS allowlist on the resolved remote endpoint.
         guard case .hostPort(let host, _) = conn.currentPath?.remoteEndpoint else {
@@ -1002,8 +1610,25 @@ private final class LANTransportController: @unchecked Sendable {
         }
         let host = NWEndpoint.Host(parsed.host)
         let conn = NWConnection(host: host, port: nwPort, using: .tcp)
-        let channel = TCPFramedChannel(connection: conn, queue: queue)
-        try await channel.startAndWaitReady(timeoutSeconds: 8.0)
+        let connID = UUID()
+        queue.sync {
+            activeConnections[connID] = conn
+        }
+        let channel = TCPFramedChannel(
+            connection: conn,
+            queue: queue,
+            onClose: { [weak self] in
+                self?.queue.async { [weak self] in
+                    self?.activeConnections.removeValue(forKey: connID)
+                }
+            }
+        )
+        do {
+            try await channel.startAndWaitReady(timeoutSeconds: 8.0)
+        } catch {
+            channel.close()
+            throw error
+        }
         return channel
     }
 
@@ -1022,6 +1647,7 @@ private final class LANTransportController: @unchecked Sendable {
             conn.cancel()
         }
         activeConnections.removeAll()
+        inboundConnectionIDs.removeAll()
         unauthenticatedInboundIDs.removeAll()
         discoveredByPeerID.removeAll()
         onListeningPort(nil)
@@ -1029,36 +1655,137 @@ private final class LANTransportController: @unchecked Sendable {
 
     static func parseHostPort(_ raw: String) -> (host: String, port: UInt16)? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 265 else { return nil }
+        // Reject internal whitespace, slashes, query/fragment/userinfo, or control chars.
+        let hasInvalidChar = trimmed.unicodeScalars.contains { scalar in
+            !scalar.isASCII
+                || scalar.value <= 0x20
+                || scalar.value == 0x7F
+                || scalar == "/"
+                || scalar == "\\"
+                || scalar == "?"
+                || scalar == "#"
+                || scalar == "@"
+        }
+        guard !hasInvalidChar else { return nil }
+
         if trimmed.hasPrefix("[") {
             guard let closeIdx = trimmed.firstIndex(of: "]") else { return nil }
             let host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
             let afterBracket = trimmed.index(after: closeIdx)
             guard afterBracket < trimmed.endIndex, trimmed[afterBracket] == ":" else { return nil }
             let portStr = String(trimmed[trimmed.index(after: afterBracket)...])
-            guard !host.isEmpty, let port = UInt16(portStr), port > 0 else { return nil }
+            guard isValidPortString(portStr),
+                  let port = UInt16(portStr), port > 0,
+                  isValidIPv6Literal(host) else {
+                return nil
+            }
             return (host, port)
         }
+
         guard let colonIdx = trimmed.lastIndex(of: ":") else { return nil }
         let host = String(trimmed[..<colonIdx])
         let portStr = String(trimmed[trimmed.index(after: colonIdx)...])
-        guard !host.isEmpty, !host.contains(":"), let port = UInt16(portStr), port > 0 else {
+        guard !host.isEmpty,
+              !host.contains(":"),
+              !host.contains("["),
+              !host.contains("]"),
+              isValidPortString(portStr),
+              let port = UInt16(portStr), port > 0 else {
+            return nil
+        }
+        guard isValidIPv4Literal(host) || isValidDNSHostname(host) else {
             return nil
         }
         return (host, port)
     }
 
-    private static func extractHostString(_ host: NWEndpoint.Host) -> String {
+    private static func isValidPortString(_ portStr: String) -> Bool {
+        guard !portStr.isEmpty, portStr.utf8.count <= 5 else { return false }
+        return portStr.utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
+    }
+
+    private static func isValidIPv4Literal(_ host: String) -> Bool {
+        var addr = in_addr()
+        return host.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
+    }
+
+    private static func isValidIPv6Literal(_ host: String) -> Bool {
+        guard !host.isEmpty, !host.contains("%") else { return false }
+        var addr = in6_addr()
+        return host.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
+    }
+
+    private static func isValidDNSHostname(_ host: String) -> Bool {
+        guard !host.isEmpty, host.utf8.count <= 253 else { return false }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return false }
+        var allNumericLabels = true
+        for label in labels {
+            let bytes = label.utf8
+            guard !bytes.isEmpty, bytes.count <= 63 else { return false }
+            guard bytes.first != 45, bytes.last != 45 else { return false } // no leading/trailing '-'
+            var labelAllDigits = true
+            for b in bytes {
+                let isDigit = (b >= 48 && b <= 57)
+                let isUpper = (b >= 65 && b <= 90)
+                let isLower = (b >= 97 && b <= 122)
+                let isHyphen = (b == 45)
+                guard isDigit || isUpper || isLower || isHyphen else { return false }
+                if !isDigit {
+                    labelAllDigits = false
+                }
+            }
+            if !labelAllDigits {
+                allNumericLabels = false
+            }
+        }
+        // Reject malformed dotted numeric strings like "999.999.999.999" that failed inet_pton(AF_INET).
+        if labels.count > 1 && allNumericLabels {
+            return false
+        }
+        return true
+    }
+
+    static func extractHostString(_ host: NWEndpoint.Host) -> String {
         switch host {
         case .ipv4(let addr):
-            return addr.debugDescription
+            return formatIPv4Raw(addr.rawValue)
         case .ipv6(let addr):
-            return addr.debugDescription
+            return formatIPv6Raw(addr.rawValue)
         case .name(let name, _):
             return name
         @unknown default:
             return ""
         }
+    }
+
+    static func formatIPv4Raw(_ rawValue: Data) -> String {
+        guard rawValue.count == MemoryLayout<in_addr>.size else { return "" }
+        var addr = in_addr()
+        _ = withUnsafeMutableBytes(of: &addr) { dst in
+            rawValue.copyBytes(to: dst)
+        }
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
+            return ""
+        }
+        let bytes = buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    static func formatIPv6Raw(_ rawValue: Data) -> String {
+        guard rawValue.count == MemoryLayout<in6_addr>.size else { return "" }
+        var addr = in6_addr()
+        _ = withUnsafeMutableBytes(of: &addr) { dst in
+            rawValue.copyBytes(to: dst)
+        }
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+            return ""
+        }
+        let bytes = buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// Enumerates local LAN / ULA / CGNAT IP addresses (`getifaddrs`) filtered by `ScratchbufSyncBridge.isAllowedMDNSIP`.
@@ -1118,16 +1845,17 @@ private final class BLETransportController: NSObject,
     private var publishedPSM: CBL2CAPPSM = 0
     private var psmCharacteristic: CBMutableCharacteristic?
     private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
-    private var activeChannels: [L2CAPStreamFramedChannel] = []
+    private var peripheralPSMByID: [UUID: UInt16] = [:]
+    private var activeChannels: [UUID: L2CAPStreamFramedChannel] = [:]
 
     private let onPublishedPSM: @Sendable (UInt16?) -> Void
     private let onInboundChannel: @Sendable (L2CAPStreamFramedChannel) -> Void
-    private let onOutboundChannel: @Sendable (L2CAPStreamFramedChannel) -> Void
+    private let onOutboundChannel: @Sendable (L2CAPStreamFramedChannel, UUID, UInt16) -> Void
 
     init(
         onPublishedPSM: @escaping @Sendable (UInt16?) -> Void,
         onInboundChannel: @escaping @Sendable (L2CAPStreamFramedChannel) -> Void,
-        onOutboundChannel: @escaping @Sendable (L2CAPStreamFramedChannel) -> Void
+        onOutboundChannel: @escaping @Sendable (L2CAPStreamFramedChannel, UUID, UInt16) -> Void
     ) {
         self.onPublishedPSM = onPublishedPSM
         self.onInboundChannel = onInboundChannel
@@ -1149,6 +1877,7 @@ private final class BLETransportController: NSObject,
     func triggerScanSweep() {
         queue.async { [weak self] in
             guard let self, let central = self.centralManager, central.state == .poweredOn else { return }
+            central.stopScan()
             central.scanForPeripherals(withServices: [Self.serviceUUID], options: [
                 CBCentralManagerScanOptionAllowDuplicatesKey: false,
             ])
@@ -1162,6 +1891,7 @@ private final class BLETransportController: NSObject,
                 centralManager?.cancelPeripheralConnection(peripheral)
             }
             discoveredPeripherals.removeAll()
+            peripheralPSMByID.removeAll()
             centralManager?.delegate = nil
             centralManager = nil
 
@@ -1175,12 +1905,20 @@ private final class BLETransportController: NSObject,
             peripheralManager = nil
             psmCharacteristic = nil
 
-            for channel in activeChannels {
+            let channelsToClose = Array(activeChannels.values)
+            activeChannels.removeAll()
+            for channel in channelsToClose {
                 channel.close()
             }
-            activeChannels.removeAll()
             onPublishedPSM(nil)
         }
+    }
+
+    private func disconnectPeripheralOnQueue(_ peripheral: CBPeripheral) {
+        let id = peripheral.identifier
+        discoveredPeripherals.removeValue(forKey: id)
+        peripheralPSMByID.removeValue(forKey: id)
+        centralManager?.cancelPeripheralConnection(peripheral)
     }
 
     // MARK: CBPeripheralManagerDelegate (Responder / Listener over L2CAP CoC)
@@ -1235,8 +1973,17 @@ private final class BLETransportController: NSObject,
               let output = channel.outputStream else {
             return
         }
-        let framed = L2CAPStreamFramedChannel(inputStream: input, outputStream: output)
-        activeChannels.append(framed)
+        let channelID = UUID()
+        let framed = L2CAPStreamFramedChannel(
+            inputStream: input,
+            outputStream: output,
+            onClose: { [weak self] in
+                self?.queue.async { [weak self] in
+                    self?.activeChannels.removeValue(forKey: channelID)
+                }
+            }
+        )
+        activeChannels[channelID] = framed
         onInboundChannel(framed)
     }
 
@@ -1271,6 +2018,7 @@ private final class BLETransportController: NSObject,
         error: (any Error)?
     ) {
         discoveredPeripherals.removeValue(forKey: peripheral.identifier)
+        peripheralPSMByID.removeValue(forKey: peripheral.identifier)
     }
 
     func centralManager(
@@ -1279,13 +2027,16 @@ private final class BLETransportController: NSObject,
         error: (any Error)?
     ) {
         discoveredPeripherals.removeValue(forKey: peripheral.identifier)
+        peripheralPSMByID.removeValue(forKey: peripheral.identifier)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: (any Error)?) {
-        guard error == nil, let services = peripheral.services else { return }
-        for service in services where service.uuid == Self.serviceUUID {
-            peripheral.discoverCharacteristics([Self.psmCharacteristicUUID], for: service)
+        guard error == nil, let services = peripheral.services,
+              let target = services.first(where: { $0.uuid == Self.serviceUUID }) else {
+            disconnectPeripheralOnQueue(peripheral)
+            return
         }
+        peripheral.discoverCharacteristics([Self.psmCharacteristicUUID], for: target)
     }
 
     func peripheral(
@@ -1293,10 +2044,12 @@ private final class BLETransportController: NSObject,
         didDiscoverCharacteristicsFor service: CBService,
         error: (any Error)?
     ) {
-        guard error == nil, let chars = service.characteristics else { return }
-        for char in chars where char.uuid == Self.psmCharacteristicUUID {
-            peripheral.readValue(for: char)
+        guard error == nil, let chars = service.characteristics,
+              let target = chars.first(where: { $0.uuid == Self.psmCharacteristicUUID }) else {
+            disconnectPeripheralOnQueue(peripheral)
+            return
         }
+        peripheral.readValue(for: target)
     }
 
     func peripheral(
@@ -1308,8 +2061,10 @@ private final class BLETransportController: NSObject,
               characteristic.uuid == Self.psmCharacteristicUUID,
               let value = characteristic.value,
               let psm = Self.decodePSM(value) else {
+            disconnectPeripheralOnQueue(peripheral)
             return
         }
+        peripheralPSMByID[peripheral.identifier] = psm
         peripheral.openL2CAPChannel(CBL2CAPPSM(psm))
     }
 
@@ -1318,11 +2073,28 @@ private final class BLETransportController: NSObject,
               let channel,
               let input = channel.inputStream,
               let output = channel.outputStream else {
+            disconnectPeripheralOnQueue(peripheral)
             return
         }
-        let framed = L2CAPStreamFramedChannel(inputStream: input, outputStream: output)
-        activeChannels.append(framed)
-        onOutboundChannel(framed)
+        let channelID = UUID()
+        let peripheralID = peripheral.identifier
+        let psm = peripheralPSMByID[peripheralID] ?? UInt16(channel.psm)
+        let framed = L2CAPStreamFramedChannel(
+            inputStream: input,
+            outputStream: output,
+            onClose: { [weak self] in
+                self?.queue.async { [weak self] in
+                    guard let self else { return }
+                    self.activeChannels.removeValue(forKey: channelID)
+                    self.peripheralPSMByID.removeValue(forKey: peripheralID)
+                    if let tracked = self.discoveredPeripherals.removeValue(forKey: peripheralID) {
+                        self.centralManager?.cancelPeripheralConnection(tracked)
+                    }
+                }
+            }
+        )
+        activeChannels[channelID] = framed
+        onOutboundChannel(framed, peripheralID, psm)
     }
 
     /// Decodes a 2-byte big-endian dynamic L2CAP PSM (`0x0080...0x00FF`), falling back to
@@ -1358,12 +2130,14 @@ private struct WireHelloPayload: Codable, Sendable {
 
 private struct WireSyncOfferPayload: Codable, Sendable {
     let vv: [String: UInt64]
+    let hlc: String?
     let stateSHA256: String
     let recentAncestors: [String]
     let attachments: [String]
 
     enum CodingKeys: String, CodingKey {
         case vv
+        case hlc
         case stateSHA256 = "state_sha256"
         case recentAncestors = "recent_ancestors"
         case attachments
@@ -1382,11 +2156,13 @@ private struct WireSyncRequestPayload: Codable, Sendable {
 
 private struct WireSyncBufferPayload: Codable, Sendable {
     let vv: [String: UInt64]
+    let hlc: String?
     let recentAncestors: [String]
     let text: String
 
     enum CodingKeys: String, CodingKey {
         case vv
+        case hlc
         case recentAncestors = "recent_ancestors"
         case text
     }
@@ -1412,7 +2188,7 @@ private struct WireSyncAckPayload: Codable, Sendable {
     }
 }
 
-// MARK: - Active Pairing Coordination Box
+// MARK: - Active Pairing & Sync Coordination Boxes
 
 @MainActor
 private final class ActivePairingContext {
@@ -1422,6 +2198,7 @@ private final class ActivePairingContext {
     let endpoints: [String]
     let bleHint: String?
     let isResponder: Bool
+    let expiresUptime: TimeInterval
 
     init(
         session: ScratchPairSession,
@@ -1429,7 +2206,8 @@ private final class ActivePairingContext {
         peerName: String,
         endpoints: [String],
         bleHint: String?,
-        isResponder: Bool
+        isResponder: Bool,
+        expiresUptime: TimeInterval = ProcessInfo.processInfo.systemUptime + 120.0
     ) {
         self.session = session
         self.channel = channel
@@ -1437,6 +2215,12 @@ private final class ActivePairingContext {
         self.endpoints = endpoints
         self.bleHint = bleHint
         self.isResponder = isResponder
+        self.expiresUptime = expiresUptime
+    }
+
+    func remainingConfirmTimeoutSeconds() -> Double {
+        let remaining = expiresUptime - ProcessInfo.processInfo.systemUptime
+        return max(15.0, min(120.0, remaining))
     }
 
     func teardown() {
@@ -1445,31 +2229,85 @@ private final class ActivePairingContext {
     }
 }
 
+@MainActor
+private final class MutablePairingURIBox {
+    var info: PairingURIInfo
+
+    init(_ info: PairingURIInfo) {
+        self.info = info
+    }
+}
+
+@MainActor
+private final class ActiveSyncSessionEntry {
+    let id: UUID
+    let isOutbound: Bool
+    var channel: (any FramedByteChannel)?
+
+    init(id: UUID = UUID(), isOutbound: Bool, channel: (any FramedByteChannel)? = nil) {
+        self.id = id
+        self.isOutbound = isOutbound
+        self.channel = channel
+    }
+
+    func cancel() {
+        channel?.close()
+    }
+}
+
+private struct LocalBufferSnapshot: Sendable {
+    let vv: [String: UInt64]
+    let hlc: String
+    let stateSHA256: String
+    let recentAncestors: [String]
+    let text: String
+}
+
 // MARK: - MainActor Observable Peer Sync Manager
 
 @MainActor
 @Observable
 public final class ScratchbufPeerSyncManager {
+    private static let maxSyncBufferJSONBytes = ScratchSyncConstants.maxBufferBytes * 2 + 65_536
+    private static let maxConcurrentPeerDials = 4
+
     public private(set) var status: PeerSyncStatus = .offline
     public private(set) var pairedPeers: [PairedPeerRecord] = []
+    public private(set) var nearbyPairablePeers: [NearbyPairablePeer] = []
     public private(set) var localPeerID: String = ""
     public private(set) var listeningPort: UInt16?
     public private(set) var blePublishedPSM: UInt16?
     public private(set) var discoveredLANPeerIDs: Set<String> = []
     public private(set) var pendingPairingConfirmation: PendingPairingConfirmation?
     public private(set) var localPairingQR: LocalPairingQRState?
+    public private(set) var isGeneratingLocalQR: Bool = false
     public private(set) var isPairingInProgress: Bool = false
+    public private(set) var pairingProgress: PairingProgressStep = .idle
+    public private(set) var activePairingPIN: String?
+    public private(set) var activePairingPINExpiresAt: Date?
+    public private(set) var recentlyPairedBanner: RecentlyPairedBanner?
     public private(set) var pairingErrorMessage: String?
     public var conflictBannerMessage: String?
     public private(set) var lastSyncedAt: Date?
 
     @ObservationIgnored private let keychain: PeerSyncKeychainVault
     @ObservationIgnored private let storage: PeerSyncLocalStorage
+    @ObservationIgnored private let persistQueue = DispatchQueue(
+        label: "com.theesfeld.scratchbuf.peersync.persist",
+        qos: .utility
+    )
     @ObservationIgnored private var cachedIdentity: SyncKeypair?
     @ObservationIgnored private var localVV: [String: UInt64] = [:]
+    @ObservationIgnored private var localHLC: String = ""
+    @ObservationIgnored private var isVVDirty: Bool = false
+    @ObservationIgnored private var lastKnownBufferSHA256: String?
+    @ObservationIgnored private var hasUnsyncedLockedEdit: Bool = false
     @ObservationIgnored private var peerBases: [String: String] = [:]
     @ObservationIgnored private var isLockedOrSuspended: Bool = false
-    @ObservationIgnored private var activeSyncPeerIDs: Set<String> = []
+    @ObservationIgnored private var activeSyncSessions: [String: ActiveSyncSessionEntry] = [:]
+    @ObservationIgnored private var blePeerIDByPeripheral: [UUID: String] = [:]
+    @ObservationIgnored private var bleAttemptIndexByPeripheral: [UUID: Int] = [:]
+    @ObservationIgnored private var rawDiscoveredLANPeers: [NearbyPairablePeer] = []
 
     @ObservationIgnored private weak var boundStore: ScratchbufStore?
     @ObservationIgnored private weak var boundPreferences: ScratchbufPreferences?
@@ -1484,10 +2322,18 @@ public final class ScratchbufPeerSyncManager {
     @ObservationIgnored private var responderQRPSK: Data?
     @ObservationIgnored private var responderQRExpiresUptime: TimeInterval?
     @ObservationIgnored private var responderPairFailures: Int = 0
+    @ObservationIgnored private var responderPINBytes: Data?
+    @ObservationIgnored private var responderPINExpiresUptime: TimeInterval?
+    @ObservationIgnored private var responderPINFailures: Int = 0
+    @ObservationIgnored private var isHandlingInboundPake: Bool = false
+    @ObservationIgnored private var activePairingPeerIDForSyncNotify: String?
     @ObservationIgnored private var activePairingContext: ActivePairingContext?
     @ObservationIgnored private var pairingTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var pinTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var recentlyPairedBannerTask: Task<Void, Never>?
     @ObservationIgnored private var debouncedPushTask: Task<Void, Never>?
     @ObservationIgnored private var syncSweepTask: Task<Void, Never>?
+    @ObservationIgnored private var followUpSyncTask: Task<Void, Never>?
 
     public init(
         storageDirectory: URL? = nil,
@@ -1496,7 +2342,9 @@ public final class ScratchbufPeerSyncManager {
         self.keychain = PeerSyncKeychainVault(useInMemoryVault: useInMemoryKeyVault)
         self.storage = PeerSyncLocalStorage(baseDirectory: storageDirectory)
         self.pairedPeers = storage.loadPeers()
-        self.localVV = storage.loadVersionVector()
+        let syncState = storage.loadSyncState()
+        self.localVV = syncState.vv
+        self.localHLC = syncState.hlc
         self.peerBases = storage.loadPeerBases()
     }
 
@@ -1508,15 +2356,160 @@ public final class ScratchbufPeerSyncManager {
         localPeerID.isEmpty ? "—" : String(localPeerID.prefix(8))
     }
 
+    public nonisolated static func sortNearbyPairablePeers(
+        _ peers: [NearbyPairablePeer],
+        excludingPairedIDs pairedIDs: Set<String>,
+        localPeerID: String
+    ) -> [NearbyPairablePeer] {
+        var uniqueByID: [String: NearbyPairablePeer] = [:]
+        for peer in peers {
+            guard peer.peerID != localPeerID, !pairedIDs.contains(peer.peerID) else { continue }
+            if let existing = uniqueByID[peer.peerID] {
+                if peer.readyToPair && !existing.readyToPair {
+                    uniqueByID[peer.peerID] = peer
+                }
+            } else {
+                uniqueByID[peer.peerID] = peer
+            }
+        }
+        return uniqueByID.values.sorted { lhs, rhs in
+            if lhs.readyToPair != rhs.readyToPair {
+                return lhs.readyToPair
+            }
+            let nameOrder = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            return lhs.peerID < rhs.peerID
+        }
+    }
+
+    private func recomputeNearbyPairablePeers() {
+        let pairedIDs = Set(pairedPeers.map(\.peerID))
+        nearbyPairablePeers = Self.sortNearbyPairablePeers(
+            rawDiscoveredLANPeers,
+            excludingPairedIDs: pairedIDs,
+            localPeerID: localPeerID
+        )
+    }
+
+    public func safetyWords(for peer: PairedPeerRecord) -> String? {
+        guard let identity = loadOrCreateIdentity(),
+              let peerPK = peer.publicKeyData else {
+            return nil
+        }
+        return try? ScratchbufSyncBridge.identitySafetyWords(
+            pkA: identity.publicKey,
+            pkB: peerPK
+        )
+    }
+
+    public func resetPairingProgress() {
+        pairingProgress = .idle
+        pairingErrorMessage = nil
+    }
+
+    public func dismissRecentlyPairedBanner() {
+        recentlyPairedBannerTask?.cancel()
+        recentlyPairedBannerTask = nil
+        recentlyPairedBanner = nil
+    }
+
+    private func showPostPairNotification(peerID: String, peerName: String) {
+        recentlyPairedBannerTask?.cancel()
+        recentlyPairedBanner = RecentlyPairedBanner(peerID: peerID, peerName: peerName)
+        boundStore?.showToast("Paired & synced with \(peerName)")
+        recentlyPairedBannerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(7))
+            guard !Task.isCancelled, let self else { return }
+            if self.recentlyPairedBanner?.peerID == peerID {
+                self.recentlyPairedBanner = nil
+            }
+        }
+    }
+
+    private static func currentUnixMs() -> UInt64 {
+        let seconds = Date().timeIntervalSince1970
+        guard seconds > 0 else { return 0 }
+        return UInt64(seconds * 1000.0)
+    }
+
+    private func tickLocalHLC(peerID: String) {
+        guard peerID.count == 32 else { return }
+        let prev: String? = localHLC.isEmpty ? nil : localHLC
+        if let ticked = try? ScratchbufSyncBridge.hlcTick(
+            previous: prev,
+            nowUnixMs: Self.currentUnixMs(),
+            peerID: peerID
+        ) {
+            localHLC = ticked
+        }
+    }
+
+    private var isAdvertisingReadyToPair: Bool {
+        activePairingPIN != nil && responderPINBytes != nil
+    }
+
+    /// Validates a canonical 54-char Hybrid Logical Clock (`{16 lower-hex}-{4 lower-hex}-{32 lower-hex}`).
+    /// Returns the original string if valid, or `""` for `nil`, empty, or malformed input.
+    nonisolated static func sanitizedHLC(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let bytes = Array(raw.utf8)
+        guard bytes.count == 54,
+              bytes[16] == 0x2D,
+              bytes[21] == 0x2D else {
+            return ""
+        }
+        for i in 0..<54 {
+            if i == 16 || i == 21 { continue }
+            let b = bytes[i]
+            let isLowerHex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+            if !isLowerHex {
+                return ""
+            }
+        }
+        return raw
+    }
+
+    /// Strips all ASCII control bytes (`< 0x20` or `== 0x7F`) from a discovered peer display name,
+    /// trims whitespace, and truncates to `maxBytes` UTF-8 bytes on a valid scalar boundary.
+    nonisolated static func sanitizeDiscoveryName(_ raw: String?, maxBytes: Int = 64) -> String {
+        guard let raw else { return "" }
+        let stripped = String(raw.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            return v >= 0x20 && v != 0x7F
+        })
+        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return truncateUTF8(trimmed, maxBytes: maxBytes)
+    }
+
+    /// Truncates `text` to at most `maxBytes` UTF-8 bytes at a valid Unicode scalar boundary.
+    nonisolated static func truncateUTF8(_ text: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        guard text.utf8.count > maxBytes else { return text }
+        var endIndex = text.startIndex
+        var byteCount = 0
+        for scalarIndex in text.unicodeScalars.indices {
+            let scalarBytes = text.unicodeScalars[scalarIndex].utf8.count
+            if byteCount + scalarBytes > maxBytes {
+                break
+            }
+            byteCount += scalarBytes
+            endIndex = text.unicodeScalars.index(after: scalarIndex)
+        }
+        return String(text[..<endIndex])
+    }
+
     public func effectiveDeviceName(preferences: ScratchbufPreferences) -> String {
         let custom = preferences.peerSyncDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !custom.isEmpty {
-            return String(custom.prefix(64))
+            return Self.truncateUTF8(custom, maxBytes: 64)
         }
         #if canImport(UIKit)
         let modelName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if !modelName.isEmpty {
-            return String(modelName.prefix(64))
+            return Self.truncateUTF8(modelName, maxBytes: 64)
         }
         #endif
         return "iPhone"
@@ -1553,8 +2546,13 @@ public final class ScratchbufPeerSyncManager {
 
         let wasSuspended = isLockedOrSuspended || lanController == nil
         isLockedOrSuspended = false
+        persistQueue.sync {}
         pairedPeers = storage.loadPeers()
-        localVV = storage.loadVersionVector()
+        if !isVVDirty {
+            let syncState = storage.loadSyncState()
+            localVV = syncState.vv
+            localHLC = syncState.hlc
+        }
         peerBases = storage.loadPeerBases()
 
         guard let identity = loadOrCreateIdentity() else {
@@ -1562,11 +2560,9 @@ public final class ScratchbufPeerSyncManager {
             return
         }
         localPeerID = identity.peerID
+        recomputeNearbyPairablePeers()
 
-        if !store.bufferText.isEmpty {
-            let pinned = Set(peerBases.values)
-            _ = storage.storeBaseBlob(store.bufferText, pinnedHashes: pinned)
-        }
+        reconcileLocalVersionVectorIfNeeded(store: store, identity: identity)
 
         if wasSuspended {
             startLANTransport(identity: identity, preferences: preferences)
@@ -1584,24 +2580,120 @@ public final class ScratchbufPeerSyncManager {
         }
     }
 
+    /// Flushes any dirty in-memory version vector + HLC to `sync_state.json` and `sync_vv.json`
+    /// synchronously on the serial persistence queue.
+    public func flushPendingVersionVector() {
+        guard isVVDirty else { return }
+        isVVDirty = false
+        let vvSnapshot = localVV
+        let hlcSnapshot = localHLC
+        let localStorage = storage
+        persistQueue.sync {
+            localStorage.saveSyncState(vv: vvSnapshot, hlc: hlcSnapshot)
+        }
+    }
+
+    private func flushPendingVersionVectorAsync() {
+        guard isVVDirty else { return }
+        isVVDirty = false
+        let vvSnapshot = localVV
+        let hlcSnapshot = localHLC
+        let localStorage = storage
+        persistQueue.async {
+            localStorage.saveSyncState(vv: vvSnapshot, hlc: hlcSnapshot)
+        }
+    }
+
+    private func persistVersionVectorSync(_ vv: [String: UInt64]) {
+        isVVDirty = false
+        let hlcSnapshot = localHLC
+        let localStorage = storage
+        persistQueue.sync {
+            localStorage.saveSyncState(vv: vv, hlc: hlcSnapshot)
+        }
+    }
+
+    private func reconcileLocalVersionVectorIfNeeded(store: ScratchbufStore, identity: SyncKeypair) {
+        let currentSHA = Self.normalizedBufferSHA256(store.bufferText)
+        let bufferNonEmpty = !store.bufferText.isEmpty
+
+        if localVV.isEmpty && bufferNonEmpty {
+            localVV[identity.peerID] = 1
+            tickLocalHLC(peerID: identity.peerID)
+            persistVersionVectorSync(localVV)
+            _ = storage.storeBaseBlob(store.bufferText, pinnedHashes: Set(peerBases.values))
+            lastKnownBufferSHA256 = currentSHA
+            hasUnsyncedLockedEdit = false
+            return
+        }
+
+        let changedWhileSuspended = hasUnsyncedLockedEdit
+            || (lastKnownBufferSHA256 != nil && lastKnownBufferSHA256 != currentSHA)
+        if changedWhileSuspended {
+            let next = (localVV[identity.peerID] ?? 0) &+ 1
+            localVV[identity.peerID] = max(1, next)
+            tickLocalHLC(peerID: identity.peerID)
+            persistVersionVectorSync(localVV)
+            hasUnsyncedLockedEdit = false
+        }
+
+        if bufferNonEmpty && storage.recentAncestors(limit: 1).isEmpty {
+            _ = storage.storeBaseBlob(store.bufferText, pinnedHashes: Set(peerBases.values))
+        }
+        lastKnownBufferSHA256 = currentSHA
+    }
+
+    private func ensureVersionVectorSeededBeforeOffer() {
+        flushPendingVersionVector()
+        guard let store = boundStore, !store.bufferText.isEmpty else { return }
+        guard localVV.isEmpty else { return }
+        guard let identity = loadOrCreateIdentity() else { return }
+        localPeerID = identity.peerID
+        localVV[identity.peerID] = 1
+        tickLocalHLC(peerID: identity.peerID)
+        persistVersionVectorSync(localVV)
+        _ = storage.storeBaseBlob(store.bufferText, pinnedHashes: Set(peerBases.values))
+        lastKnownBufferSHA256 = Self.normalizedBufferSHA256(store.bufferText)
+    }
+
     /// Immediately cancels all listeners, browsers, active TCP connections, BLE radios/L2CAP streams,
     /// active pairing sessions, and scrubs all in-memory secret keys.
     public func suspendForLock() {
+        flushPendingVersionVector()
+        if let store = boundStore {
+            lastKnownBufferSHA256 = Self.normalizedBufferSHA256(store.bufferText)
+        }
         isLockedOrSuspended = true
         debouncedPushTask?.cancel()
         debouncedPushTask = nil
         syncSweepTask?.cancel()
         syncSweepTask = nil
+        followUpSyncTask?.cancel()
+        followUpSyncTask = nil
         pairingTimeoutTask?.cancel()
         pairingTimeoutTask = nil
+        pinTimeoutTask?.cancel()
+        pinTimeoutTask = nil
+        dismissRecentlyPairedBanner()
 
         cancelActivePairingInternal()
         stopShowingMyQR()
+        stopShowingPairingPIN()
+        pairingProgress = .idle
+
+        for entry in activeSyncSessions.values {
+            entry.cancel()
+        }
+        activeSyncSessions.removeAll()
+        blePeerIDByPeripheral.removeAll()
+        bleAttemptIndexByPeripheral.removeAll()
 
         lanController?.stop()
         lanController = nil
         listeningPort = nil
         discoveredLANPeerIDs.removeAll()
+        rawDiscoveredLANPeers.removeAll()
+        nearbyPairablePeers.removeAll()
 
         #if canImport(CoreBluetooth)
         bleController?.stop()
@@ -1609,12 +2701,8 @@ public final class ScratchbufPeerSyncManager {
         blePublishedPSM = nil
         #endif
 
-        activeSyncPeerIDs.removeAll()
-
-        if var id = cachedIdentity {
-            id.zeroizePrivateKey()
-            cachedIdentity = nil
-        }
+        cachedIdentity?.zeroizePrivateKey()
+        cachedIdentity = nil
 
         status = .offline
     }
@@ -1630,7 +2718,46 @@ public final class ScratchbufPeerSyncManager {
         }
     }
 
-    // MARK: - Local Buffer Edit Hook (400ms Debounced Push)
+    /// Starts or stops ONLY the Bluetooth LE transport without restarting LAN or dropping active TCP connections.
+    public func updateBluetoothEnabled(_ bluetoothEnabled: Bool) {
+        #if canImport(CoreBluetooth)
+        let peerSyncActive = (boundPreferences?.peerSyncEnabled ?? (lanController != nil))
+        if bluetoothEnabled && peerSyncActive && !isLockedOrSuspended {
+            startBluetoothTransportIfNeeded()
+        } else {
+            stopBluetoothTransport()
+        }
+        #else
+        _ = bluetoothEnabled
+        #endif
+    }
+
+    /// Refreshes the advertised Bonjour/mDNS device name in-place without dropping active LAN connections.
+    public func refreshBonjourAdvertisement(deviceName: String) {
+        guard !isLockedOrSuspended,
+              !localPeerID.isEmpty,
+              let lanController else {
+            return
+        }
+        let trimmed = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName: String
+        if !trimmed.isEmpty {
+            resolvedName = Self.truncateUTF8(trimmed, maxBytes: 64)
+        } else if let prefs = boundPreferences {
+            resolvedName = effectiveDeviceName(preferences: prefs)
+        } else {
+            resolvedName = "iPhone"
+        }
+        let enableBonjour = boundPreferences?.peerSyncMdnsEnabled ?? true
+        lanController.updateBonjourService(
+            localPeerID: localPeerID,
+            deviceName: resolvedName,
+            enableBonjourDiscovery: enableBonjour,
+            readyToPair: isAdvertisingReadyToPair
+        )
+    }
+
+    // MARK: - Local Buffer Edit Hook (400ms Debounced Flush + Push)
 
     public func handleLocalBufferEdit(
         newText: String,
@@ -1638,22 +2765,30 @@ public final class ScratchbufPeerSyncManager {
         preferences: ScratchbufPreferences,
         isPrivacyLocked: Bool = false
     ) {
-        guard !isPrivacyLocked, !isLockedOrSuspended, preferences.peerSyncEnabled else { return }
         boundStore = store
         boundPreferences = preferences
+        guard preferences.peerSyncEnabled else { return }
+        if isPrivacyLocked || isLockedOrSuspended {
+            hasUnsyncedLockedEdit = true
+            return
+        }
+        _ = newText
 
         guard let identity = loadOrCreateIdentity() else { return }
         localPeerID = identity.peerID
-        let next = (localVV[identity.peerID] ?? 0) &+ 1
-        localVV[identity.peerID] = max(1, next)
-        storage.saveVersionVector(localVV)
-        _ = storage.storeBaseBlob(newText, pinnedHashes: Set(peerBases.values))
+        tickLocalHLC(peerID: identity.peerID)
+        if !isVVDirty {
+            let next = (localVV[identity.peerID] ?? 0) &+ 1
+            localVV[identity.peerID] = max(1, next)
+            isVVDirty = true
+        }
 
-        guard !pairedPeers.isEmpty else { return }
         debouncedPushTask?.cancel()
         debouncedPushTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
             guard !Task.isCancelled, let self, !self.isLockedOrSuspended else { return }
+            self.flushPendingVersionVectorAsync()
+            guard !self.pairedPeers.isEmpty else { return }
             await self.syncAllPeersNow()
         }
     }
@@ -1690,12 +2825,20 @@ public final class ScratchbufPeerSyncManager {
     }
 
     public func unpairPeer(peerID: String) {
+        if let active = activeSyncSessions.removeValue(forKey: peerID) {
+            active.cancel()
+        }
+        if recentlyPairedBanner?.peerID == peerID {
+            dismissRecentlyPairedBanner()
+        }
+        blePeerIDByPeripheral = blePeerIDByPeripheral.filter { $0.value != peerID }
         keychain.deleteSessionPSK(peerID: peerID)
         pairedPeers.removeAll { $0.peerID == peerID }
         peerBases.removeValue(forKey: peerID)
         storage.savePeers(pairedPeers)
         storage.savePeerBases(peerBases)
         lanController?.updatePairedPeerIDs(Set(pairedPeers.map(\.peerID)))
+        recomputeNearbyPairablePeers()
     }
 
     public func dismissConflictBanner() {
@@ -1705,11 +2848,474 @@ public final class ScratchbufPeerSyncManager {
         }
     }
 
+    // MARK: - Zero-QR SPAKE2 6-Digit PIN Pairing (Host & Joiner)
+
+    private func ensurePeerSyncEnabledForPairing(
+        preferences: ScratchbufPreferences,
+        store: ScratchbufStore?
+    ) -> SyncKeypair? {
+        if let store {
+            boundStore = store
+        }
+        boundPreferences = preferences
+        if !preferences.peerSyncEnabled {
+            preferences.peerSyncEnabled = true
+        }
+        if isLockedOrSuspended {
+            isLockedOrSuspended = false
+        }
+        guard let identity = loadOrCreateIdentity() else {
+            return nil
+        }
+        localPeerID = identity.peerID
+        if lanController == nil {
+            startLANTransport(identity: identity, preferences: preferences)
+        }
+        if status == .offline {
+            status = .listening
+        }
+        return identity
+    }
+
+    private func updateBonjourPairFlagAdvertisement() {
+        guard !isLockedOrSuspended,
+              !localPeerID.isEmpty,
+              let lanController else {
+            return
+        }
+        let deviceName = boundPreferences.map { effectiveDeviceName(preferences: $0) } ?? "iPhone"
+        let enableBonjour = boundPreferences?.peerSyncMdnsEnabled ?? true
+        lanController.updateBonjourService(
+            localPeerID: localPeerID,
+            deviceName: deviceName,
+            enableBonjourDiscovery: enableBonjour,
+            readyToPair: isAdvertisingReadyToPair
+        )
+    }
+
+    /// Host PIN pairing: auto-enables LAN if needed, generates a single-use 6-digit CSPRNG PIN,
+    /// starts the 120s expiry timer, and advertises `pair=1` in Bonjour TXT until consumed/expired/closed.
+    public func startShowingPairingPIN(
+        preferences: ScratchbufPreferences,
+        store: ScratchbufStore? = nil
+    ) {
+        pairingErrorMessage = nil
+        pairingProgress = .idle
+        cancelActivePairingInternal()
+
+        guard ensurePeerSyncEnabledForPairing(preferences: preferences, store: store) != nil else {
+            let msg = "Could not load local sync identity."
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
+            return
+        }
+
+        do {
+            let pin = try ScratchbufSyncBridge.generatePairingPIN()
+            ScratchbufSyncBridge.zeroizeOptional(&responderPINBytes)
+            responderPINBytes = Data(pin.utf8)
+            activePairingPIN = pin
+            let expiresDate = Date().addingTimeInterval(120)
+            activePairingPINExpiresAt = expiresDate
+            responderPINExpiresUptime = ProcessInfo.processInfo.systemUptime + 120.0
+            responderPINFailures = 0
+            updateBonjourPairFlagAdvertisement()
+
+            pinTimeoutTask?.cancel()
+            pinTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(120))
+                guard !Task.isCancelled, let self else { return }
+                self.expirePairingPIN()
+            }
+        } catch {
+            pairingErrorMessage = error.localizedDescription
+            pairingProgress = .failed(message: error.localizedDescription)
+        }
+    }
+
+    private func expirePairingPIN() {
+        ScratchbufSyncBridge.zeroizeOptional(&responderPINBytes)
+        activePairingPIN = nil
+        activePairingPINExpiresAt = nil
+        responderPINExpiresUptime = nil
+        responderPINFailures = 0
+        pinTimeoutTask?.cancel()
+        pinTimeoutTask = nil
+        updateBonjourPairFlagAdvertisement()
+        if pairingProgress == .idle {
+            let msg = "Pairing code expired — tap New Code to try again."
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
+        }
+    }
+
+    private func consumeActivePairingPINOnSuccess() {
+        ScratchbufSyncBridge.zeroizeOptional(&responderPINBytes)
+        activePairingPIN = nil
+        activePairingPINExpiresAt = nil
+        responderPINExpiresUptime = nil
+        responderPINFailures = 0
+        pinTimeoutTask?.cancel()
+        pinTimeoutTask = nil
+        updateBonjourPairFlagAdvertisement()
+    }
+
+    private func recordResponderPINFailure() {
+        responderPINFailures += 1
+        if responderPINFailures >= Self.maxResponderPairFailures {
+            stopShowingPairingPIN()
+            let msg = "Too many incorrect code attempts. Generate a new code."
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
+        } else {
+            pairingProgress = .idle
+        }
+    }
+
+    /// Immediately clears & zeroizes the active Host PIN, cancels the timer, and removes `pair=1` from Bonjour TXT.
+    public func stopShowingPairingPIN() {
+        ScratchbufSyncBridge.zeroizeOptional(&responderPINBytes)
+        activePairingPIN = nil
+        activePairingPINExpiresAt = nil
+        responderPINExpiresUptime = nil
+        responderPINFailures = 0
+        pinTimeoutTask?.cancel()
+        pinTimeoutTask = nil
+        updateBonjourPairFlagAdvertisement()
+    }
+
+    /// Joiner PIN pairing over Bonjour Nearby Discovery (`_scratchbuf._tcp`).
+    public func pairWithNearbyPeer(
+        _ peer: NearbyPairablePeer,
+        pin: String,
+        preferences: ScratchbufPreferences,
+        store: ScratchbufStore? = nil
+    ) {
+        let cleanedPIN = pin.filter(\.isASCII).filter(\.isNumber)
+        guard cleanedPIN.count == ScratchSyncConstants.pinLength else {
+            let msg = "Enter the 6-digit code shown on \(peer.name)."
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
+            return
+        }
+        guard let identity = ensurePeerSyncEnabledForPairing(preferences: preferences, store: store) else {
+            let msg = "Could not load device sync identity."
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
+            return
+        }
+        cancelActivePairingInternal()
+        pairingErrorMessage = nil
+        isPairingInProgress = true
+        pairingProgress = .connecting
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runInitiatorPakePairing(
+                targetName: peer.name,
+                nearbyPeerID: peer.peerID,
+                directEndpoint: nil,
+                pin: cleanedPIN,
+                identity: identity
+            )
+        }
+    }
+
+    /// Joiner PIN pairing to an explicit direct `host:port` (Tailscale / WireGuard / LAN IP).
+    public func pairWithDirectEndpoint(
+        _ endpoint: String,
+        pin: String,
+        preferences: ScratchbufPreferences,
+        store: ScratchbufStore? = nil
+    ) {
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsedEndpoint = LANTransportController.parseHostPort(trimmedEndpoint) else {
+            let msg = "Enter host:port or [ipv6]:port (for example 100.64.0.10:41820)."
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
+            return
+        }
+        let cleanedPIN = pin.filter(\.isASCII).filter(\.isNumber)
+        guard cleanedPIN.count == ScratchSyncConstants.pinLength else {
+            let msg = "Enter the 6-digit pairing code."
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
+            return
+        }
+        guard let identity = ensurePeerSyncEnabledForPairing(preferences: preferences, store: store) else {
+            let msg = "Could not load device sync identity."
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
+            return
+        }
+        cancelActivePairingInternal()
+        pairingErrorMessage = nil
+        isPairingInProgress = true
+        pairingProgress = .connecting
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runInitiatorPakePairing(
+                targetName: parsedEndpoint.host,
+                nearbyPeerID: nil,
+                directEndpoint: trimmedEndpoint,
+                pin: cleanedPIN,
+                identity: identity
+            )
+        }
+    }
+
+    private func formatActionablePairingError(_ error: Error, targetName: String, isPINMode: Bool) -> String {
+        if let syncErr = error as? ScratchSyncError {
+            if isPINMode && (syncErr == .cryptoFailure || syncErr == .wireFormat) {
+                return "Incorrect 6-digit code or pairing was cancelled on \(targetName). Check the code and try again."
+            }
+            return syncErr.localizedDescription
+        }
+        if let transportErr = error as? TransportChannelError {
+            switch transportErr {
+            case .timedOut, .connectionFailed:
+                return "Couldn't connect to \(targetName). Make sure both devices are on the same Wi-Fi, allow port 41820 in your firewall, or enable Bluetooth."
+            case .closed:
+                return isPINMode
+                    ? "Connection closed by \(targetName). Check that the 6-digit code matches and is still open."
+                    : "Couldn't connect to \(targetName). Make sure both devices are on the same Wi-Fi, allow port 41820 in your firewall, or enable Bluetooth."
+            case .invalidEndpoint(let ep):
+                return "Invalid address \"\(ep)\". Use host:port (for example 100.64.0.10:41820)."
+            }
+        }
+        return error.localizedDescription
+    }
+
+    private func persistPairedPeer(
+        creds: FinalizedPairCredentials,
+        peerName: String,
+        endpoints: [String],
+        bleHint: String?
+    ) throws -> PairedPeerRecord {
+        guard keychain.saveSessionPSK(creds.sessionPSK, peerID: creds.peerID) else {
+            throw ScratchSyncError.cryptoFailure
+        }
+        let nowUnix = UInt64(max(0, Date().timeIntervalSince1970))
+        let pubBase64 = creds.remotePublicKey.base64EncodedString()
+        let savedRecord: PairedPeerRecord
+        if let existingIdx = pairedPeers.firstIndex(where: { $0.peerID == creds.peerID }) {
+            if !peerName.isEmpty && peerName != "New Paired Device" {
+                pairedPeers[existingIdx].name = peerName
+            }
+            pairedPeers[existingIdx].lastSeenUnix = nowUnix
+            for ep in endpoints where !pairedPeers[existingIdx].endpoints.contains(ep) {
+                pairedPeers[existingIdx].endpoints.append(ep)
+            }
+            if let bleHint {
+                pairedPeers[existingIdx].bleHint = bleHint
+            }
+            savedRecord = pairedPeers[existingIdx]
+        } else {
+            let record = PairedPeerRecord(
+                peerID: creds.peerID,
+                name: peerName.isEmpty ? "New Paired Device" : peerName,
+                publicKeyBase64: pubBase64,
+                endpoints: endpoints,
+                bleHint: bleHint,
+                lastSeenUnix: nowUnix,
+                createdUnix: nowUnix
+            )
+            pairedPeers.append(record)
+            savedRecord = record
+        }
+        storage.savePeers(pairedPeers)
+        lanController?.updatePairedPeerIDs(Set(pairedPeers.map(\.peerID)))
+        recomputeNearbyPairablePeers()
+        return savedRecord
+    }
+
+    private func runImmediatePostPairSync(peer: PairedPeerRecord, identity: SyncKeypair) async -> String {
+        pairingProgress = .syncing
+        activePairingPeerIDForSyncNotify = peer.peerID
+        defer {
+            if activePairingPeerIDForSyncNotify == peer.peerID {
+                activePairingPeerIDForSyncNotify = nil
+            }
+        }
+        let outcome = await syncSinglePeer(peer: peer, identity: identity)
+        if case .success = outcome {
+            let now = Date()
+            lastSyncedAt = now
+            if case .conflict = status {
+                // Keep saved-copy notice visible.
+            } else {
+                status = .synced(now)
+            }
+        }
+        return pairedPeers.first(where: { $0.peerID == peer.peerID })?.name ?? peer.name
+    }
+
+    private func waitBrieflyForResponderPostPairSync(peer: PairedPeerRecord, identity: SyncKeypair) async -> String {
+        pairingProgress = .syncing
+        activePairingPeerIDForSyncNotify = peer.peerID
+        defer {
+            if activePairingPeerIDForSyncNotify == peer.peerID {
+                activePairingPeerIDForSyncNotify = nil
+            }
+        }
+        let didOutboundSync: Bool
+        if discoveredLANPeerIDs.contains(peer.peerID),
+           case .success = await syncSinglePeer(peer: peer, identity: identity) {
+            didOutboundSync = true
+        } else {
+            didOutboundSync = false
+        }
+        if !didOutboundSync {
+            var steps = 0
+            while steps < 25 && !Task.isCancelled && !isLockedOrSuspended {
+                steps += 1
+                if case .succeeded(_, let succeededID) = pairingProgress, succeededID == peer.peerID {
+                    break
+                }
+                if let updated = pairedPeers.first(where: { $0.peerID == peer.peerID }),
+                   updated.name != "New Paired Device" {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        return pairedPeers.first(where: { $0.peerID == peer.peerID })?.name ?? peer.name
+    }
+
+    private func runInitiatorPakePairing(
+        targetName: String,
+        nearbyPeerID: String?,
+        directEndpoint: String?,
+        pin: String,
+        identity: SyncKeypair
+    ) async {
+        var openedChannel: TCPFramedChannel?
+        var pairSession: ScratchPairSession?
+        var pakeSession: ScratchPakeSession?
+        defer {
+            pakeSession?.close()
+            pairSession?.close()
+            openedChannel?.close()
+            isPairingInProgress = false
+        }
+
+        do {
+            let channel: TCPFramedChannel
+            if let nearbyPeerID, let lan = lanController {
+                channel = try await lan.dialDiscoveredPeer(peerID: nearbyPeerID)
+            } else if let directEndpoint {
+                let lan = lanController ?? LANTransportController(
+                    onListeningPort: { _ in },
+                    onInboundConnection: { _ in },
+                    onDiscoveredPeersUpdated: { _, _ in }
+                )
+                channel = try await lan.dialDirectEndpoint(directEndpoint)
+            } else {
+                throw TransportChannelError.connectionFailed("Peer is no longer visible on Wi-Fi.")
+            }
+            openedChannel = channel
+
+            pairingProgress = .securing
+
+            // 1. RFC 9382 SPAKE2 exchange (33-byte `0x03 || pA` / `0x03 || pB`)
+            let pake = try ScratchPakeSession(initiatorPIN: pin)
+            pakeSession = pake
+            try await channel.writeOuterFrame(pake.localMessage, isHandshake: true)
+            let peerPakeMsg = try await channel.readOuterFrame(isHandshake: true)
+            var pakeResult = try pake.finishInitiator(peerMsg33: peerPakeMsg)
+            defer { ScratchbufSyncBridge.zeroize(&pakeResult.pakePSK) }
+            pake.close()
+
+            // 2. PAKE-bound Noise_XXpsk3 handshake
+            let session = try ScratchPairSession(
+                pakeInitiatorPrivateKey: identity.privateKey,
+                pakePSK: pakeResult.pakePSK,
+                prologue: pakeResult.prologue
+            )
+            pairSession = session
+            ScratchbufSyncBridge.zeroize(&pakeResult.pakePSK)
+
+            let msg1 = try session.writeHandshake()
+            try await channel.writeOuterFrame(msg1, isHandshake: true)
+            let msg2 = try await channel.readOuterFrame(isHandshake: true)
+            try session.readHandshake(msg2)
+            let msg3 = try session.writeHandshake()
+            try await channel.writeOuterFrame(msg3, isHandshake: true)
+            guard session.isHandshakeDone else {
+                throw ScratchSyncError.cryptoFailure
+            }
+
+            // 3. Encrypted PAIR_NONCE exchange
+            let nonceCipher = try session.encryptFrame(msgType: .pairNonce)
+            try await channel.writeOuterFrame(nonceCipher, isHandshake: false)
+            let remoteNonceCipher = try await channel.readOuterFrame(isHandshake: false)
+            let remoteNonceFrame = try session.decryptFrame(remoteNonceCipher)
+            guard remoteNonceFrame.msgType == .pairNonce else {
+                throw ScratchSyncError.wireFormat
+            }
+
+            // 4. Mandatory Hybrid PQ ML-KEM-1024 exchange (`PAIR_PQ_EK` -> `PAIR_PQ_CT`)
+            let pqEK = try session.buildPQEKFrame()
+            try await channel.writeOuterFrame(pqEK, isHandshake: false)
+            let pqCT = try await channel.readOuterFrame(isHandshake: false)
+            try session.processPQCTFrame(pqCT)
+
+            // 5. Auto PAIR_CONFIRM (PIN proof already authenticated the session)
+            let confirmCipher = try session.encryptFrame(msgType: .pairConfirm)
+            try await channel.writeOuterFrame(confirmCipher, isHandshake: false)
+            let peerConfirmCipher = try await channel.readOuterFrame(isHandshake: false, timeoutSeconds: 120.0)
+            let decodedConfirm = try session.decryptFrame(peerConfirmCipher)
+            guard decodedConfirm.msgType == .pairConfirm else {
+                throw ScratchSyncError.wireFormat
+            }
+
+            // 6. Finalize hybrid X25519 ∧ ML-KEM-1024 session_psk
+            var creds = try session.finalizeCredentials()
+            defer { creds.zeroizeSecrets() }
+            guard creds.peerID != identity.peerID else {
+                throw ScratchSyncError.invalidArgument
+            }
+
+            let savedPeer = try persistPairedPeer(
+                creds: creds,
+                peerName: targetName,
+                endpoints: directEndpoint.map { [$0] } ?? [],
+                bleHint: nil
+            )
+            session.close()
+            pairSession = nil
+            channel.close()
+            openedChannel = nil
+
+            let resolvedName = await runImmediatePostPairSync(peer: savedPeer, identity: identity)
+            pairingProgress = .succeeded(peerName: resolvedName, peerID: creds.peerID)
+            showPostPairNotification(peerID: creds.peerID, peerName: resolvedName)
+        } catch {
+            let msg = formatActionablePairingError(error, targetName: targetName, isPINMode: true)
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
+        }
+    }
+
     // MARK: - Show My QR Code (iOS as Pairing Responder)
 
-    public func startShowingMyQR(preferences: ScratchbufPreferences) {
-        guard !isLockedOrSuspended, preferences.peerSyncEnabled else { return }
+    public func startShowingMyQR(
+        preferences: ScratchbufPreferences,
+        store: ScratchbufStore? = nil
+    ) {
+        if let store {
+            boundStore = store
+        }
+        guard !isLockedOrSuspended, preferences.peerSyncEnabled else {
+            return
+        }
+        cancelActivePairingInternal()
+        isGeneratingLocalQR = true
+        defer { isGeneratingLocalQR = false }
+
         pairingErrorMessage = nil
+        pairingProgress = .idle
         guard let identity = loadOrCreateIdentity() else {
             pairingErrorMessage = "Could not load local sync identity."
             return
@@ -1721,7 +3327,7 @@ public final class ScratchbufPeerSyncManager {
         }
 
         do {
-            var ephemeralPSK = try ScratchbufSyncBridge.randomBytes32()
+            let ephemeralPSK = try ScratchbufSyncBridge.randomBytes32()
             let port = listeningPort ?? 0
             let endpoints = port > 0 ? LANTransportController.localPrivateEndpoints(port: port) : []
             let bleHint: String? = blePublishedPSM.map { "psm=\($0)" }
@@ -1737,11 +3343,8 @@ public final class ScratchbufPeerSyncManager {
             )
             let matrix = try ScratchbufSyncBridge.qrMatrix(for: uri)
 
-            if var oldPSK = responderQRPSK {
-                ScratchbufSyncBridge.zeroize(&oldPSK)
-            }
+            ScratchbufSyncBridge.zeroizeOptional(&responderQRPSK)
             responderQRPSK = ephemeralPSK
-            ScratchbufSyncBridge.zeroize(&ephemeralPSK)
             responderQRExpiresUptime = ProcessInfo.processInfo.systemUptime + 120.0
             responderPairFailures = 0
             localPairingQR = LocalPairingQRState(
@@ -1755,29 +3358,45 @@ public final class ScratchbufPeerSyncManager {
             pairingTimeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(120))
                 guard !Task.isCancelled, let self else { return }
-                self.stopShowingMyQR()
+                self.expireLocalQR()
             }
         } catch {
             pairingErrorMessage = error.localizedDescription
         }
     }
 
-    public func stopShowingMyQR() {
-        if var psk = responderQRPSK {
-            ScratchbufSyncBridge.zeroize(&psk)
-            responderQRPSK = nil
+    private func expireLocalQR() {
+        ScratchbufSyncBridge.zeroizeOptional(&responderQRPSK)
+        responderQRExpiresUptime = nil
+        responderPairFailures = 0
+        pairingTimeoutTask?.cancel()
+        pairingTimeoutTask = nil
+        if pendingPairingConfirmation == nil {
+            pairingErrorMessage = "QR code expired — tap Regenerate"
         }
+    }
+
+    public func stopShowingMyQR() {
+        ScratchbufSyncBridge.zeroizeOptional(&responderQRPSK)
         responderQRExpiresUptime = nil
         responderPairFailures = 0
         localPairingQR = nil
+        isGeneratingLocalQR = false
         pairingTimeoutTask?.cancel()
         pairingTimeoutTask = nil
+        if activePairingContext?.isResponder == true {
+            cancelActivePairingInternal()
+        }
     }
 
     // MARK: - Scan / Paste Pairing URI (iOS as Pairing Initiator)
 
-    public func startPairingWithURI(_ rawURI: String, preferences: ScratchbufPreferences) {
-        guard !isLockedOrSuspended else { return }
+    public func startPairingWithURI(
+        _ rawURI: String,
+        fromCameraQR: Bool = false,
+        preferences: ScratchbufPreferences,
+        store: ScratchbufStore? = nil
+    ) {
         pairingErrorMessage = nil
         cancelActivePairingInternal()
 
@@ -1785,44 +3404,63 @@ public final class ScratchbufPeerSyncManager {
         do {
             parsed = try ScratchbufSyncBridge.parsePairingURI(rawURI)
         } catch {
-            pairingErrorMessage = error.localizedDescription
+            let msg = error.localizedDescription
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
             return
         }
 
         let nowUnix = UInt64(max(0, Date().timeIntervalSince1970))
         if parsed.expiresUnix < nowUnix {
             parsed.zeroizeSecrets()
-            pairingErrorMessage = ScratchSyncError.handshakeExpired.localizedDescription
+            let msg = ScratchSyncError.handshakeExpired.localizedDescription
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
             return
         }
 
-        guard let identity = loadOrCreateIdentity() else {
+        guard let identity = ensurePeerSyncEnabledForPairing(preferences: preferences, store: store) else {
             parsed.zeroizeSecrets()
-            pairingErrorMessage = "Could not load device sync identity."
+            let msg = "Could not load device sync identity."
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
             return
         }
 
         if parsed.peerID == identity.peerID {
             parsed.zeroizeSecrets()
-            pairingErrorMessage = "Cannot pair a device with itself."
+            let msg = "Cannot pair a device with itself."
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
             return
         }
 
         isPairingInProgress = true
-        let parsedSnapshot = parsed
+        pairingProgress = .connecting
+        let parsedBox = MutablePairingURIBox(parsed)
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.runInitiatorPairingHandshake(parsed: parsedSnapshot, identity: identity)
+            guard let self else {
+                parsedBox.info.zeroizeSecrets()
+                return
+            }
+            await self.runInitiatorPairingHandshake(
+                box: parsedBox,
+                fromCameraQR: fromCameraQR,
+                identity: identity
+            )
         }
     }
 
     public func confirmActivePairing() {
-        guard let context = activePairingContext,
-              let pending = pendingPairingConfirmation else {
+        guard !isPairingInProgress,
+              let context = activePairingContext,
+              let pending = pendingPairingConfirmation,
+              let identity = loadOrCreateIdentity() else {
             return
         }
         isPairingInProgress = true
         pairingErrorMessage = nil
+        pairingProgress = .securing
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1832,7 +3470,11 @@ public final class ScratchbufPeerSyncManager {
             do {
                 let confirmCipher = try context.session.encryptFrame(msgType: .pairConfirm)
                 try await context.channel.writeOuterFrame(confirmCipher, isHandshake: false)
-                let peerConfirmCipher = try await context.channel.readOuterFrame(isHandshake: false)
+                let confirmTimeout = context.remainingConfirmTimeoutSeconds()
+                let peerConfirmCipher = try await context.channel.readOuterFrame(
+                    isHandshake: false,
+                    timeoutSeconds: confirmTimeout
+                )
                 let decoded = try context.session.decryptFrame(peerConfirmCipher)
                 guard decoded.msgType == .pairConfirm else {
                     throw ScratchSyncError.wireFormat
@@ -1841,50 +3483,29 @@ public final class ScratchbufPeerSyncManager {
                 var creds = try context.session.finalizeCredentials()
                 defer { creds.zeroizeSecrets() }
 
-                guard self.keychain.saveSessionPSK(creds.sessionPSK, peerID: creds.peerID) else {
-                    throw ScratchSyncError.cryptoFailure
-                }
-
-                let nowUnix = UInt64(max(0, Date().timeIntervalSince1970))
-                let pubBase64 = creds.remotePublicKey.base64EncodedString()
-                if let existingIdx = self.pairedPeers.firstIndex(where: { $0.peerID == creds.peerID }) {
-                    self.pairedPeers[existingIdx].name = pending.peerName
-                    self.pairedPeers[existingIdx].lastSeenUnix = nowUnix
-                    for ep in pending.endpoints where !self.pairedPeers[existingIdx].endpoints.contains(ep) {
-                        self.pairedPeers[existingIdx].endpoints.append(ep)
-                    }
-                    if let ble = pending.bleHint {
-                        self.pairedPeers[existingIdx].bleHint = ble
-                    }
-                } else {
-                    let record = PairedPeerRecord(
-                        peerID: creds.peerID,
-                        name: pending.peerName,
-                        publicKeyBase64: pubBase64,
-                        endpoints: pending.endpoints,
-                        bleHint: pending.bleHint,
-                        lastSeenUnix: nowUnix,
-                        createdUnix: nowUnix
-                    )
-                    self.pairedPeers.append(record)
-                }
-                self.storage.savePeers(self.pairedPeers)
-                self.lanController?.updatePairedPeerIDs(Set(self.pairedPeers.map(\.peerID)))
+                let savedPeer = try self.persistPairedPeer(
+                    creds: creds,
+                    peerName: pending.peerName,
+                    endpoints: pending.endpoints,
+                    bleHint: pending.bleHint
+                )
 
                 context.teardown()
                 self.activePairingContext = nil
                 self.pendingPairingConfirmation = nil
                 self.stopShowingMyQR()
-                self.boundStore?.showToast("Paired with \(pending.peerName)")
-                self.scheduleSyncSweep()
+
+                let resolvedName = await self.runImmediatePostPairSync(peer: savedPeer, identity: identity)
+                self.pairingProgress = .succeeded(peerName: resolvedName, peerID: creds.peerID)
+                self.showPostPairNotification(peerID: creds.peerID, peerName: resolvedName)
             } catch {
                 self.cancelActivePairingInternal()
                 if context.isResponder {
                     self.recordResponderPairingFailure()
                 }
-                if self.pairingErrorMessage == nil {
-                    self.pairingErrorMessage = error.localizedDescription
-                }
+                let msg = self.formatActionablePairingError(error, targetName: pending.peerName, isPINMode: false)
+                self.pairingErrorMessage = msg
+                self.pairingProgress = .failed(message: msg)
             }
         }
     }
@@ -1892,6 +3513,7 @@ public final class ScratchbufPeerSyncManager {
     public func cancelActivePairing() {
         cancelActivePairingInternal()
         pairingErrorMessage = nil
+        pairingProgress = .idle
     }
 
     private func cancelActivePairingInternal() {
@@ -1901,78 +3523,143 @@ public final class ScratchbufPeerSyncManager {
         isPairingInProgress = false
     }
 
-    private func runInitiatorPairingHandshake(parsed: PairingURIInfo, identity: SyncKeypair) async {
-        var mutableParsed = parsed
+    private func runInitiatorPairingHandshake(
+        box: MutablePairingURIBox,
+        fromCameraQR: Bool,
+        identity: SyncKeypair
+    ) async {
+        var openedChannel: TCPFramedChannel?
+        var pairSession: ScratchPairSession?
+        var handedOff = false
+        let targetName = box.info.deviceName
         defer {
-            mutableParsed.zeroizeSecrets()
+            box.info.zeroizeSecrets()
+            if !handedOff {
+                pairSession?.close()
+                openedChannel?.close()
+            }
+        }
+
+        guard !isLockedOrSuspended else {
+            isPairingInProgress = false
+            return
         }
 
         do {
-            let channel = try await openPairingChannel(for: mutableParsed)
-            let pairSession = try ScratchPairSession(
+            let channel = try await openPairingChannel(for: box.info)
+            openedChannel = channel
+            pairingProgress = .securing
+
+            let session = try ScratchPairSession(
                 initiatorLocalPrivateKey: identity.privateKey,
                 localPublicKey: identity.publicKey,
-                expectedRemotePublicKey: mutableParsed.publicKey,
-                qrPSK: mutableParsed.qrPSK
+                expectedRemotePublicKey: box.info.publicKey,
+                qrPSK: box.info.qrPSK
             )
-            // Zeroize qrPSK immediately now that `ScratchPairSession` has absorbed it.
-            mutableParsed.zeroizeSecrets()
+            pairSession = session
+            // Zeroize qrPSK immediately (unique owner inside box) now that `ScratchPairSession` has absorbed it.
+            box.info.zeroizeSecrets()
 
             // XXpsk3 3-message handshake
-            let msg1 = try pairSession.writeHandshake()
+            let msg1 = try session.writeHandshake()
             try await channel.writeOuterFrame(msg1, isHandshake: true)
 
             let msg2 = try await channel.readOuterFrame(isHandshake: true)
-            try pairSession.readHandshake(msg2)
+            try session.readHandshake(msg2)
 
-            let msg3 = try pairSession.writeHandshake()
+            let msg3 = try session.writeHandshake()
             try await channel.writeOuterFrame(msg3, isHandshake: true)
 
-            guard pairSession.isHandshakeDone else {
-                channel.close()
-                pairSession.close()
+            guard session.isHandshakeDone else {
                 throw ScratchSyncError.cryptoFailure
             }
 
-            // Exchange encrypted PairNonce frames before computing SAS
-            let nonceCipher = try pairSession.encryptFrame(msgType: .pairNonce)
+            // Exchange encrypted PairNonce frames before PQ KEM
+            let nonceCipher = try session.encryptFrame(msgType: .pairNonce)
             try await channel.writeOuterFrame(nonceCipher, isHandshake: false)
 
             let remoteNonceCipher = try await channel.readOuterFrame(isHandshake: false)
-            let remoteNonceFrame = try pairSession.decryptFrame(remoteNonceCipher)
+            let remoteNonceFrame = try session.decryptFrame(remoteNonceCipher)
             guard remoteNonceFrame.msgType == .pairNonce else {
-                channel.close()
-                pairSession.close()
                 throw ScratchSyncError.wireFormat
             }
 
-            let sasWords = try pairSession.sasWords()
-            guard sasWords.count == 6 else {
-                channel.close()
-                pairSession.close()
-                throw ScratchSyncError.cryptoFailure
-            }
+            // Mandatory Hybrid PQ ML-KEM-1024 exchange (`PAIR_PQ_EK` -> `PAIR_PQ_CT`)
+            let pqEK = try session.buildPQEKFrame()
+            try await channel.writeOuterFrame(pqEK, isHandshake: false)
+            let pqCT = try await channel.readOuterFrame(isHandshake: false)
+            try session.processPQCTFrame(pqCT)
 
-            activePairingContext = ActivePairingContext(
-                session: pairSession,
-                channel: channel,
-                peerName: mutableParsed.deviceName,
-                endpoints: mutableParsed.endpoints,
-                bleHint: mutableParsed.bleHint,
-                isResponder: false
+            let remainingTTL = max(
+                15.0,
+                min(120.0, TimeInterval(box.info.expiresUnix) - Date().timeIntervalSince1970)
             )
-            pendingPairingConfirmation = PendingPairingConfirmation(
-                peerID: mutableParsed.peerID,
-                peerName: mutableParsed.deviceName,
-                sasWords: sasWords,
-                endpoints: mutableParsed.endpoints,
-                bleHint: mutableParsed.bleHint,
-                isResponder: false
-            )
-            isPairingInProgress = false
+
+            if fromCameraQR {
+                // One-Scan Camera QR: auto-confirm immediately (zero extra taps after scanning!)
+                let confirmCipher = try session.encryptFrame(msgType: .pairConfirm)
+                try await channel.writeOuterFrame(confirmCipher, isHandshake: false)
+                let peerConfirmCipher = try await channel.readOuterFrame(
+                    isHandshake: false,
+                    timeoutSeconds: remainingTTL
+                )
+                let decodedConfirm = try session.decryptFrame(peerConfirmCipher)
+                guard decodedConfirm.msgType == .pairConfirm else {
+                    throw ScratchSyncError.wireFormat
+                }
+
+                var creds = try session.finalizeCredentials()
+                defer { creds.zeroizeSecrets() }
+
+                let savedPeer = try persistPairedPeer(
+                    creds: creds,
+                    peerName: box.info.deviceName,
+                    endpoints: box.info.endpoints,
+                    bleHint: box.info.bleHint
+                )
+                session.close()
+                pairSession = nil
+                channel.close()
+                openedChannel = nil
+
+                let resolvedName = await runImmediatePostPairSync(peer: savedPeer, identity: identity)
+                pairingProgress = .succeeded(peerName: resolvedName, peerID: creds.peerID)
+                isPairingInProgress = false
+                showPostPairNotification(peerID: creds.peerID, peerName: resolvedName)
+            } else {
+                // Manual URI paste retains interactive 6-word SAS verification
+                let sasWords = try session.sasWords()
+                guard sasWords.count == 6 else {
+                    throw ScratchSyncError.cryptoFailure
+                }
+
+                let expiresUptime = ProcessInfo.processInfo.systemUptime + remainingTTL
+                activePairingContext = ActivePairingContext(
+                    session: session,
+                    channel: channel,
+                    peerName: box.info.deviceName,
+                    endpoints: box.info.endpoints,
+                    bleHint: box.info.bleHint,
+                    isResponder: false,
+                    expiresUptime: expiresUptime
+                )
+                handedOff = true
+                pendingPairingConfirmation = PendingPairingConfirmation(
+                    peerID: box.info.peerID,
+                    peerName: box.info.deviceName,
+                    sasWords: sasWords,
+                    endpoints: box.info.endpoints,
+                    bleHint: box.info.bleHint,
+                    isResponder: false
+                )
+                pairingProgress = .idle
+                isPairingInProgress = false
+            }
         } catch {
             isPairingInProgress = false
-            pairingErrorMessage = error.localizedDescription
+            let msg = formatActionablePairingError(error, targetName: targetName, isPINMode: false)
+            pairingErrorMessage = msg
+            pairingProgress = .failed(message: msg)
         }
     }
 
@@ -1985,10 +3672,10 @@ public final class ScratchbufPeerSyncManager {
         let lan = lanController ?? LANTransportController(
             onListeningPort: { _ in },
             onInboundConnection: { _ in },
-            onDiscoveredPeersUpdated: { _ in }
+            onDiscoveredPeersUpdated: { _, _ in }
         )
         var lastError: Error = TransportChannelError.connectionFailed(
-            "Could not reach \(parsed.deviceName). Ensure both devices are on the same network or reachable by endpoint."
+            "Could not reach \(parsed.deviceName)."
         )
         for endpoint in parsed.endpoints {
             do {
@@ -2045,11 +3732,13 @@ public final class ScratchbufPeerSyncManager {
                     await self.handleInboundChannel(channel)
                 }
             },
-            onDiscoveredPeersUpdated: { [weak self] discoveredPeers in
+            onDiscoveredPeersUpdated: { [weak self] discoveredPeers, metadata in
                 Task { @MainActor [weak self] in
                     guard let self, !self.isLockedOrSuspended else { return }
                     let previous = self.discoveredLANPeerIDs
                     self.discoveredLANPeerIDs = discoveredPeers
+                    self.rawDiscoveredLANPeers = metadata
+                    self.recomputeNearbyPairablePeers()
                     let newlyDiscovered = discoveredPeers.subtracting(previous)
                     if !newlyDiscovered.isEmpty,
                        self.pairedPeers.contains(where: { newlyDiscovered.contains($0.peerID) }) {
@@ -2063,53 +3752,66 @@ public final class ScratchbufPeerSyncManager {
             localPeerID: identity.peerID,
             deviceName: effectiveDeviceName(preferences: preferences),
             enableBonjourDiscovery: preferences.peerSyncMdnsEnabled,
-            pairedPeerIDs: Set(pairedPeers.map(\.peerID))
+            pairedPeerIDs: Set(pairedPeers.map(\.peerID)),
+            readyToPair: isAdvertisingReadyToPair
         )
     }
 
     private func updateBluetoothTransport(preferences: ScratchbufPreferences) {
         #if canImport(CoreBluetooth)
         if preferences.peerSyncEnabled && preferences.peerSyncBluetoothEnabled && !isLockedOrSuspended {
-            guard bleController == nil else { return }
-            let controller = BLETransportController(
-                onPublishedPSM: { [weak self] psm in
-                    Task { @MainActor [weak self] in
-                        guard let self, !self.isLockedOrSuspended else { return }
-                        self.blePublishedPSM = psm
-                    }
-                },
-                onInboundChannel: { [weak self] channel in
-                    Task { @MainActor [weak self] in
-                        guard let self else {
-                            channel.close()
-                            return
-                        }
-                        await self.handleInboundChannel(channel)
-                    }
-                },
-                onOutboundChannel: { [weak self] channel in
-                    Task { @MainActor [weak self] in
-                        guard let self else {
-                            channel.close()
-                            return
-                        }
-                        await self.handleOutboundBLEChannel(channel)
-                    }
-                }
-            )
-            bleController = controller
-            controller.start()
+            startBluetoothTransportIfNeeded()
         } else {
-            bleController?.stop()
-            bleController = nil
-            blePublishedPSM = nil
+            stopBluetoothTransport()
         }
         #else
         _ = preferences
         #endif
     }
 
-    // MARK: - Inbound Connection Dispatcher (48B XXpsk3 Pairing vs 96B IKpsk2 Sync)
+    #if canImport(CoreBluetooth)
+    private func startBluetoothTransportIfNeeded() {
+        guard bleController == nil else { return }
+        let controller = BLETransportController(
+            onPublishedPSM: { [weak self] psm in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isLockedOrSuspended else { return }
+                    self.blePublishedPSM = psm
+                }
+            },
+            onInboundChannel: { [weak self] channel in
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        channel.close()
+                        return
+                    }
+                    await self.handleInboundChannel(channel)
+                }
+            },
+            onOutboundChannel: { [weak self] channel, peripheralID, psm in
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        channel.close()
+                        return
+                    }
+                    await self.handleOutboundBLEChannel(channel, peripheralID: peripheralID, psm: psm)
+                }
+            }
+        )
+        bleController = controller
+        controller.start()
+    }
+
+    private func stopBluetoothTransport() {
+        bleController?.stop()
+        bleController = nil
+        blePublishedPSM = nil
+        blePeerIDByPeripheral.removeAll()
+        bleAttemptIndexByPeripheral.removeAll()
+    }
+    #endif
+
+    // MARK: - Inbound Connection Dispatcher (33B SPAKE2 PIN vs 48B XXpsk3 QR vs 96B IKpsk2 Sync)
 
     private func handleInboundChannel(_ channel: any FramedByteChannel) async {
         guard !isLockedOrSuspended,
@@ -2121,15 +3823,138 @@ public final class ScratchbufPeerSyncManager {
 
         do {
             let firstFrame = try await channel.readOuterFrame(isHandshake: true)
-            if firstFrame.count == 48 {
+            if firstFrame.count == ScratchSyncConstants.pakeMsgLength
+                && firstFrame.first == ScratchSyncConstants.pakeFrameTag {
+                await handleInboundPakePairing(peerMsg33: firstFrame, channel: channel, identity: identity)
+            } else if firstFrame.count == ScratchSyncConstants.xxpsk3Msg1Length {
                 await handleInboundPairing(msg1: firstFrame, channel: channel, identity: identity)
-            } else if firstFrame.count == 96 {
+            } else if firstFrame.count == ScratchSyncConstants.ikpsk2Msg1Length {
                 await handleInboundSync(msg1: firstFrame, channel: channel, identity: identity)
             } else {
                 channel.close()
             }
         } catch {
             channel.close()
+        }
+    }
+
+    private func handleInboundPakePairing(
+        peerMsg33: Data,
+        channel: any FramedByteChannel,
+        identity: SyncKeypair
+    ) async {
+        guard let pinData = responderPINBytes,
+              let expiresUptime = responderPINExpiresUptime,
+              !isHandlingInboundPake,
+              activePairingContext == nil else {
+            channel.close()
+            return
+        }
+        guard ProcessInfo.processInfo.systemUptime <= expiresUptime else {
+            expirePairingPIN()
+            channel.close()
+            return
+        }
+
+        isHandlingInboundPake = true
+        isPairingInProgress = true
+        pairingProgress = .securing
+
+        var pakeSession: ScratchPakeSession?
+        var pairSession: ScratchPairSession?
+        var didAuthenticateMsg3 = false
+        defer {
+            pakeSession?.close()
+            pairSession?.close()
+            channel.close()
+            isHandlingInboundPake = false
+            isPairingInProgress = false
+        }
+
+        do {
+            let pinString = String(decoding: pinData, as: UTF8.self)
+            let pake = try ScratchPakeSession(responderPIN: pinString, peerMsg33: peerMsg33)
+            pakeSession = pake
+            try await channel.writeOuterFrame(pake.localMessage, isHandshake: true)
+
+            var pakeResult = try pake.finishResponder()
+            defer { ScratchbufSyncBridge.zeroize(&pakeResult.pakePSK) }
+            pake.close()
+
+            let session = try ScratchPairSession(
+                pakeResponderPrivateKey: identity.privateKey,
+                pakePSK: pakeResult.pakePSK,
+                prologue: pakeResult.prologue
+            )
+            pairSession = session
+            ScratchbufSyncBridge.zeroize(&pakeResult.pakePSK)
+
+            // 3-message PAKE-bound XXpsk3 handshake
+            let msg1 = try await channel.readOuterFrame(isHandshake: true)
+            try session.readHandshake(msg1)
+            let msg2 = try session.writeHandshake()
+            try await channel.writeOuterFrame(msg2, isHandshake: true)
+            let msg3 = try await channel.readOuterFrame(isHandshake: true)
+            try session.readHandshake(msg3)
+            guard session.isHandshakeDone else {
+                throw ScratchSyncError.cryptoFailure
+            }
+
+            // CRITICAL: Single-use PIN consumption STRICTLY AFTER XXpsk3 msg3 succeeds!
+            didAuthenticateMsg3 = true
+            channel.markAuthenticated()
+            consumeActivePairingPINOnSuccess()
+
+            // Encrypted PAIR_NONCE exchange
+            let remoteNonceCipher = try await channel.readOuterFrame(isHandshake: false)
+            let remoteNonceFrame = try session.decryptFrame(remoteNonceCipher)
+            guard remoteNonceFrame.msgType == .pairNonce else {
+                throw ScratchSyncError.wireFormat
+            }
+            let localNonceCipher = try session.encryptFrame(msgType: .pairNonce)
+            try await channel.writeOuterFrame(localNonceCipher, isHandshake: false)
+
+            // Mandatory Hybrid PQ ML-KEM-1024 exchange (`PAIR_PQ_EK` -> `PAIR_PQ_CT`)
+            let pqEK = try await channel.readOuterFrame(isHandshake: false)
+            let pqCT = try session.processPQEKAndBuildCTFrame(pqEK)
+            try await channel.writeOuterFrame(pqCT, isHandshake: false)
+
+            // Auto PAIR_CONFIRM (up to remaining 120s TTL)
+            let localConfirm = try session.encryptFrame(msgType: .pairConfirm)
+            try await channel.writeOuterFrame(localConfirm, isHandshake: false)
+            let peerConfirmCipher = try await channel.readOuterFrame(isHandshake: false, timeoutSeconds: 120.0)
+            let peerConfirm = try session.decryptFrame(peerConfirmCipher)
+            guard peerConfirm.msgType == .pairConfirm else {
+                throw ScratchSyncError.wireFormat
+            }
+
+            var creds = try session.finalizeCredentials()
+            defer { creds.zeroizeSecrets() }
+            guard creds.peerID != identity.peerID else {
+                throw ScratchSyncError.invalidArgument
+            }
+
+            let savedPeer = try persistPairedPeer(
+                creds: creds,
+                peerName: "New Paired Device",
+                endpoints: [],
+                bleHint: nil
+            )
+            session.close()
+            pairSession = nil
+            channel.close()
+
+            let resolvedName = await waitBrieflyForResponderPostPairSync(peer: savedPeer, identity: identity)
+            pairingProgress = .succeeded(peerName: resolvedName, peerID: creds.peerID)
+            showPostPairNotification(peerID: creds.peerID, peerName: resolvedName)
+        } catch {
+            if !didAuthenticateMsg3 {
+                recordResponderPINFailure()
+            } else {
+                let msg = formatActionablePairingError(error, targetName: "other device", isPINMode: true)
+                pairingErrorMessage = msg
+                pairingProgress = .failed(message: msg)
+            }
         }
     }
 
@@ -2141,31 +3966,42 @@ public final class ScratchbufPeerSyncManager {
         }
     }
 
+    private func makeResponderPairSession(identity: SyncKeypair) throws -> ScratchPairSession? {
+        guard let qrPSK = responderQRPSK else { return nil }
+        return try ScratchPairSession(
+            responderLocalPrivateKey: identity.privateKey,
+            localPublicKey: identity.publicKey,
+            qrPSK: qrPSK
+        )
+    }
+
     private func handleInboundPairing(
         msg1: Data,
         channel: any FramedByteChannel,
         identity: SyncKeypair
     ) async {
-        guard let qrPSK = responderQRPSK,
+        guard responderQRPSK != nil,
               let expiresUptime = responderQRExpiresUptime,
               activePairingContext == nil else {
             channel.close()
             return
         }
         guard ProcessInfo.processInfo.systemUptime <= expiresUptime else {
-            stopShowingMyQR()
+            expireLocalQR()
             channel.close()
             return
         }
 
         var createdSession: ScratchPairSession?
         do {
-            let pairSession = try ScratchPairSession(
-                responderLocalPrivateKey: identity.privateKey,
-                localPublicKey: identity.publicKey,
-                qrPSK: qrPSK
-            )
+            guard let pairSession = try makeResponderPairSession(identity: identity) else {
+                channel.close()
+                return
+            }
             createdSession = pairSession
+            pairingProgress = .securing
+            isPairingInProgress = true
+
             try pairSession.readHandshake(msg1)
             let msg2 = try pairSession.writeHandshake()
             try await channel.writeOuterFrame(msg2, isHandshake: true)
@@ -2185,20 +4021,35 @@ public final class ScratchbufPeerSyncManager {
             let localNonceCipher = try pairSession.encryptFrame(msgType: .pairNonce)
             try await channel.writeOuterFrame(localNonceCipher, isHandshake: false)
 
+            // Mandatory Hybrid PQ ML-KEM-1024 exchange (`PAIR_PQ_EK` -> `PAIR_PQ_CT`)
+            let pqEK = try await channel.readOuterFrame(isHandshake: false)
+            let pqCT = try pairSession.processPQEKAndBuildCTFrame(pqEK)
+            try await channel.writeOuterFrame(pqCT, isHandshake: false)
+
             let sasWords = try pairSession.sasWords()
             guard sasWords.count == 6 else {
                 throw ScratchSyncError.cryptoFailure
             }
 
             channel.markAuthenticated()
-            activePairingContext = ActivePairingContext(
+            let remainingTTL = max(15.0, min(120.0, expiresUptime - ProcessInfo.processInfo.systemUptime))
+            ScratchbufSyncBridge.zeroizeOptional(&responderQRPSK)
+            responderQRExpiresUptime = nil
+            pairingTimeoutTask?.cancel()
+            pairingTimeoutTask = nil
+
+            let ctx = ActivePairingContext(
                 session: pairSession,
                 channel: channel,
                 peerName: "New Paired Device",
                 endpoints: [],
                 bleHint: nil,
-                isResponder: true
+                isResponder: true,
+                expiresUptime: ProcessInfo.processInfo.systemUptime + remainingTTL
             )
+            activePairingContext = ctx
+            // Display 6 SAS words while auto-sending Responder PAIR_CONFIRM & waiting up to 120s
+            // (instant for One-Scan Camera QR; stays visible for manual-paste peers!).
             pendingPairingConfirmation = PendingPairingConfirmation(
                 peerID: "pending",
                 peerName: "New Paired Device",
@@ -2207,14 +4058,56 @@ public final class ScratchbufPeerSyncManager {
                 bleHint: nil,
                 isResponder: true
             )
+
+            let localConfirm = try pairSession.encryptFrame(msgType: .pairConfirm)
+            try await channel.writeOuterFrame(localConfirm, isHandshake: false)
+
+            let peerConfirmCipher = try await channel.readOuterFrame(
+                isHandshake: false,
+                timeoutSeconds: remainingTTL
+            )
+            let decodedConfirm = try pairSession.decryptFrame(peerConfirmCipher)
+            guard decodedConfirm.msgType == .pairConfirm else {
+                throw ScratchSyncError.wireFormat
+            }
+
+            var creds = try pairSession.finalizeCredentials()
+            defer { creds.zeroizeSecrets() }
+
+            let savedPeer = try persistPairedPeer(
+                creds: creds,
+                peerName: "New Paired Device",
+                endpoints: [],
+                bleHint: nil
+            )
+
+            ctx.teardown()
+            activePairingContext = nil
+            pendingPairingConfirmation = nil
+            stopShowingMyQR()
+            isPairingInProgress = false
+
+            let resolvedName = await waitBrieflyForResponderPostPairSync(peer: savedPeer, identity: identity)
+            pairingProgress = .succeeded(peerName: resolvedName, peerID: creds.peerID)
+            showPostPairNotification(peerID: creds.peerID, peerName: resolvedName)
         } catch {
             createdSession?.close()
             channel.close()
+            if activePairingContext?.isResponder == true {
+                activePairingContext = nil
+                pendingPairingConfirmation = nil
+            }
+            isPairingInProgress = false
             recordResponderPairingFailure()
+            if pairingErrorMessage == nil {
+                let msg = formatActionablePairingError(error, targetName: "other device", isPINMode: false)
+                pairingErrorMessage = msg
+                pairingProgress = .failed(message: msg)
+            }
         }
     }
 
-    // MARK: - Sync Sweep & Outbound Dialing
+    // MARK: - Sync Sweep & Bounded Concurrent Outbound Dialing
 
     private func scheduleSyncSweep() {
         guard !isLockedOrSuspended, boundPreferences?.peerSyncEnabled == true else { return }
@@ -2225,12 +4118,63 @@ public final class ScratchbufPeerSyncManager {
         }
     }
 
+    private func scheduleFollowUpSyncSweep() {
+        guard !isLockedOrSuspended, boundPreferences?.peerSyncEnabled == true else { return }
+        followUpSyncTask?.cancel()
+        followUpSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self, !self.isLockedOrSuspended else { return }
+            await self.syncAllPeersNow()
+        }
+    }
+
+    private func syncSinglePeer(peer: PairedPeerRecord, identity: SyncKeypair) async -> Result<Void, Error>? {
+        guard !Task.isCancelled, !isLockedOrSuspended else { return nil }
+        guard activeSyncSessions[peer.peerID] == nil else { return nil }
+        guard let remotePK = peer.publicKeyData,
+              var sessionPSK = keychain.loadSessionPSK(peerID: peer.peerID) else {
+            return nil
+        }
+        defer { ScratchbufSyncBridge.zeroize(&sessionPSK) }
+
+        let entry = ActiveSyncSessionEntry(isOutbound: true)
+        activeSyncSessions[peer.peerID] = entry
+        defer {
+            if activeSyncSessions[peer.peerID]?.id == entry.id {
+                activeSyncSessions.removeValue(forKey: peer.peerID)
+            }
+        }
+
+        do {
+            let channel = try await dialPeerForSync(peer: peer)
+            defer { channel.close() }
+            // Check if preempted by an inbound tie-breaker or lock while dialing.
+            guard !Task.isCancelled,
+                  !isLockedOrSuspended,
+                  activeSyncSessions[peer.peerID]?.id == entry.id else {
+                return nil
+            }
+            entry.channel = channel
+            try await runInitiatorSyncSession(
+                peer: peer,
+                remotePK: remotePK,
+                sessionPSK: sessionPSK,
+                identity: identity,
+                channel: channel
+            )
+            return .success(())
+        } catch {
+            return .failure(error)
+        }
+    }
+
     private func syncAllPeersNow() async {
         guard !isLockedOrSuspended,
               boundPreferences?.peerSyncEnabled == true,
               let identity = loadOrCreateIdentity() else {
             return
         }
+        flushPendingVersionVector()
         let peersSnapshot = pairedPeers
         guard !peersSnapshot.isEmpty else {
             status = isListening ? .listening : .offline
@@ -2241,31 +4185,37 @@ public final class ScratchbufPeerSyncManager {
         var anySucceeded = false
         var lastErrorMsg: String?
 
-        for peer in peersSnapshot {
-            guard !isLockedOrSuspended else { return }
-            guard !activeSyncPeerIDs.contains(peer.peerID) else { continue }
-            guard let remotePK = peer.publicKeyData,
-                  var sessionPSK = keychain.loadSessionPSK(peerID: peer.peerID) else {
-                continue
+        // Dial independent peers concurrently (bounded to maxConcurrentPeerDials) while serializing
+        // all state mutations and buffer merges on @MainActor.
+        await withTaskGroup(of: Result<Void, Error>?.self) { group in
+            var nextIdx = 0
+            let initialBatch = min(Self.maxConcurrentPeerDials, peersSnapshot.count)
+            while nextIdx < initialBatch {
+                let peer = peersSnapshot[nextIdx]
+                nextIdx += 1
+                group.addTask { @MainActor [weak self] in
+                    guard let self else { return nil }
+                    return await self.syncSinglePeer(peer: peer, identity: identity)
+                }
             }
-            defer { ScratchbufSyncBridge.zeroize(&sessionPSK) }
 
-            activeSyncPeerIDs.insert(peer.peerID)
-            defer { activeSyncPeerIDs.remove(peer.peerID) }
-
-            do {
-                let channel = try await dialPeerForSync(peer: peer)
-                defer { channel.close() }
-                try await runInitiatorSyncSession(
-                    peer: peer,
-                    remotePK: remotePK,
-                    sessionPSK: sessionPSK,
-                    identity: identity,
-                    channel: channel
-                )
-                anySucceeded = true
-            } catch {
-                lastErrorMsg = error.localizedDescription
+            while let outcome = await group.next() {
+                if let outcome {
+                    switch outcome {
+                    case .success:
+                        anySucceeded = true
+                    case .failure(let err):
+                        lastErrorMsg = err.localizedDescription
+                    }
+                }
+                if nextIdx < peersSnapshot.count && !isLockedOrSuspended && !Task.isCancelled {
+                    let peer = peersSnapshot[nextIdx]
+                    nextIdx += 1
+                    group.addTask { @MainActor [weak self] in
+                        guard let self else { return nil }
+                        return await self.syncSinglePeer(peer: peer, identity: identity)
+                    }
+                }
             }
         }
 
@@ -2293,7 +4243,7 @@ public final class ScratchbufPeerSyncManager {
         let lan = lanController ?? LANTransportController(
             onListeningPort: { _ in },
             onInboundConnection: { _ in },
-            onDiscoveredPeersUpdated: { _ in }
+            onDiscoveredPeersUpdated: { _, _ in }
         )
         var lastError: Error = TransportChannelError.connectionFailed("Peer \(peer.name) is unreachable.")
         for endpoint in peer.endpoints {
@@ -2307,7 +4257,36 @@ public final class ScratchbufPeerSyncManager {
     }
 
     #if canImport(CoreBluetooth)
-    private func handleOutboundBLEChannel(_ channel: L2CAPStreamFramedChannel) async {
+    private func selectBLECandidatePeer(peripheralID: UUID, psm: UInt16) -> PairedPeerRecord? {
+        let available = pairedPeers.filter { activeSyncSessions[$0.peerID] == nil }
+        guard !available.isEmpty else { return nil }
+
+        // 1. Prefer previously matched peer for this BLE peripheral identifier.
+        if let knownPeerID = blePeerIDByPeripheral[peripheralID],
+           let known = available.first(where: { $0.peerID == knownPeerID }) {
+            return known
+        }
+
+        // 2. Prefer peer whose paired `bleHint` matches the discovered PSM (when unique or unattempted).
+        let psmHint = "psm=\(psm)"
+        let ordered = available.sorted { lhs, rhs in
+            let lhsMatches = (lhs.bleHint == psmHint)
+            let rhsMatches = (rhs.bleHint == psmHint)
+            if lhsMatches != rhsMatches {
+                return lhsMatches
+            }
+            return lhs.lastSeenUnix > rhs.lastSeenUnix
+        }
+
+        let attemptIdx = bleAttemptIndexByPeripheral[peripheralID] ?? 0
+        return ordered[attemptIdx % ordered.count]
+    }
+
+    private func handleOutboundBLEChannel(
+        _ channel: L2CAPStreamFramedChannel,
+        peripheralID: UUID,
+        psm: UInt16
+    ) async {
         defer { channel.close() }
         guard !isLockedOrSuspended,
               boundPreferences?.peerSyncEnabled == true,
@@ -2315,21 +4294,46 @@ public final class ScratchbufPeerSyncManager {
               let identity = loadOrCreateIdentity() else {
             return
         }
-        // Try our paired peers over the opened L2CAP channel (most recently seen first).
-        let candidates = pairedPeers.sorted { $0.lastSeenUnix > $1.lastSeenUnix }
-        guard let peer = candidates.first,
+        guard let peer = selectBLECandidatePeer(peripheralID: peripheralID, psm: psm),
               let remotePK = peer.publicKeyData,
               var sessionPSK = keychain.loadSessionPSK(peerID: peer.peerID) else {
             return
         }
         defer { ScratchbufSyncBridge.zeroize(&sessionPSK) }
-        try? await runInitiatorSyncSession(
-            peer: peer,
-            remotePK: remotePK,
-            sessionPSK: sessionPSK,
-            identity: identity,
-            channel: channel
-        )
+
+        let entry = ActiveSyncSessionEntry(isOutbound: true, channel: channel)
+        activeSyncSessions[peer.peerID] = entry
+        defer {
+            if activeSyncSessions[peer.peerID]?.id == entry.id {
+                activeSyncSessions.removeValue(forKey: peer.peerID)
+            }
+        }
+
+        do {
+            try await runInitiatorSyncSession(
+                peer: peer,
+                remotePK: remotePK,
+                sessionPSK: sessionPSK,
+                identity: identity,
+                channel: channel
+            )
+            blePeerIDByPeripheral[peripheralID] = peer.peerID
+            bleAttemptIndexByPeripheral.removeValue(forKey: peripheralID)
+            let now = Date()
+            lastSyncedAt = now
+            if case .conflict = status {
+                // Preserve visible conflict banner.
+            } else {
+                status = .synced(now)
+            }
+        } catch {
+            // Advance candidate rotation so multi-peer BLE tries the next paired peer on reconnect.
+            if blePeerIDByPeripheral[peripheralID] == peer.peerID {
+                blePeerIDByPeripheral.removeValue(forKey: peripheralID)
+            }
+            let nextAttempt = (bleAttemptIndexByPeripheral[peripheralID] ?? 0) + 1
+            bleAttemptIndexByPeripheral[peripheralID] = nextAttempt
+        }
     }
     #endif
 
@@ -2357,7 +4361,13 @@ public final class ScratchbufPeerSyncManager {
         let msg2 = try await channel.readOuterFrame(isHandshake: true)
         try session.initiatorReadMsg2(msg2)
 
-        // 2. Mandatory HELLO (seq 0)
+        // 1b. Mandatory per-session Hybrid PQ-PFS ML-KEM-1024 exchange (`seq = 0`, BEFORE HELLO)
+        let pqKemEK = try session.buildPQKemEKFrame()
+        try await channel.writeOuterFrame(pqKemEK, isHandshake: false)
+        let pqKemCT = try await channel.readOuterFrame(isHandshake: false)
+        try session.processPQKemCTFrame(pqKemCT)
+
+        // 2. Mandatory HELLO (`seq = 1` under hybrid X25519 ∧ ML-KEM-1024 keys)
         let hello = WireHelloPayload(
             peerID: identity.peerID,
             name: boundPreferences.map { effectiveDeviceName(preferences: $0) } ?? "iPhone",
@@ -2372,8 +4382,9 @@ public final class ScratchbufPeerSyncManager {
             throw ScratchSyncError.cryptoFailure
         }
 
-        // 3. Exchange SYNC_OFFER
-        let localOffer = makeLocalSyncOffer()
+        // 3. Freeze preSyncSnapshot BEFORE making local SYNC_OFFER (prevents live-edit races!)
+        let preSyncSnapshot = captureLocalBufferSnapshot(forPeerID: peer.peerID)
+        let localOffer = makeLocalSyncOffer(from: preSyncSnapshot)
         try await sendSyncJSON(session: session, channel: channel, msgType: .syncOffer, value: localOffer)
         let remoteOfferFrame = try await receiveSyncFrame(session: session, channel: channel)
         guard remoteOfferFrame.msgType == .syncOffer,
@@ -2381,7 +4392,7 @@ public final class ScratchbufPeerSyncManager {
             throw ScratchSyncError.wireFormat
         }
 
-        let needBuffer = (remoteOffer.stateSHA256 != localOffer.stateSHA256)
+        let needBuffer = (remoteOffer.stateSHA256 != preSyncSnapshot.stateSHA256)
         let missingAttachments = missingAttachmentsFromOffer(remoteOffer.attachments)
 
         // 4. Send SYNC_REQUEST & Receive Peer's SYNC_REQUEST
@@ -2393,13 +4404,23 @@ public final class ScratchbufPeerSyncManager {
             throw ScratchSyncError.wireFormat
         }
 
-        // 5. Exchange SYNC_BUFFER if requested
+        // 5. Exchange SYNC_BUFFER if requested (or merge VV/HLC + pin base on equal-text short-circuit)
         if peerReq.wantBuffer {
-            try await sendLocalBuffer(session: session, channel: channel)
+            try await sendLocalBuffer(session: session, channel: channel, snapshot: preSyncSnapshot)
         }
         if myReq.wantBuffer {
             let remoteBuf = try await receiveRemoteBuffer(session: session, channel: channel)
-            applyRemoteBuffer(remotePeerID: peer.peerID, remoteBuffer: remoteBuf)
+            applyRemoteBuffer(
+                remotePeerID: peer.peerID,
+                remoteBuffer: remoteBuf,
+                preSyncSnapshot: preSyncSnapshot
+            )
+        } else {
+            handleEqualTextShortCircuit(
+                remotePeerID: peer.peerID,
+                remoteOffer: remoteOffer,
+                snapshot: preSyncSnapshot
+            )
         }
 
         // 6. Pull-only attachment transfers (strictly validated + SHA-256 verified)
@@ -2441,13 +4462,6 @@ public final class ScratchbufPeerSyncManager {
             let remotePK = try session.responderReadMsg1ExtractPeerPK(msg1)
             let remotePeerID = try ScratchbufSyncBridge.peerID(for: remotePK)
 
-            // Simultaneous-dial tie-breaker: if we already have an active outbound dial to this peer
-            // and `shouldKeepOutbound(local, remote)` is true, drop the duplicate inbound channel.
-            if activeSyncPeerIDs.contains(remotePeerID),
-               ScratchbufSyncBridge.shouldKeepOutbound(localID: identity.peerID, remoteID: remotePeerID) {
-                return
-            }
-
             guard let peer = pairedPeers.first(where: { $0.peerID == remotePeerID }),
                   var peerPSK = keychain.loadSessionPSK(peerID: remotePeerID) else {
                 // Uniform silent close on unknown/revoked peer.
@@ -2458,7 +4472,13 @@ public final class ScratchbufPeerSyncManager {
             let msg2 = try session.responderAccept(peerPSK: peerPSK)
             try await channel.writeOuterFrame(msg2, isHandshake: true)
 
-            // Mandatory Hello Gate: NEVER emit any state before authenticating initiator's HELLO!
+            // Mandatory per-session Hybrid PQ-PFS ML-KEM-1024 exchange (`seq = 0`, BEFORE HELLO)
+            let pqKemEK = try await channel.readOuterFrame(isHandshake: false)
+            let pqKemCT = try session.processPQKemEKAndBuildCTFrame(pqKemEK)
+            try await channel.writeOuterFrame(pqKemCT, isHandshake: false)
+
+            // Mandatory Hello Gate (`seq = 1` under hybrid X25519 ∧ ML-KEM-1024 keys):
+            // NEVER emit any state or preempt an active session before authenticating initiator's HELLO!
             let helloFrame = try await receiveSyncFrame(session: session, channel: channel)
             guard helloFrame.msgType == .hello,
                   let remoteHello = try? JSONDecoder().decode(WireHelloPayload.self, from: helloFrame.payload),
@@ -2467,6 +4487,26 @@ public final class ScratchbufPeerSyncManager {
             }
             channel.markAuthenticated()
 
+            // Symmetric active-session acquisition & deterministic simultaneous-dial tie-breaker
+            // (runs strictly post-authentication so a replayed IKpsk2 msg 1 can never preempt a live session).
+            if let existing = activeSyncSessions[remotePeerID] {
+                if !existing.isOutbound {
+                    return
+                }
+                if ScratchbufSyncBridge.shouldKeepOutbound(localID: identity.peerID, remoteID: remotePeerID) {
+                    return
+                }
+                existing.cancel()
+                activeSyncSessions.removeValue(forKey: remotePeerID)
+            }
+            let entry = ActiveSyncSessionEntry(isOutbound: false, channel: channel)
+            activeSyncSessions[remotePeerID] = entry
+            defer {
+                if activeSyncSessions[remotePeerID]?.id == entry.id {
+                    activeSyncSessions.removeValue(forKey: remotePeerID)
+                }
+            }
+
             let myHello = WireHelloPayload(
                 peerID: identity.peerID,
                 name: boundPreferences.map { effectiveDeviceName(preferences: $0) } ?? "iPhone",
@@ -2474,16 +4514,17 @@ public final class ScratchbufPeerSyncManager {
             )
             try await sendSyncJSON(session: session, channel: channel, msgType: .hello, value: myHello)
 
-            // Exchange SYNC_OFFER
+            // Exchange SYNC_OFFER using frozen preSyncSnapshot
             let remoteOfferFrame = try await receiveSyncFrame(session: session, channel: channel)
             guard remoteOfferFrame.msgType == .syncOffer,
                   let remoteOffer = try? JSONDecoder().decode(WireSyncOfferPayload.self, from: remoteOfferFrame.payload) else {
                 return
             }
-            let localOffer = makeLocalSyncOffer()
+            let preSyncSnapshot = captureLocalBufferSnapshot(forPeerID: peer.peerID)
+            let localOffer = makeLocalSyncOffer(from: preSyncSnapshot)
             try await sendSyncJSON(session: session, channel: channel, msgType: .syncOffer, value: localOffer)
 
-            let needBuffer = (remoteOffer.stateSHA256 != localOffer.stateSHA256)
+            let needBuffer = (remoteOffer.stateSHA256 != preSyncSnapshot.stateSHA256)
             let missingAttachments = missingAttachmentsFromOffer(remoteOffer.attachments)
 
             // Receive peer's SYNC_REQUEST & send ours
@@ -2495,13 +4536,26 @@ public final class ScratchbufPeerSyncManager {
             let myReq = WireSyncRequestPayload(wantBuffer: needBuffer, wantAttachments: missingAttachments)
             try await sendSyncJSON(session: session, channel: channel, msgType: .syncRequest, value: myReq)
 
-            // Symmetric buffer exchange (matches initiator order: peer receives our buffer first if peer wanted it)
+            // Exchange buffers using frozen preSyncSnapshot (or equal-text short-circuit!)
+            var receivedRemoteBuffer: WireSyncBufferPayload?
             if myReq.wantBuffer {
-                let remoteBuf = try await receiveRemoteBuffer(session: session, channel: channel)
-                applyRemoteBuffer(remotePeerID: peer.peerID, remoteBuffer: remoteBuf)
+                receivedRemoteBuffer = try await receiveRemoteBuffer(session: session, channel: channel)
             }
             if peerReq.wantBuffer {
-                try await sendLocalBuffer(session: session, channel: channel)
+                try await sendLocalBuffer(session: session, channel: channel, snapshot: preSyncSnapshot)
+            }
+            if let remoteBuf = receivedRemoteBuffer {
+                applyRemoteBuffer(
+                    remotePeerID: peer.peerID,
+                    remoteBuffer: remoteBuf,
+                    preSyncSnapshot: preSyncSnapshot
+                )
+            } else {
+                handleEqualTextShortCircuit(
+                    remotePeerID: peer.peerID,
+                    remoteOffer: remoteOffer,
+                    snapshot: preSyncSnapshot
+                )
             }
 
             // Symmetric pull-only attachment exchange
@@ -2581,16 +4635,36 @@ public final class ScratchbufPeerSyncManager {
         throw ScratchSyncError.limitExceeded
     }
 
+    private func captureLocalBufferSnapshot(forPeerID remotePeerID: String? = nil) -> LocalBufferSnapshot {
+        ensureVersionVectorSeededBeforeOffer()
+        let text = boundStore?.bufferText ?? ""
+        let pinnedHash = remotePeerID.flatMap { peerBases[$0] }
+        let ancestors = storage.recentAncestorsIncluding(pinnedHash: pinnedHash, limit: 16)
+        return LocalBufferSnapshot(
+            vv: localVV,
+            hlc: localHLC,
+            stateSHA256: Self.normalizedBufferSHA256(text),
+            recentAncestors: ancestors,
+            text: text
+        )
+    }
+
     private func sendLocalBuffer(
         session: ScratchSyncSession,
-        channel: any FramedByteChannel
+        channel: any FramedByteChannel,
+        snapshot: LocalBufferSnapshot? = nil
     ) async throws {
+        let snap = snapshot ?? captureLocalBufferSnapshot()
         let payload = WireSyncBufferPayload(
-            vv: localVV,
-            recentAncestors: storage.recentAncestors(),
-            text: boundStore?.bufferText ?? ""
+            vv: snap.vv,
+            hlc: snap.hlc.isEmpty ? nil : snap.hlc,
+            recentAncestors: snap.recentAncestors,
+            text: snap.text
         )
         let encoded = try ScratchbufCodec.makeSortedEncoder().encode(payload)
+        guard encoded.count <= Self.maxSyncBufferJSONBytes else {
+            throw ScratchSyncError.limitExceeded
+        }
         let chunkSize = 49_152
         var offset = 0
         var chunks = 0
@@ -2598,7 +4672,7 @@ public final class ScratchbufPeerSyncManager {
             chunks += 1
             guard chunks <= 64 else { throw ScratchSyncError.limitExceeded }
             let end = min(encoded.count, offset + chunkSize)
-            let slice = encoded.subdata(in: offset..<end)
+            let slice = encoded[offset..<end]
             let isFinal = (end >= encoded.count)
             let flags: UInt16 = isFinal ? 0x0002 : 0x0001
             try await sendSyncFrame(session: session, channel: channel, msgType: .syncBuffer, flags: flags, payload: slice)
@@ -2607,27 +4681,40 @@ public final class ScratchbufPeerSyncManager {
         }
     }
 
+    private nonisolated static func decodeValidatedSyncBuffer(from assembled: Data) throws -> WireSyncBufferPayload {
+        let decoded = try JSONDecoder().decode(WireSyncBufferPayload.self, from: assembled)
+        guard decoded.text.utf8.count <= ScratchSyncConstants.maxBufferBytes else {
+            throw ScratchSyncError.limitExceeded
+        }
+        return decoded
+    }
+
     private func receiveRemoteBuffer(
         session: ScratchSyncSession,
         channel: any FramedByteChannel
     ) async throws -> WireSyncBufferPayload {
         var assembled = Data()
         var chunks = 0
+        var didReceiveFinal = false
         while chunks < 64 {
             chunks += 1
             let frame = try await receiveSyncFrame(session: session, channel: channel)
             guard frame.msgType == .syncBuffer else {
                 throw ScratchSyncError.wireFormat
             }
-            if assembled.count + frame.payload.count > ScratchSyncConstants.maxBufferBytes + 65_536 {
+            if assembled.count + frame.payload.count > Self.maxSyncBufferJSONBytes {
                 throw ScratchSyncError.limitExceeded
             }
             assembled.append(frame.payload)
             if (frame.flags & 0x0002) != 0 || frame.flags == 0 {
+                didReceiveFinal = true
                 break
             }
         }
-        return try JSONDecoder().decode(WireSyncBufferPayload.self, from: assembled)
+        guard didReceiveFinal else {
+            throw ScratchSyncError.limitExceeded
+        }
+        return try Self.decodeValidatedSyncBuffer(from: assembled)
     }
 
     // MARK: - Pull-Only Content-Addressed Attachment Exchange
@@ -2656,22 +4743,34 @@ public final class ScratchbufPeerSyncManager {
         session: ScratchSyncSession,
         channel: any FramedByteChannel
     ) async throws {
-        guard let attachDir = boundStore?.documentIO.attachmentsDirectory else { return }
+        guard !names.isEmpty else { return }
+        guard let attachDir = boundStore?.documentIO.attachmentsDirectory else {
+            throw ScratchSyncError.invalidState
+        }
         for name in names {
-            guard ScratchbufSyncBridge.validateAttachmentName(name) else { continue }
-            let fileURL = attachDir.appendingPathComponent(name)
-            guard ScratchbufDocumentIO.isContained(fileURL, inside: attachDir),
-                  let data = try? Data(contentsOf: fileURL),
-                  data.count <= ScratchSyncConstants.maxAttachmentBytes,
-                  let sha = try? ScratchbufSyncBridge.sha256Hex(data) else {
-                continue
+            guard ScratchbufSyncBridge.validateAttachmentName(name) else {
+                throw ScratchSyncError.wireFormat
             }
+            let fileURL = attachDir.appendingPathComponent(name)
+            guard ScratchbufDocumentIO.isContained(fileURL, inside: attachDir) else {
+                throw ScratchSyncError.wireFormat
+            }
+            let data: Data
+            do {
+                data = try Data(contentsOf: fileURL)
+            } catch {
+                throw TransportChannelError.connectionFailed("Requested attachment \(name) is missing or unreadable.")
+            }
+            guard data.count <= ScratchSyncConstants.maxAttachmentBytes else {
+                throw ScratchSyncError.limitExceeded
+            }
+            let sha = try ScratchbufSyncBridge.sha256Hex(data)
             try await sendSyncJSON(session: session, channel: channel, msgType: .wantAttach, value: WireWantAttachPayload(name: name))
             let chunkSize = 49_152
             var offset = 0
             while offset < data.count {
                 let end = min(data.count, offset + chunkSize)
-                let slice = data.subdata(in: offset..<end)
+                let slice = data[offset..<end]
                 try await sendSyncFrame(session: session, channel: channel, msgType: .attachChunk, payload: slice)
                 offset = end
             }
@@ -2684,10 +4783,45 @@ public final class ScratchbufPeerSyncManager {
         }
     }
 
-    // MARK: - Attachment Security & Fail-Closed mDNS Validators
+    // MARK: - Attachment Security, Host Parsing & Fail-Closed mDNS Validators
 
     nonisolated static func isAllowedResolvedMDNSIP(_ ipString: String) -> Bool {
         !ipString.isEmpty && ScratchbufSyncBridge.isAllowedMDNSIP(ipString)
+    }
+
+    nonisolated static func formatHostForMDNSCheck(_ host: NWEndpoint.Host) -> String {
+        LANTransportController.extractHostString(host)
+    }
+
+    nonisolated static func parseDirectEndpoint(_ raw: String) -> (host: String, port: UInt16)? {
+        LANTransportController.parseHostPort(raw)
+    }
+
+    nonisolated static func assembleAndDecodeSyncBufferChunks(
+        _ chunks: [(flags: UInt16, payload: Data)]
+    ) throws -> (vv: [String: UInt64], recentAncestors: [String], text: String) {
+        var assembled = Data()
+        var count = 0
+        var didReceiveFinal = false
+        for chunk in chunks {
+            count += 1
+            if count > 64 {
+                throw ScratchSyncError.limitExceeded
+            }
+            if assembled.count + chunk.payload.count > Self.maxSyncBufferJSONBytes {
+                throw ScratchSyncError.limitExceeded
+            }
+            assembled.append(chunk.payload)
+            if (chunk.flags & 0x0002) != 0 || chunk.flags == 0 {
+                didReceiveFinal = true
+                break
+            }
+        }
+        guard didReceiveFinal else {
+            throw ScratchSyncError.limitExceeded
+        }
+        let decoded = try decodeValidatedSyncBuffer(from: assembled)
+        return (decoded.vv, decoded.recentAncestors, decoded.text)
     }
 
     nonisolated static func directoryTotalBytes(at directory: URL) -> Int {
@@ -2746,7 +4880,10 @@ public final class ScratchbufPeerSyncManager {
         session: ScratchSyncSession,
         channel: any FramedByteChannel
     ) async throws {
-        guard let attachDir = boundStore?.documentIO.attachmentsDirectory else { return }
+        guard !names.isEmpty else { return }
+        guard let attachDir = boundStore?.documentIO.attachmentsDirectory else {
+            throw ScratchSyncError.invalidState
+        }
         try? FileManager.default.createDirectory(at: attachDir, withIntermediateDirectories: true)
 
         var currentDirBytes = Self.directoryTotalBytes(at: attachDir)
@@ -2808,24 +4945,51 @@ public final class ScratchbufPeerSyncManager {
         }
     }
 
-    // MARK: - Merge & Conflict Archival
+    // MARK: - Merge & Conflict Archival (SMR-2)
 
-    private func makeLocalSyncOffer() -> WireSyncOfferPayload {
+    private func makeLocalSyncOffer(from snapshot: LocalBufferSnapshot) -> WireSyncOfferPayload {
         let localAttachments = localContentAddressedAttachments()
         return WireSyncOfferPayload(
-            vv: localVV,
-            stateSHA256: currentLocalBufferSHA256(),
-            recentAncestors: storage.recentAncestors(),
+            vv: snapshot.vv,
+            hlc: snapshot.hlc.isEmpty ? nil : snapshot.hlc,
+            stateSHA256: snapshot.stateSHA256,
+            recentAncestors: snapshot.recentAncestors,
             attachments: localAttachments
         )
     }
 
-    private func currentLocalBufferSHA256() -> String {
-        let raw = boundStore?.bufferText ?? ""
+    private func handleEqualTextShortCircuit(
+        remotePeerID: String,
+        remoteOffer: WireSyncOfferPayload,
+        snapshot: LocalBufferSnapshot
+    ) {
+        var mergedVV = localVV
+        for (peerID, counter) in remoteOffer.vv where counter > 0 {
+            mergedVV[peerID] = max(mergedVV[peerID] ?? 0, counter)
+        }
+        let localSafeHLC = Self.sanitizedHLC(localHLC)
+        let remoteHLC = Self.sanitizedHLC(remoteOffer.hlc)
+        let mergedHLC = max(localSafeHLC, remoteHLC)
+        if mergedVV != localVV || mergedHLC != localHLC {
+            localVV = mergedVV
+            localHLC = mergedHLC
+            persistVersionVectorSync(localVV)
+        }
+        if let sha = storage.storeBaseBlob(snapshot.text, pinnedHashes: Set(peerBases.values)) {
+            peerBases[remotePeerID] = sha
+            storage.savePeerBases(peerBases)
+        }
+    }
+
+    private nonisolated static func normalizedBufferSHA256(_ raw: String) -> String {
         let norm = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         return (try? ScratchbufSyncBridge.sha256Hex(Data(norm.utf8))) ?? ""
+    }
+
+    private func currentLocalBufferSHA256() -> String {
+        Self.normalizedBufferSHA256(boundStore?.bufferText ?? "")
     }
 
     private func localContentAddressedAttachments() -> [String] {
@@ -2845,61 +5009,176 @@ public final class ScratchbufPeerSyncManager {
         )
     }
 
-    private func applyRemoteBuffer(remotePeerID: String, remoteBuffer: WireSyncBufferPayload) {
+    private func applyRemoteBuffer(
+        remotePeerID: String,
+        remoteBuffer: WireSyncBufferPayload,
+        preSyncSnapshot: LocalBufferSnapshot
+    ) {
         guard let store = boundStore, let preferences = boundPreferences else { return }
         let localID = localPeerID.isEmpty ? "local" : localPeerID
-        let localVVJSON = storage.encodeVersionVectorJSON(localVV)
+        let localVVJSON = storage.encodeVersionVectorJSON(preSyncSnapshot.vv)
         let remoteVVJSON = storage.encodeVersionVectorJSON(remoteBuffer.vv)
-        let baseText = storage.findLCA(
-            remoteAncestors: remoteBuffer.recentAncestors,
-            fallbackHash: peerBases[remotePeerID]
-        )
+        let snapshotHLC = Self.sanitizedHLC(preSyncSnapshot.hlc)
+        let remoteHLC = Self.sanitizedHLC(remoteBuffer.hlc)
+        let lcaSHA = (try? ScratchbufSyncBridge.selectSymmetricLCA(
+            localAncestors: preSyncSnapshot.recentAncestors,
+            remoteAncestors: remoteBuffer.recentAncestors
+        )) ?? nil
+        let baseText = lcaSHA.flatMap { storage.loadBaseBlob(sha256: $0) }
 
-        guard let outcome = try? ScratchbufSyncBridge.mergeText(
+        guard let initialOutcome = try? ScratchbufSyncBridge.mergeTextV2(
             localPeerID: localID,
-            localText: store.bufferText,
+            localText: preSyncSnapshot.text,
             localVVJSON: localVVJSON,
+            localHLC: snapshotHLC.isEmpty ? nil : snapshotHLC,
             remotePeerID: remotePeerID,
             remoteText: remoteBuffer.text,
             remoteVVJSON: remoteVVJSON,
+            remoteHLC: remoteHLC.isEmpty ? nil : remoteHLC,
             baseText: baseText
         ) else {
             return
         }
 
-        localVV = storage.parseVersionVectorJSON(outcome.mergedVVJSON)
-        storage.saveVersionVector(localVV)
+        let initialMergedHLC = max(snapshotHLC, remoteHLC)
+        var mergedVV = storage.parseVersionVectorJSON(initialOutcome.mergedVVJSON)
+        var mergedHLC = max(Self.sanitizedHLC(localHLC), initialMergedHLC)
+        var finalOutcome = initialOutcome
 
-        if let sha = storage.storeBaseBlob(outcome.winnerText, pinnedHashes: Set(peerBases.values)) {
+        // CAS-reconcile if the user typed live edits into `store.bufferText` while network sync was awaiting.
+        let liveText = store.bufferText
+        if liveText != preSyncSnapshot.text {
+            let preCounter = preSyncSnapshot.vv[localID] ?? 0
+            if (localVV[localID] ?? 0) <= preCounter {
+                localVV[localID] = preCounter &+ 1
+                tickLocalHLC(peerID: localID)
+            }
+            let liveHLC = Self.sanitizedHLC(localHLC)
+            let liveVVJSON = storage.encodeVersionVectorJSON(localVV)
+            if let reconciled = try? ScratchbufSyncBridge.mergeTextV2(
+                localPeerID: localID,
+                localText: liveText,
+                localVVJSON: liveVVJSON,
+                localHLC: liveHLC.isEmpty ? nil : liveHLC,
+                remotePeerID: remotePeerID,
+                remoteText: initialOutcome.winnerText,
+                remoteVVJSON: initialOutcome.mergedVVJSON,
+                remoteHLC: initialMergedHLC.isEmpty ? nil : initialMergedHLC,
+                baseText: preSyncSnapshot.text
+            ) {
+                mergedVV = storage.parseVersionVectorJSON(reconciled.mergedVVJSON)
+                finalOutcome = reconciled
+            }
+            mergedHLC = max(liveHLC, mergedHLC)
+        }
+
+        localVV = mergedVV
+        localHLC = mergedHLC
+        persistVersionVectorSync(localVV)
+
+        if let sha = storage.storeBaseBlob(initialOutcome.winnerText, pinnedHashes: Set(peerBases.values)) {
             peerBases[remotePeerID] = sha
             storage.savePeerBases(peerBases)
         }
-
-        if outcome.winnerText != store.bufferText {
-            store.applyPeerSyncedBufferText(outcome.winnerText, preferences: preferences)
+        let didMidSyncReconcileDiverge = (finalOutcome.winnerText != initialOutcome.winnerText)
+        if didMidSyncReconcileDiverge {
+            _ = storage.storeBaseBlob(finalOutcome.winnerText, pinnedHashes: Set(peerBases.values))
         }
 
-        if case .conflict(_, _, let archivedLoserText, let loserHash16) = outcome {
-            _ = store.saveArchiveSnapshot(
-                content: archivedLoserText,
-                reason: .syncConflictRemote,
-                preferences: preferences
-            )
-            let msg = "Peer Sync conflict resolved — saved other version (#\(loserHash16.prefix(8))) in Archives."
+        if finalOutcome.winnerText != store.bufferText {
+            store.applyPeerSyncedBufferText(finalOutcome.winnerText, preferences: preferences)
+        }
+        lastKnownBufferSHA256 = Self.normalizedBufferSHA256(finalOutcome.winnerText)
+        hasUnsyncedLockedEdit = false
+
+        var archivedLosers: [String] = []
+        if case .conflict(_, _, let initialLoser, _) = initialOutcome {
+            archivedLosers.append(initialLoser)
+        }
+        if case .conflict(_, _, let finalLoser, _) = finalOutcome,
+           !archivedLosers.contains(finalLoser) {
+            archivedLosers.append(finalLoser)
+        }
+        if !archivedLosers.isEmpty {
+            for loserText in archivedLosers {
+                _ = store.saveArchiveSnapshot(
+                    content: loserText,
+                    reason: .syncConflictRemote,
+                    preferences: preferences
+                )
+            }
+            let msg = "Both devices edited the same lines offline — kept newer edit & saved other copy in Archives"
             conflictBannerMessage = msg
             status = .conflict(msg)
-            store.showToast("Peer Sync conflict archived (#\(loserHash16.prefix(8)))")
+            store.showToast("Both devices edited the same lines — saved other copy in Archives")
         }
+
+        if didMidSyncReconcileDiverge {
+            scheduleFollowUpSyncSweep()
+        }
+    }
+
+    // MARK: - Internal Testability Hooks
+
+    func currentLocalVersionVectorForTesting() -> [String: UInt64] {
+        localVV
+    }
+
+    func currentLocalHLCForTesting() -> String {
+        localHLC
+    }
+
+    func seedBaseBlobForTesting(_ text: String, peerID: String) -> String? {
+        guard let sha = storage.storeBaseBlob(text, pinnedHashes: Set(peerBases.values)) else {
+            return nil
+        }
+        peerBases[peerID] = sha
+        storage.savePeerBases(peerBases)
+        return sha
+    }
+
+    func executeResponderPreMergeExchangeForTesting(
+        remotePeerID: String,
+        remoteText: String,
+        remoteVV: [String: UInt64],
+        remoteAncestors: [String],
+        remoteHLC: String? = nil
+    ) -> (sentText: String, sentVV: [String: UInt64], sentHLC: String, postMergeText: String, postMergeVV: [String: UInt64]) {
+        let preSyncSnapshot = captureLocalBufferSnapshot(forPeerID: remotePeerID)
+        let remotePayload = WireSyncBufferPayload(
+            vv: remoteVV,
+            hlc: remoteHLC,
+            recentAncestors: remoteAncestors,
+            text: remoteText
+        )
+        // Mirrors handleInboundSync: responder sends preSyncSnapshot before calling applyRemoteBuffer.
+        let sentText = preSyncSnapshot.text
+        let sentVV = preSyncSnapshot.vv
+        let sentHLC = preSyncSnapshot.hlc
+        applyRemoteBuffer(
+            remotePeerID: remotePeerID,
+            remoteBuffer: remotePayload,
+            preSyncSnapshot: preSyncSnapshot
+        )
+        return (sentText, sentVV, sentHLC, boundStore?.bufferText ?? "", localVV)
     }
 
     private func markPeerSynced(peerID: String, remoteName: String) {
         let nowUnix = UInt64(max(0, Date().timeIntervalSince1970))
+        var resolvedName = remoteName
         if let idx = pairedPeers.firstIndex(where: { $0.peerID == peerID }) {
             pairedPeers[idx].lastSeenUnix = nowUnix
             if !remoteName.isEmpty && pairedPeers[idx].name == "New Paired Device" {
                 pairedPeers[idx].name = remoteName
             }
+            resolvedName = pairedPeers[idx].name
             storage.savePeers(pairedPeers)
+        }
+        if activePairingPeerIDForSyncNotify == peerID, pairingProgress == .syncing {
+            pairingProgress = .succeeded(
+                peerName: resolvedName.isEmpty ? "Paired Device" : resolvedName,
+                peerID: peerID
+            )
         }
     }
 }

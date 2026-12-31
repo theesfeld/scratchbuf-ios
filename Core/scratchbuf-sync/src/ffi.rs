@@ -12,22 +12,33 @@ use std::ptr;
 use std::slice;
 
 use crate::protocol::crypto::{
-    KEY_LEN, Psk32, SecretKey32, compute_peer_id, generate_identity_keypair, generate_random_32,
-    sha256,
+    KEY_LEN, Psk32, SecretKey32, compute_identity_safety_words, compute_peer_id,
+    generate_identity_keypair, generate_random_32, sha256,
 };
 use crate::protocol::error::SyncError;
 use crate::protocol::merge::{
-    VersionVector, encode_merge_outcome, merge_buffers, push_json_string,
+    HLC_LEN, SHA256_HEX_LEN, VersionVector, encode_merge_outcome, hlc_tick, merge_buffers,
+    merge_buffers_v2, push_json_string, select_symmetric_lca_json,
 };
-use crate::protocol::noise::{PairingSession, SyncSession, should_keep_outbound};
+use crate::protocol::noise::{
+    PAIR_PQ_FRAME_LEN, PairingSession, SYNC_PQ_FRAME_LEN, SyncSession, should_keep_outbound,
+};
 use crate::protocol::pairing::{
     MAX_PAIRING_URI_BYTES, PairingPayload, build_pairing_uri, parse_pairing_uri, qr_module_matrix,
     render_qr_ascii, render_qr_svg, render_qr_utf8,
+};
+use crate::protocol::spake2::{
+    PAKE_MSG_LEN, PAKE_PIN_LEN, PAKE_PROLOGUE_LEN, PakeState, generate_pairing_pin,
 };
 use crate::protocol::wire::{
     MAX_ATTACHMENT_BYTES, MAX_BUFFER_BYTES, MAX_TRANSPORT_FRAME_BYTES, MsgType, is_allowed_mdns_ip,
     validate_attachment_filename,
 };
+
+/// Opaque C handle wrapping a `PakeState` (RFC 9382 SPAKE2 over `edwards25519`).
+pub struct ScratchPakeHandle {
+    inner: PakeState,
+}
 
 /// Opaque C handle wrapping a `PairingSession` (`Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`).
 pub struct ScratchPairHandle {
@@ -1391,4 +1402,794 @@ pub unsafe extern "C" fn scratchsync_merge_text(
     };
     // SAFETY: `out_result_len` verified non-null above.
     unsafe { into_raw_bytes(encoded, out_result_len) }
+}
+
+/* =========================== RFC 9382 SPAKE2 & PAKE Pairing =========================== */
+
+/// Generate a uniform CSPRNG 6-digit ASCII pairing PIN + NUL terminator into `out_pin_buf`.
+///
+/// # Safety
+/// - `out_pin_buf` must be non-null and writable for at least `out_pin_cap` (`>= 7`) bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates pointer and capacity before writing 7 bytes (6 ASCII digits + NUL).
+pub unsafe extern "C" fn scratchsync_generate_pin(
+    out_pin_buf: *mut c_char,
+    out_pin_cap: usize,
+) -> i32 {
+    if out_pin_buf.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    if out_pin_cap < PAKE_PIN_LEN + 1 {
+        return SyncError::BufferTooSmall.code();
+    }
+    match generate_pairing_pin() {
+        Ok(pin) => {
+            // SAFETY: `out_pin_buf` verified non-null and `out_pin_cap >= 7`.
+            unsafe {
+                ptr::copy_nonoverlapping(pin.as_ptr(), out_pin_buf.cast::<u8>(), PAKE_PIN_LEN);
+                *out_pin_buf.add(PAKE_PIN_LEN) = 0;
+            }
+            0
+        }
+        Err(e) => e.code(),
+    }
+}
+
+/// Create an RFC 9382 SPAKE2 Initiator handle from a 6-digit PIN and write the 33-byte
+/// wire message (`0x03 || pA`) into `out_msg33`. Returns `NULL` on invalid PIN or capacity.
+///
+/// # Safety
+/// - `pin` must be a valid NUL-terminated UTF-8 C string when non-null.
+/// - `out_msg33` must be non-null and writable for at least `out_msg_cap` (`>= 33`) bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates pointers and capacity before reading PIN and writing 33-byte share.
+pub unsafe extern "C" fn scratchpake_new_initiator(
+    pin: *const c_char,
+    out_msg33: *mut u8,
+    out_msg_cap: usize,
+) -> *mut ScratchPakeHandle {
+    if out_msg33.is_null() || out_msg_cap < PAKE_MSG_LEN {
+        return ptr::null_mut();
+    }
+    // SAFETY: `read_c_str` validates non-null and UTF-8.
+    let Ok(pin_str) = (unsafe { read_c_str(pin) }) else {
+        return ptr::null_mut();
+    };
+    let Ok((inner, msg)) = PakeState::new_initiator(pin_str.as_bytes()) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: `out_msg33` verified non-null and `out_msg_cap >= PAKE_MSG_LEN`.
+    unsafe {
+        ptr::copy_nonoverlapping(msg.as_ptr(), out_msg33, PAKE_MSG_LEN);
+    }
+    Box::into_raw(Box::new(ScratchPakeHandle { inner }))
+}
+
+/// Create an RFC 9382 SPAKE2 Responder handle from a 6-digit PIN and the Initiator's
+/// 33-byte message (`0x03 || pA`), writing the Responder's 33-byte message (`0x03 || pB`)
+/// into `out_msg33`. Returns `NULL` on invalid PIN, bad share, or insufficient capacity.
+///
+/// # Safety
+/// - `pin` must be a valid NUL-terminated UTF-8 C string when non-null.
+/// - `peer_msg33` must be readable for `peer_msg_len` bytes when non-null.
+/// - `out_msg33` must be non-null and writable for at least `out_msg_cap` (`>= 33`) bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates all pointers, lengths, and output capacity before dereferencing.
+pub unsafe extern "C" fn scratchpake_new_responder(
+    pin: *const c_char,
+    peer_msg33: *const u8,
+    peer_msg_len: usize,
+    out_msg33: *mut u8,
+    out_msg_cap: usize,
+) -> *mut ScratchPakeHandle {
+    if out_msg33.is_null() || out_msg_cap < PAKE_MSG_LEN {
+        return ptr::null_mut();
+    }
+    // SAFETY: `read_c_str` and `read_bounded_bytes` validate non-null and bounds.
+    let parsed = unsafe {
+        (
+            read_c_str(pin),
+            read_bounded_bytes(peer_msg33, peer_msg_len, PAKE_MSG_LEN),
+        )
+    };
+    let (Ok(pin_str), Ok(peer_msg)) = parsed else {
+        return ptr::null_mut();
+    };
+    let Ok((inner, msg)) = PakeState::new_responder(pin_str.as_bytes(), peer_msg) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: `out_msg33` verified non-null and `out_msg_cap >= PAKE_MSG_LEN`.
+    unsafe {
+        ptr::copy_nonoverlapping(msg.as_ptr(), out_msg33, PAKE_MSG_LEN);
+    }
+    Box::into_raw(Box::new(ScratchPakeHandle { inner }))
+}
+
+/// Complete an Initiator SPAKE2 exchange with the Responder's 33-byte share `peer_msg33`,
+/// writing the derived 32-byte `pake_psk` into `out_psk32` and the 83-byte Noise prologue
+/// into `out_prologue83`.
+///
+/// # Safety
+/// - `handle`, `out_psk32`, and `out_prologue83` must be non-null.
+/// - `peer_msg33` must be readable for `peer_msg_len` bytes when non-null.
+/// - `out_psk32` must be writable for 32 bytes; `out_prologue83` writable for `>= 83` bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates handle, pointers, lengths, and output capacities.
+pub unsafe extern "C" fn scratchpake_finish_initiator(
+    handle: *mut ScratchPakeHandle,
+    peer_msg33: *const u8,
+    peer_msg_len: usize,
+    out_psk32: *mut u8,
+    out_prologue83: *mut u8,
+    out_prologue_cap: usize,
+) -> i32 {
+    if handle.is_null() || out_psk32.is_null() || out_prologue83.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    if out_prologue_cap < PAKE_PROLOGUE_LEN {
+        return SyncError::BufferTooSmall.code();
+    }
+    if peer_msg_len != PAKE_MSG_LEN {
+        return SyncError::WireFormat.code();
+    }
+    // SAFETY: Bounded read validates pointer and exact 33-byte length.
+    let peer_msg = match unsafe { read_bounded_bytes(peer_msg33, peer_msg_len, PAKE_MSG_LEN) } {
+        Ok(b) => b,
+        Err(e) => return e.code(),
+    };
+    // SAFETY: `handle` verified non-null above.
+    let state = unsafe { &mut (*handle).inner };
+    match state.finish_initiator(peer_msg) {
+        Ok((psk, prologue)) => {
+            // SAFETY: Output pointers verified non-null and sized above.
+            unsafe {
+                ptr::copy_nonoverlapping(psk.as_bytes().as_ptr(), out_psk32, KEY_LEN);
+                ptr::copy_nonoverlapping(prologue.as_ptr(), out_prologue83, PAKE_PROLOGUE_LEN);
+            }
+            0
+        }
+        Err(e) => e.code(),
+    }
+}
+
+/// Complete a Responder SPAKE2 exchange, writing the derived 32-byte `pake_psk` into
+/// `out_psk32` and the 83-byte Noise prologue into `out_prologue83`.
+///
+/// # Safety
+/// - `handle`, `out_psk32`, and `out_prologue83` must be non-null.
+/// - `out_psk32` must be writable for 32 bytes; `out_prologue83` writable for `>= 83` bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates handle, pointers, and output capacities.
+pub unsafe extern "C" fn scratchpake_finish_responder(
+    handle: *mut ScratchPakeHandle,
+    out_psk32: *mut u8,
+    out_prologue83: *mut u8,
+    out_prologue_cap: usize,
+) -> i32 {
+    if handle.is_null() || out_psk32.is_null() || out_prologue83.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    if out_prologue_cap < PAKE_PROLOGUE_LEN {
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: `handle` verified non-null above.
+    let state = unsafe { &mut (*handle).inner };
+    match state.finish_responder() {
+        Ok((psk, prologue)) => {
+            // SAFETY: Output pointers verified non-null and sized above.
+            unsafe {
+                ptr::copy_nonoverlapping(psk.as_bytes().as_ptr(), out_psk32, KEY_LEN);
+                ptr::copy_nonoverlapping(prologue.as_ptr(), out_prologue83, PAKE_PROLOGUE_LEN);
+            }
+            0
+        }
+        Err(e) => e.code(),
+    }
+}
+
+/// Destroy a `ScratchPakeHandle`, zeroizing all internal scalars and key material.
+/// Safe to call with `NULL`.
+///
+/// # Safety
+/// - `handle` must be `NULL` or a live pointer from `scratchpake_new_*` not yet freed.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Drops `Box<ScratchPakeHandle>` only when non-null.
+pub unsafe extern "C" fn scratchpake_free(handle: *mut ScratchPakeHandle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: `handle` originated from `Box::into_raw` in `scratchpake_new_*`.
+    let _ = unsafe { Box::from_raw(handle) };
+}
+
+/// Create a PAKE-bound `PairingSession` Initiator (`Noise_XXpsk3`) handle.
+/// Returns `NULL` on invalid keys or prologue.
+///
+/// # Safety
+/// - `local_sk32` and `pake_psk32` must be readable for 32 bytes when non-null.
+/// - `prologue` must be readable for `prologue_len` bytes when non-null.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates key buffers and bounded prologue slice before constructing session.
+pub unsafe extern "C" fn scratchpair_new_pake_initiator(
+    local_sk32: *const u8,
+    pake_psk32: *const u8,
+    prologue: *const u8,
+    prologue_len: usize,
+) -> *mut ScratchPairHandle {
+    // SAFETY: `read_key_32` and `read_bounded_bytes` check null and bounds.
+    let inputs = unsafe {
+        (
+            read_key_32(local_sk32),
+            read_key_32(pake_psk32),
+            read_bounded_bytes(prologue, prologue_len, PAKE_PROLOGUE_LEN),
+        )
+    };
+    let (Ok(sk), Ok(psk), Ok(prol)) = inputs else {
+        return ptr::null_mut();
+    };
+    let Ok(inner) = PairingSession::new_pake_initiator(&sk, &psk, prol) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(ScratchPairHandle { inner }))
+}
+
+/// Create a PAKE-bound `PairingSession` Responder (`Noise_XXpsk3`) handle.
+/// Returns `NULL` on invalid keys or prologue.
+///
+/// # Safety
+/// - `local_sk32` and `pake_psk32` must be readable for 32 bytes when non-null.
+/// - `prologue` must be readable for `prologue_len` bytes when non-null.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates key buffers and bounded prologue slice before constructing session.
+pub unsafe extern "C" fn scratchpair_new_pake_responder(
+    local_sk32: *const u8,
+    pake_psk32: *const u8,
+    prologue: *const u8,
+    prologue_len: usize,
+) -> *mut ScratchPairHandle {
+    // SAFETY: `read_key_32` and `read_bounded_bytes` check null and bounds.
+    let inputs = unsafe {
+        (
+            read_key_32(local_sk32),
+            read_key_32(pake_psk32),
+            read_bounded_bytes(prologue, prologue_len, PAKE_PROLOGUE_LEN),
+        )
+    };
+    let (Ok(sk), Ok(psk), Ok(prol)) = inputs else {
+        return ptr::null_mut();
+    };
+    let Ok(inner) = PairingSession::new_pake_responder(&sk, &psk, prol) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(ScratchPairHandle { inner }))
+}
+
+/// Compute symmetric 6-word identity safety words over `(pk_a32, pk_b32)` and write a
+/// NUL-terminated UTF-8 string into `out_buf[0..out_cap]`.
+///
+/// # Safety
+/// - `pk_a32` and `pk_b32` must be readable for 32 bytes when non-null.
+/// - `out_buf` must be non-null and writable for `out_cap` bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates pointers and output capacity before copying NUL-terminated string.
+pub unsafe extern "C" fn scratchsync_identity_safety_words(
+    first_pk32: *const u8,
+    second_pk32: *const u8,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if out_buf.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    // SAFETY: `read_key_32` validates non-null pointers.
+    let keys = unsafe { (read_key_32(first_pk32), read_key_32(second_pk32)) };
+    let (Ok(first_pk), Ok(second_pk)) = keys else {
+        return SyncError::InvalidArgument.code();
+    };
+    let words = match compute_identity_safety_words(&first_pk, &second_pk) {
+        Ok(w) => w,
+        Err(e) => return e.code(),
+    };
+    let bytes = words.as_bytes();
+    if out_cap < bytes.len() + 1 {
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: `out_buf` verified non-null and `out_cap >= bytes.len() + 1`.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), bytes.len());
+        *out_buf.add(bytes.len()) = 0;
+    }
+    0
+}
+
+/* =========================== SMR-2 HLC, LCA & Merge v2 =========================== */
+
+/// Advance a Hybrid Logical Clock monotonically and write the 54-char canonical ASCII
+/// string + NUL terminator into `out_hlc_buf[0..out_hlc_cap]`.
+///
+/// # Safety
+/// - `prev_hlc` may be `NULL` (treated as `""`) or a valid NUL-terminated UTF-8 C string.
+/// - `peer_id` must be a valid NUL-terminated UTF-8 C string (32 lowercase hex chars).
+/// - `out_hlc_buf` must be non-null and writable for at least `out_hlc_cap` (`>= 55`) bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates pointers and output capacity before copying 55 bytes.
+pub unsafe extern "C" fn scratchsync_hlc_tick(
+    prev_hlc: *const c_char,
+    now_unix_ms: u64,
+    peer_id: *const c_char,
+    out_hlc_buf: *mut c_char,
+    out_hlc_cap: usize,
+) -> i32 {
+    if out_hlc_buf.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    if out_hlc_cap < HLC_LEN + 1 {
+        return SyncError::BufferTooSmall.code();
+    }
+    let prev = if prev_hlc.is_null() {
+        ""
+    } else {
+        // SAFETY: Non-null `prev_hlc` validated by `read_c_str`.
+        match unsafe { read_c_str(prev_hlc) } {
+            Ok(s) => s,
+            Err(e) => return e.code(),
+        }
+    };
+    // SAFETY: `read_c_str` validates non-null and UTF-8.
+    let pid = match unsafe { read_c_str(peer_id) } {
+        Ok(s) => s,
+        Err(e) => return e.code(),
+    };
+    let next = match hlc_tick(prev, now_unix_ms, pid) {
+        Ok(s) => s,
+        Err(e) => return e.code(),
+    };
+    let bytes = next.as_bytes();
+    debug_assert_eq!(bytes.len(), HLC_LEN);
+    // SAFETY: `out_hlc_buf` verified non-null and `out_hlc_cap >= 55`.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out_hlc_buf.cast::<u8>(), HLC_LEN);
+        *out_hlc_buf.add(HLC_LEN) = 0;
+    }
+    0
+}
+
+/// Strictly symmetric LCA selection over two JSON arrays of `<= 16` 64-hex SHA-256 hashes.
+/// Writes the 64-hex common ancestor hash + NUL (or empty `""` if none) into `out_sha_buf`
+/// and returns `SCRATCHSYNC_OK` (`0`).
+///
+/// # Safety
+/// - `local_ancestors_json` and `remote_ancestors_json` must be valid NUL-terminated UTF-8 C strings.
+/// - `out_sha_buf` must be non-null and writable for `out_sha_cap` (`>= 65`) bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates all pointers and output capacity before writing hash or empty string.
+pub unsafe extern "C" fn scratchsync_select_lca_json(
+    local_ancestors_json: *const c_char,
+    remote_ancestors_json: *const c_char,
+    out_sha_buf: *mut c_char,
+    out_sha_cap: usize,
+) -> i32 {
+    if out_sha_buf.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    if out_sha_cap == 0 {
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: `read_c_str` validates non-null and UTF-8 for both JSON strings.
+    let parsed = unsafe { (read_c_str(local_ancestors_json), read_c_str(remote_ancestors_json)) };
+    let (Ok(local_json), Ok(remote_json)) = parsed else {
+        return SyncError::InvalidArgument.code();
+    };
+    let lca = match select_symmetric_lca_json(local_json, remote_json) {
+        Ok(v) => v,
+        Err(e) => return e.code(),
+    };
+    if let Some(sha) = lca {
+        let bytes = sha.as_bytes();
+        debug_assert_eq!(bytes.len(), SHA256_HEX_LEN);
+        if out_sha_cap < SHA256_HEX_LEN + 1 {
+            return SyncError::BufferTooSmall.code();
+        }
+        // SAFETY: `out_sha_buf` verified non-null and `out_sha_cap >= 65`.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out_sha_buf.cast::<u8>(), SHA256_HEX_LEN);
+            *out_sha_buf.add(SHA256_HEX_LEN) = 0;
+        }
+    } else {
+        // SAFETY: `out_sha_buf` verified non-null and `out_sha_cap >= 1`.
+        unsafe {
+            *out_sha_buf = 0;
+        }
+    }
+    0
+}
+
+/// SMR-2 deterministic merge into a caller-supplied `SMR1` binary output buffer.
+///
+/// Writes the packed `SMR1` byte length into `*out_len`. If `out_cap` is smaller than
+/// the encoded result, `*out_len` is still set to the required length and
+/// `SCRATCHSYNC_ERR_BUFFER_TOO_SMALL` (`-16`) is returned.
+///
+/// # Safety
+/// - `local_peer_id`, `local_text`, `local_vv_json`, `remote_peer_id`, `remote_text`, and
+///   `remote_vv_json` must be valid NUL-terminated UTF-8 C strings.
+/// - `local_hlc`, `remote_hlc`, and `base_text_nullable` may be `NULL` or valid NUL-terminated UTF-8 C strings.
+/// - `out_buf` must be non-null and writable for `out_cap` bytes; `out_len` must be non-null.
+#[allow(clippy::too_many_arguments)]
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates every pointer, UTF-8 string, and output capacity before copying.
+pub unsafe extern "C" fn scratchsync_merge_text_v2(
+    local_peer_id: *const c_char,
+    local_text: *const c_char,
+    local_vv_json: *const c_char,
+    local_hlc: *const c_char,
+    remote_peer_id: *const c_char,
+    remote_text: *const c_char,
+    remote_vv_json: *const c_char,
+    remote_hlc: *const c_char,
+    base_text_nullable: *const c_char,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out_buf.is_null() || out_len.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    // SAFETY: `out_len` verified non-null above.
+    unsafe {
+        *out_len = 0;
+    }
+    // SAFETY: `read_c_str` validates non-null and UTF-8 for each required argument.
+    let req = unsafe {
+        (
+            read_c_str(local_peer_id),
+            read_c_str(local_text),
+            read_c_str(local_vv_json),
+            read_c_str(remote_peer_id),
+            read_c_str(remote_text),
+            read_c_str(remote_vv_json),
+        )
+    };
+    let (local_id, loc_txt, loc_vv_str, remote_id, rem_txt, rem_vv_str) = match req {
+        (Ok(lid), Ok(ltxt), Ok(lvv), Ok(rid), Ok(rtxt), Ok(rvv)) => (lid, ltxt, lvv, rid, rtxt, rvv),
+        (Err(e), _, _, _, _, _)
+        | (_, Err(e), _, _, _, _)
+        | (_, _, Err(e), _, _, _)
+        | (_, _, _, Err(e), _, _)
+        | (_, _, _, _, Err(e), _)
+        | (_, _, _, _, _, Err(e)) => return e.code(),
+    };
+    let loc_hlc = if local_hlc.is_null() {
+        ""
+    } else {
+        // SAFETY: Non-null `local_hlc` validated by `read_c_str`.
+        match unsafe { read_c_str(local_hlc) } {
+            Ok(s) => s,
+            Err(e) => return e.code(),
+        }
+    };
+    let rem_hlc = if remote_hlc.is_null() {
+        ""
+    } else {
+        // SAFETY: Non-null `remote_hlc` validated by `read_c_str`.
+        match unsafe { read_c_str(remote_hlc) } {
+            Ok(s) => s,
+            Err(e) => return e.code(),
+        }
+    };
+    let base_text = if base_text_nullable.is_null() {
+        None
+    } else {
+        // SAFETY: Non-null `base_text_nullable` validated by `read_c_str`.
+        match unsafe { read_c_str(base_text_nullable) } {
+            Ok(s) => Some(s),
+            Err(e) => return e.code(),
+        }
+    };
+    let local_vv = match VersionVector::from_json(loc_vv_str) {
+        Ok(vv) => vv,
+        Err(e) => return e.code(),
+    };
+    let remote_vv = match VersionVector::from_json(rem_vv_str) {
+        Ok(vv) => vv,
+        Err(e) => return e.code(),
+    };
+    let outcome = match merge_buffers_v2(
+        local_id,
+        loc_txt,
+        &local_vv,
+        loc_hlc,
+        remote_id,
+        rem_txt,
+        &remote_vv,
+        rem_hlc,
+        base_text,
+    ) {
+        Ok(o) => o,
+        Err(e) => return e.code(),
+    };
+    let encoded = match encode_merge_outcome(&outcome) {
+        Ok(b) => b,
+        Err(e) => return e.code(),
+    };
+    // SAFETY: `out_len` verified non-null above.
+    unsafe {
+        *out_len = encoded.len();
+    }
+    if encoded.len() > out_cap {
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: `out_buf` verified non-null and `out_cap >= encoded.len()`.
+    unsafe {
+        ptr::copy_nonoverlapping(encoded.as_ptr(), out_buf, encoded.len());
+    }
+    0
+}
+
+/* =========================== Hybrid PQ ML-KEM-1024 FFI =========================== */
+
+/// Initiator: build encrypted `PAIR_PQ_EK` (`0x05`, 1568 B `ek`) frame into `out_buf`.
+///
+/// # Safety
+/// - `h`, `out_buf`, and `out_len` must be non-null; `out_buf` writable for `out_cap` bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates handle, output pointer, and required 1604-byte capacity before mutating state.
+pub unsafe extern "C" fn scratchpair_build_pq_ek(
+    h: *mut ScratchPairHandle,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if h.is_null() || out_buf.is_null() || out_len.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    // SAFETY: `out_len` verified non-null above.
+    unsafe {
+        *out_len = 0;
+    }
+    if out_cap < PAIR_PQ_FRAME_LEN {
+        // SAFETY: `out_len` verified non-null above.
+        unsafe {
+            *out_len = PAIR_PQ_FRAME_LEN;
+        }
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: `h` verified non-null above.
+    let session = unsafe { &mut (*h).inner };
+    let frame = match session.build_pq_ek_frame() {
+        Ok(f) => f,
+        Err(e) => return e.code(),
+    };
+    if frame.len() > out_cap {
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: `out_buf` and `out_len` verified non-null and sized above.
+    unsafe {
+        ptr::copy_nonoverlapping(frame.as_ptr(), out_buf, frame.len());
+        *out_len = frame.len();
+    }
+    0
+}
+
+/// Responder: decrypt `PAIR_PQ_EK`, encapsulate `ML-KEM-1024`, and write encrypted `PAIR_PQ_CT`
+/// (`0x06`, 1568 B `ct`) into `out_buf`.
+///
+/// # Safety
+/// - `h`, `out_buf`, and `out_len` must be non-null; `in_frame` readable for `in_len` bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates handle, input bounds, and required 1604-byte capacity before mutating state.
+pub unsafe extern "C" fn scratchpair_process_pq_ek_build_ct(
+    h: *mut ScratchPairHandle,
+    in_frame: *const u8,
+    in_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if h.is_null() || out_buf.is_null() || out_len.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    // SAFETY: `out_len` verified non-null above.
+    unsafe {
+        *out_len = 0;
+    }
+    if out_cap < PAIR_PQ_FRAME_LEN {
+        // SAFETY: `out_len` verified non-null above.
+        unsafe {
+            *out_len = PAIR_PQ_FRAME_LEN;
+        }
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: Bounded read validates pointer and max transport frame length.
+    let frame_in = match unsafe { read_bounded_bytes(in_frame, in_len, MAX_TRANSPORT_FRAME_BYTES) }
+    {
+        Ok(b) => b,
+        Err(e) => return e.code(),
+    };
+    // SAFETY: `h` verified non-null above.
+    let session = unsafe { &mut (*h).inner };
+    let frame_out = match session.process_pq_ek_and_build_ct_frame(frame_in) {
+        Ok(f) => f,
+        Err(e) => return e.code(),
+    };
+    if frame_out.len() > out_cap {
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: `out_buf` and `out_len` verified non-null and sized above.
+    unsafe {
+        ptr::copy_nonoverlapping(frame_out.as_ptr(), out_buf, frame_out.len());
+        *out_len = frame_out.len();
+    }
+    0
+}
+
+/// Initiator: decrypt `PAIR_PQ_CT` (`0x06`) and decapsulate `ML-KEM-1024` shared secret.
+///
+/// # Safety
+/// - `h` must be non-null; `in_frame` readable for `in_len` bytes when `in_len > 0`.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates handle and bounded input slice.
+pub unsafe extern "C" fn scratchpair_process_pq_ct(
+    h: *mut ScratchPairHandle,
+    in_frame: *const u8,
+    in_len: usize,
+) -> i32 {
+    if h.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    // SAFETY: Bounded read validates pointer and max transport frame length.
+    let frame_in = match unsafe { read_bounded_bytes(in_frame, in_len, MAX_TRANSPORT_FRAME_BYTES) }
+    {
+        Ok(b) => b,
+        Err(e) => return e.code(),
+    };
+    // SAFETY: `h` verified non-null above.
+    let session = unsafe { &mut (*h).inner };
+    match session.process_pq_ct_frame(frame_in) {
+        Ok(()) => 0,
+        Err(e) => e.code(),
+    }
+}
+
+/// Sync Initiator (`seq = 0`): build encrypted `PQ_KEM_EK` (`0x18`, `ek || k_bind_i`) frame.
+///
+/// # Safety
+/// - `h`, `out_buf`, and `out_len` must be non-null; `out_buf` writable for `out_cap` bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates handle, output pointer, and required 1636-byte capacity before mutating state.
+pub unsafe extern "C" fn scratchsync_build_pq_kem_ek(
+    h: *mut ScratchSyncHandle,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if h.is_null() || out_buf.is_null() || out_len.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    // SAFETY: `out_len` verified non-null above.
+    unsafe {
+        *out_len = 0;
+    }
+    if out_cap < SYNC_PQ_FRAME_LEN {
+        // SAFETY: `out_len` verified non-null above.
+        unsafe {
+            *out_len = SYNC_PQ_FRAME_LEN;
+        }
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: `h` verified non-null above.
+    let session = unsafe { &mut (*h).inner };
+    let frame = match session.build_pq_kem_ek_frame() {
+        Ok(f) => f,
+        Err(e) => return e.code(),
+    };
+    if frame.len() > out_cap {
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: `out_buf` and `out_len` verified non-null and sized above.
+    unsafe {
+        ptr::copy_nonoverlapping(frame.as_ptr(), out_buf, frame.len());
+        *out_len = frame.len();
+    }
+    0
+}
+
+/// Sync Responder (`seq = 0`): decrypt `PQ_KEM_EK`, encapsulate `ML-KEM-1024`, write
+/// pre-rekey `PQ_KEM_CT` (`0x19`, `ct || k_bind_r`), and immediately rekey both Noise
+/// directional ciphers with `BLAKE2b-512` PQ-PFS keys.
+///
+/// # Safety
+/// - `h`, `out_buf`, and `out_len` must be non-null; `in_frame` readable for `in_len` bytes.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates handle, input bounds, and required 1636-byte capacity before mutating state.
+pub unsafe extern "C" fn scratchsync_process_pq_kem_ek_build_ct(
+    h: *mut ScratchSyncHandle,
+    in_frame: *const u8,
+    in_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if h.is_null() || out_buf.is_null() || out_len.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    // SAFETY: `out_len` verified non-null above.
+    unsafe {
+        *out_len = 0;
+    }
+    if out_cap < SYNC_PQ_FRAME_LEN {
+        // SAFETY: `out_len` verified non-null above.
+        unsafe {
+            *out_len = SYNC_PQ_FRAME_LEN;
+        }
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: Bounded read validates pointer and max transport frame length.
+    let frame_in = match unsafe { read_bounded_bytes(in_frame, in_len, MAX_TRANSPORT_FRAME_BYTES) }
+    {
+        Ok(b) => b,
+        Err(e) => return e.code(),
+    };
+    // SAFETY: `h` verified non-null above.
+    let session = unsafe { &mut (*h).inner };
+    let frame_out = match session.process_pq_kem_ek_and_build_ct_frame(frame_in) {
+        Ok(f) => f,
+        Err(e) => return e.code(),
+    };
+    if frame_out.len() > out_cap {
+        return SyncError::BufferTooSmall.code();
+    }
+    // SAFETY: `out_buf` and `out_len` verified non-null and sized above.
+    unsafe {
+        ptr::copy_nonoverlapping(frame_out.as_ptr(), out_buf, frame_out.len());
+        *out_len = frame_out.len();
+    }
+    0
+}
+
+/// Sync Initiator (`seq = 0`): decrypt `PQ_KEM_CT` (`0x19`), decapsulate `ML-KEM-1024`,
+/// and immediately rekey both Noise directional ciphers with `BLAKE2b-512` PQ-PFS keys.
+///
+/// # Safety
+/// - `h` must be non-null; `in_frame` readable for `in_len` bytes when `in_len > 0`.
+// SAFETY: Exported C ABI symbol name is unique to `scratchbuf-sync`.
+#[unsafe(no_mangle)]
+// SAFETY: Validates handle and bounded input slice.
+pub unsafe extern "C" fn scratchsync_process_pq_kem_ct(
+    h: *mut ScratchSyncHandle,
+    in_frame: *const u8,
+    in_len: usize,
+) -> i32 {
+    if h.is_null() {
+        return SyncError::InvalidArgument.code();
+    }
+    // SAFETY: Bounded read validates pointer and max transport frame length.
+    let frame_in = match unsafe { read_bounded_bytes(in_frame, in_len, MAX_TRANSPORT_FRAME_BYTES) }
+    {
+        Ok(b) => b,
+        Err(e) => return e.code(),
+    };
+    // SAFETY: `h` verified non-null above.
+    let session = unsafe { &mut (*h).inner };
+    match session.process_pq_kem_ct_frame(frame_in) {
+        Ok(()) => 0,
+        Err(e) => e.code(),
+    }
 }

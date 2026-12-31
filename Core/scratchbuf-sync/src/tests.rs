@@ -9,29 +9,40 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 use std::slice;
 
+use curve25519_dalek::constants::EIGHT_TORSION;
+use curve25519_dalek::edwards::EdwardsPoint;
+use curve25519_dalek::montgomery::MontgomeryPoint;
+
 use crate::ffi;
 use crate::protocol::crypto::{
-    KEY_LEN, Nonce32, Psk32, SecretKey32, compute_peer_id, ct_eq_32, derive_sas_words,
-    derive_session_psk, generate_identity_keypair, generate_random_32, hex_encode, is_all_zero_32,
-    sha256,
+    KEY_LEN, Nonce32, Psk32, SecretKey32, compute_identity_safety_words, compute_peer_id, ct_eq_32,
+    derive_sas_words, derive_session_psk, generate_identity_keypair, generate_random_32,
+    hex_encode, is_all_zero_32, sha256,
 };
 use crate::protocol::error::SyncError;
 use crate::protocol::merge::{
     BaseStore, MAX_BASE_STORE_ENTRIES, MergeOutcome, VersionVector, compute_state_id,
-    decode_merge_outcome, encode_merge_outcome, merge_buffers, normalize_line_endings,
+    decode_merge_outcome, encode_merge_outcome, hlc_is_valid, hlc_merge, hlc_tick, merge_buffers,
+    merge_buffers_v2, merge_same_gap_blocks, normalize_line_endings, select_symmetric_lca,
+    select_symmetric_lca_json,
 };
 use crate::protocol::noise::{
-    NOISE_SYNC_PATTERN, NOISE_SYNC_PROLOGUE, PairingSession, SyncSession, should_keep_outbound,
+    NOISE_SYNC_PATTERN, NOISE_SYNC_PROLOGUE, PAIR_PQ_FRAME_LEN, PairSession, PairingSession,
+    SYNC_PQ_FRAME_LEN, SyncSession, should_keep_outbound,
 };
 use crate::protocol::pairing::{
     PairingPayload, base64url_decode_32, base64url_encode, build_pairing_uri, parse_pairing_uri,
     qr_module_matrix, render_qr_ascii, render_qr_svg, render_qr_utf8,
 };
+use crate::protocol::spake2::{
+    PAKE_FRAME_TAG, PAKE_MSG_LEN, PAKE_NOISE_PROLOGUE_PREFIX, PAKE_PIN_LEN, PAKE_PROLOGUE_LEN,
+    PakeState, generate_pairing_pin,
+};
 use crate::protocol::wire::{
     FrameBuffer, MAX_HANDSHAKE_FRAME_BYTES, MAX_TRANSPORT_FRAME_BYTES, MIN_TRANSPORT_FRAME_BYTES,
-    MsgType, REKEY_BYTE_THRESHOLD, REKEY_FRAME_THRESHOLD, decode_outer_frame_len,
-    decode_ssy1_frame, encode_outer_frame, encode_ssy1_frame, is_allowed_mdns_ip,
-    validate_attachment_filename,
+    MLKEM1024_EK_LEN, MsgType, PQ_KEM_MSG_LEN, REKEY_BYTE_THRESHOLD, REKEY_FRAME_THRESHOLD,
+    decode_outer_frame_len, decode_ssy1_frame, encode_outer_frame, encode_ssy1_frame,
+    is_allowed_mdns_ip, validate_attachment_filename,
 };
 use crate::protocol::wordlist::{SAS_WORDLIST, SAS_WORDLIST_LEN};
 
@@ -353,7 +364,20 @@ fn xxpsk3_full_qr_pairing_sas_match_and_derived_psk() {
     let (nonce_hdr_r, _) = init.decrypt_frame(&buf[..nonce_len_r]).unwrap();
     assert_eq!(nonce_hdr_r.msg_type, MsgType::PairNonce);
 
-    // Exchange PairConfirm after user visually verifies SAS.
+    // Anti-downgrade gate: PAIR_CONFIRM MUST fail before ML-KEM-1024 PQ exchange!
+    assert_eq!(
+        init.encrypt_frame(MsgType::PairConfirm, 0, &[], &mut buf).unwrap_err(),
+        SyncError::InvalidState
+    );
+
+    // Mandatory ephemeral FIPS 203 ML-KEM-1024 hybrid PQ key agreement.
+    let pq_ek_frame = init.build_pq_ek_frame().unwrap();
+    assert_eq!(pq_ek_frame.len(), PAIR_PQ_FRAME_LEN);
+    let pq_ct_frame = resp.process_pq_ek_and_build_ct_frame(&pq_ek_frame).unwrap();
+    assert_eq!(pq_ct_frame.len(), PAIR_PQ_FRAME_LEN);
+    init.process_pq_ct_frame(&pq_ct_frame).unwrap();
+
+    // Exchange PairConfirm after user visually verifies SAS + ML-KEM-1024 succeeds.
     let confirm_len_i = init.encrypt_frame(MsgType::PairConfirm, 0, &[], &mut buf).unwrap();
     let (confirm_hdr_i, _) = resp.decrypt_frame(&buf[..confirm_len_i]).unwrap();
     assert_eq!(confirm_hdr_i.msg_type, MsgType::PairConfirm);
@@ -420,6 +444,7 @@ fn xxpsk3_mitm_wrong_pk_rejected_before_msg3_and_adversarial_limits() {
     assert_eq!(resp_lock.read_handshake(&[0x01; 32]).unwrap_err(), SyncError::InvalidState);
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn ikpsk2_full_sync_reflection_unknown_peer_replay_and_0rtt_defense() {
     let (sk_i, pk_i) = generate_identity_keypair().unwrap();
@@ -440,6 +465,24 @@ fn ikpsk2_full_sync_reflection_unknown_peer_replay_and_0rtt_defense() {
     let n2 = resp.responder_accept_with_psk(&session_psk, &mut buf).unwrap();
     init.initiator_read_msg2(&buf[..n2]).unwrap();
 
+    // Anti-downgrade gate: Hello MUST be rejected before PQ_KEM_EK / PQ_KEM_CT!
+    assert!(!init.is_pq_rekeyed());
+    assert!(!resp.is_pq_rekeyed());
+    assert_eq!(
+        init.encrypt_ssy1_frame(MsgType::Hello, 0, b"downgrade", &mut buf)
+            .unwrap_err(),
+        SyncError::InvalidState
+    );
+
+    // Mandatory per-session ML-KEM-1024 PQ-PFS exchange at seq = 0.
+    let pq_ek = init.build_pq_kem_ek_frame().unwrap();
+    assert_eq!(pq_ek.len(), SYNC_PQ_FRAME_LEN);
+    let pq_ct = resp.process_pq_kem_ek_and_build_ct_frame(&pq_ek).unwrap();
+    assert_eq!(pq_ct.len(), SYNC_PQ_FRAME_LEN);
+    init.process_pq_kem_ct_frame(&pq_ct).unwrap();
+    assert!(init.is_pq_rekeyed());
+    assert!(resp.is_pq_rekeyed());
+
     // Responder MUST NOT send any frame before authenticating Initiator's Hello!
     assert!(!resp.is_authenticated());
     assert_eq!(
@@ -448,7 +491,7 @@ fn ikpsk2_full_sync_reflection_unknown_peer_replay_and_0rtt_defense() {
         SyncError::InvalidState
     );
 
-    // Initiator's first frame MUST be Hello.
+    // Initiator's first post-PQ frame (seq = 1) MUST be Hello.
     assert_eq!(
         init.encrypt_ssy1_frame(MsgType::SyncOffer, 0, b"too-early", &mut buf)
             .unwrap_err(),
@@ -460,7 +503,7 @@ fn ikpsk2_full_sync_reflection_unknown_peer_replay_and_0rtt_defense() {
     let hello_cipher = buf[..h_len].to_vec();
     let (hdr, body) = resp.decrypt_ssy1_frame(&hello_cipher).unwrap();
     assert_eq!(hdr.msg_type, MsgType::Hello);
-    assert_eq!(hdr.seq, 0);
+    assert_eq!(hdr.seq, 1);
     assert_eq!(body, b"hello-v1");
     assert!(resp.is_authenticated());
 
@@ -470,17 +513,24 @@ fn ikpsk2_full_sync_reflection_unknown_peer_replay_and_0rtt_defense() {
         .unwrap();
     let (ohdr, obody) = init.decrypt_ssy1_frame(&buf[..o_len]).unwrap();
     assert_eq!(ohdr.msg_type, MsgType::SyncOffer);
+    assert_eq!(ohdr.seq, 1);
     assert_eq!(obody, b"vv={}");
 
-    // Replay of IK msg 1 against a fresh Responder: attacker cannot replay old Hello ciphertext
+    // Replay of IK msg 1 against a fresh Responder: attacker cannot replay old PQ_KEM_EK or Hello
     // because Responder chose a fresh ephemeral key in msg 2!
     let mut resp_replay = SyncSession::new_responder(&sk_r, &pk_r).unwrap();
     let _ = resp_replay.responder_read_msg1_extract_peer_pk(&msg1).unwrap();
     let _ = resp_replay.responder_accept_with_psk(&session_psk, &mut buf).unwrap();
     assert!(!resp_replay.is_authenticated());
     assert_eq!(
-        resp_replay.decrypt_ssy1_frame(&hello_cipher).unwrap_err(),
+        resp_replay
+            .process_pq_kem_ek_and_build_ct_frame(&pq_ek)
+            .unwrap_err(),
         SyncError::CryptoFailure
+    );
+    assert_eq!(
+        resp_replay.decrypt_ssy1_frame(&hello_cipher).unwrap_err(),
+        SyncError::InvalidState
     );
     assert!(!resp_replay.is_authenticated());
 
@@ -553,18 +603,21 @@ fn ikpsk2_rekey_across_4096_frames_16mib_threshold_and_64mib_cap() {
     let _ = resp.responder_read_msg1_extract_peer_pk(&wire[..n1]).unwrap();
     let n2 = resp.responder_accept_with_psk(&psk, &mut wire).unwrap();
     init.initiator_read_msg2(&wire[..n2]).unwrap();
+    let pq_ek = init.build_pq_kem_ek_frame().unwrap();
+    let pq_ct = resp.process_pq_kem_ek_and_build_ct_frame(&pq_ek).unwrap();
+    init.process_pq_kem_ct_frame(&pq_ct).unwrap();
 
     let n_hello = init.encrypt_ssy1_frame(MsgType::Hello, 0, b"hi", &mut wire).unwrap();
     let _ = resp.decrypt_ssy1_frame(&wire[..n_hello]).unwrap();
 
-    // Send frames 1..4095 (total 4096 frames sent including Hello at index 0).
-    for seq in 1..REKEY_FRAME_THRESHOLD {
-        assert!(!init.needs_rekey(), "premature rekey at frame {seq}");
+    // Send frames 2..=4096 (total 4096 post-PQ frames sent including Hello at seq 1).
+    for frame_idx in 1..REKEY_FRAME_THRESHOLD {
+        assert!(!init.needs_rekey(), "premature rekey at frame {frame_idx}");
         let n = init
             .encrypt_ssy1_frame(MsgType::SyncAck, 0, b"ok", &mut wire)
             .unwrap();
         let (hdr, _) = resp.decrypt_ssy1_frame(&wire[..n]).unwrap();
-        assert_eq!(hdr.seq, seq);
+        assert_eq!(hdr.seq, frame_idx + 1);
     }
     assert!(init.needs_rekey());
     assert_eq!(
@@ -596,6 +649,9 @@ fn ikpsk2_rekey_across_4096_frames_16mib_threshold_and_64mib_cap() {
     let _ = resp2.responder_read_msg1_extract_peer_pk(&wire[..n1]).unwrap();
     let n2 = resp2.responder_accept_with_psk(&psk, &mut wire).unwrap();
     init2.initiator_read_msg2(&wire[..n2]).unwrap();
+    let pq_ek2 = init2.build_pq_kem_ek_frame().unwrap();
+    let pq_ct2 = resp2.process_pq_kem_ek_and_build_ct_frame(&pq_ek2).unwrap();
+    init2.process_pq_kem_ct_frame(&pq_ct2).unwrap();
     let n_h = init2.encrypt_ssy1_frame(MsgType::Hello, 0, &[], &mut wire).unwrap();
     let _ = resp2.decrypt_ssy1_frame(&wire[..n_h]).unwrap();
 
@@ -642,6 +698,9 @@ fn ikpsk2_rx_rekey_ceiling_enforced_and_recovers_after_rekey() {
     let _ = resp.responder_read_msg1_extract_peer_pk(&wire[..n1]).unwrap();
     let n2 = resp.responder_accept_with_psk(&psk, &mut wire).unwrap();
     init.initiator_read_msg2(&wire[..n2]).unwrap();
+    let pq_ek = init.build_pq_kem_ek_frame().unwrap();
+    let pq_ct = resp.process_pq_kem_ek_and_build_ct_frame(&pq_ek).unwrap();
+    init.process_pq_kem_ct_frame(&pq_ct).unwrap();
 
     let n_hello = init.encrypt_ssy1_frame(MsgType::Hello, 0, b"hi", &mut wire).unwrap();
     let _ = resp.decrypt_ssy1_frame(&wire[..n_hello]).unwrap();
@@ -977,6 +1036,7 @@ fn ffi_crypto_validators_uri_and_qr_roundtrip() {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn ffi_pair_and_sync_session_with_rekey_roundtrip() {
     let mut priv_i = [0u8; KEY_LEN];
@@ -1040,6 +1100,17 @@ fn ffi_pair_and_sync_session_with_rekey_roundtrip() {
         assert_eq!(ffi::scratchpair_encrypt_frame(pair_r, 0x01, 0, ptr::null(), 0, hs_buf.as_mut_ptr(), hs_buf.len(), &raw mut hs_len), 0);
         assert_eq!(ffi::scratchpair_decrypt_frame(pair_i, hs_buf.as_ptr(), hs_len, &raw mut mtype, &raw mut mflags, pl_buf.as_mut_ptr(), pl_buf.len(), &raw mut pl_len), 0);
 
+        // Mandatory ML-KEM-1024 hybrid PQ pairing exchange via C FFI.
+        let mut pq_ek_buf = [0u8; 2048];
+        let mut pq_ek_len = 0usize;
+        let mut pq_ct_buf = [0u8; 2048];
+        let mut pq_ct_len = 0usize;
+        assert_eq!(ffi::scratchpair_build_pq_ek(pair_i, pq_ek_buf.as_mut_ptr(), pq_ek_buf.len(), &raw mut pq_ek_len), 0);
+        assert_eq!(pq_ek_len, PAIR_PQ_FRAME_LEN);
+        assert_eq!(ffi::scratchpair_process_pq_ek_build_ct(pair_r, pq_ek_buf.as_ptr(), pq_ek_len, pq_ct_buf.as_mut_ptr(), pq_ct_buf.len(), &raw mut pq_ct_len), 0);
+        assert_eq!(pq_ct_len, PAIR_PQ_FRAME_LEN);
+        assert_eq!(ffi::scratchpair_process_pq_ct(pair_i, pq_ct_buf.as_ptr(), pq_ct_len), 0);
+
         assert_eq!(ffi::scratchpair_encrypt_frame(pair_i, 0x02, 0, ptr::null(), 0, hs_buf.as_mut_ptr(), hs_buf.len(), &raw mut hs_len), 0);
         assert_eq!(ffi::scratchpair_decrypt_frame(pair_r, hs_buf.as_ptr(), hs_len, &raw mut mtype, &raw mut mflags, pl_buf.as_mut_ptr(), pl_buf.len(), &raw mut pl_len), 0);
         assert_eq!(ffi::scratchpair_encrypt_frame(pair_r, 0x02, 0, ptr::null(), 0, hs_buf.as_mut_ptr(), hs_buf.len(), &raw mut hs_len), 0);
@@ -1079,9 +1150,20 @@ fn ffi_pair_and_sync_session_with_rekey_roundtrip() {
         assert_eq!(ffi::scratchsync_responder_accept_with_psk(sync_r, sess_psk_r.as_ptr(), hs_buf.as_mut_ptr(), hs_buf.len(), &raw mut hs_len), 0);
         assert_eq!(ffi::scratchsync_initiator_read_msg2(sync_i, hs_buf.as_ptr(), hs_len), 0);
 
+        // Mandatory per-session ML-KEM-1024 PQ-PFS exchange via C FFI.
+        let mut sync_pq_ek = [0u8; 2048];
+        let mut sync_pq_ek_len = 0usize;
+        let mut sync_pq_ct = [0u8; 2048];
+        let mut sync_pq_ct_len = 0usize;
+        assert_eq!(ffi::scratchsync_build_pq_kem_ek(sync_i, sync_pq_ek.as_mut_ptr(), sync_pq_ek.len(), &raw mut sync_pq_ek_len), 0);
+        assert_eq!(sync_pq_ek_len, SYNC_PQ_FRAME_LEN);
+        assert_eq!(ffi::scratchsync_process_pq_kem_ek_build_ct(sync_r, sync_pq_ek.as_ptr(), sync_pq_ek_len, sync_pq_ct.as_mut_ptr(), sync_pq_ct.len(), &raw mut sync_pq_ct_len), 0);
+        assert_eq!(sync_pq_ct_len, SYNC_PQ_FRAME_LEN);
+        assert_eq!(ffi::scratchsync_process_pq_kem_ct(sync_i, sync_pq_ct.as_ptr(), sync_pq_ct_len), 0);
+
         assert_eq!(ffi::scratchsync_encrypt_ssy1_frame(sync_i, 0x10, 0, b"hi".as_ptr(), 2, hs_buf.as_mut_ptr(), hs_buf.len(), &raw mut hs_len), 0);
         assert_eq!(ffi::scratchsync_decrypt_ssy1_frame(sync_r, hs_buf.as_ptr(), hs_len, &raw mut mtype, &raw mut mflags, &raw mut seq, pl_buf.as_mut_ptr(), pl_buf.len(), &raw mut pl_len), 0);
-        assert_eq!((mtype, seq, pl_len), (0x10, 0, 2));
+        assert_eq!((mtype, seq, pl_len), (0x10, 1, 2));
         assert_eq!(ffi::scratchsync_needs_rekey(sync_i), 0);
 
         assert_eq!(ffi::scratchsync_encrypt_ssy1_frame(sync_i, 0x20, 0, ptr::null(), 0, hs_buf.as_mut_ptr(), hs_buf.len(), &raw mut hs_len), 0);
@@ -1141,4 +1223,956 @@ fn ffi_merge_text_roundtrip() {
             ..
         } if merged_text == "TOP\nmid\nEND\n"
     ));
+}
+
+#[test]
+fn sync_session_reuses_scratch_buffers_across_chunks() {
+    let (sk_a, pk_a) = generate_identity_keypair().expect("keygen A");
+    let (sk_b, pk_b) = generate_identity_keypair().expect("keygen B");
+    let psk = Psk32::from_bytes(*generate_random_32().expect("psk").as_bytes()).expect("valid psk");
+
+    let mut init = SyncSession::new_initiator(&sk_a, &pk_a, &pk_b, &psk).expect("init");
+    let mut resp = SyncSession::new_responder(&sk_b, &pk_b).expect("resp");
+
+    let mut msg1 = [0u8; MAX_HANDSHAKE_FRAME_BYTES];
+    let n1 = init.initiator_write_msg1(&mut msg1).expect("msg1");
+    let extracted = resp
+        .responder_read_msg1_extract_peer_pk(&msg1[..n1])
+        .expect("extract pk");
+    assert_eq!(extracted, pk_a);
+
+    let mut msg2 = [0u8; MAX_HANDSHAKE_FRAME_BYTES];
+    let n2 = resp
+        .responder_accept_with_psk(&psk, &mut msg2)
+        .expect("msg2");
+    init.initiator_read_msg2(&msg2[..n2]).expect("read msg2");
+    let pq_ek = init.build_pq_kem_ek_frame().expect("pq ek");
+    let pq_ct = resp
+        .process_pq_kem_ek_and_build_ct_frame(&pq_ek)
+        .expect("pq ct");
+    init.process_pq_kem_ct_frame(&pq_ct).expect("pq ct apply");
+
+    let mut wire = vec![0u8; MAX_TRANSPORT_FRAME_BYTES];
+    let n = init
+        .encrypt_ssy1_frame(MsgType::Hello, 0, b"{\"peer_id\":\"a\"}", &mut wire)
+        .expect("hello enc");
+    let (hdr, payload) = resp.decrypt_ssy1_frame(&wire[..n]).expect("hello dec");
+    assert_eq!(hdr.msg_type, MsgType::Hello);
+    assert_eq!(payload, b"{\"peer_id\":\"a\"}");
+
+    let big_chunk = vec![0x5Au8; 49_152];
+    let n_big = init
+        .encrypt_ssy1_frame(MsgType::SyncBuffer, 0x0001, &big_chunk, &mut wire)
+        .expect("big enc");
+    let (hdr_big, dec_big) = resp.decrypt_ssy1_frame(&wire[..n_big]).expect("big dec");
+    assert_eq!(hdr_big.msg_type, MsgType::SyncBuffer);
+    assert_eq!(dec_big, big_chunk);
+
+    let (init_tx_cap, _) = init.scratch_capacities_for_test();
+    let (_, resp_rx_cap) = resp.scratch_capacities_for_test();
+    assert!(init_tx_cap >= 49_152 + 20);
+    assert!(resp_rx_cap >= n_big);
+
+    // Subsequent chunks reuse the existing scratch capacities without growing.
+    let n_big2 = init
+        .encrypt_ssy1_frame(MsgType::SyncBuffer, 0x0002, &big_chunk, &mut wire)
+        .expect("big2 enc");
+    let (hdr_big2, dec_big2) = resp.decrypt_ssy1_frame(&wire[..n_big2]).expect("big2 dec");
+    assert_eq!(hdr_big2.flags, 0x0002);
+    assert_eq!(dec_big2, big_chunk);
+    assert_eq!(init.scratch_capacities_for_test().0, init_tx_cap);
+    assert_eq!(resp.scratch_capacities_for_test().1, resp_rx_cap);
+}
+
+#[test]
+fn mdns_ip_filter_rejects_scoped_ipv4_and_scoped_ula_ipv6() {
+    assert!(is_allowed_mdns_ip("192.168.1.42"));
+    assert!(is_allowed_mdns_ip("fd00::1"));
+    assert!(is_allowed_mdns_ip("fe80::1"));
+    assert!(is_allowed_mdns_ip("fe80::1%en0"));
+    assert!(!is_allowed_mdns_ip("192.168.1.42%en0"));
+    assert!(!is_allowed_mdns_ip("fd00::1%awdl0"));
+}
+
+#[test]
+fn seeded_vv_prevents_silent_overwrite_on_first_sync() {
+    let mut local_vv = VersionVector::new();
+    local_vv
+        .set("aaaa1111aaaa1111aaaa1111aaaa1111", 1)
+        .expect("set local vv");
+    let mut remote_vv = VersionVector::new();
+    remote_vv
+        .set("bbbb2222bbbb2222bbbb2222bbbb2222", 1)
+        .expect("set remote vv");
+
+    let outcome = merge_buffers(
+        "aaaa1111aaaa1111aaaa1111aaaa1111",
+        "Pre-existing iOS notes\n",
+        &local_vv,
+        "bbbb2222bbbb2222bbbb2222bbbb2222",
+        "Pre-existing Linux notes\n",
+        &remote_vv,
+        None,
+    )
+    .expect("merge");
+    // SMR-2 first-pair dual-content union preserves BOTH notes cleanly without conflict!
+    match outcome {
+        MergeOutcome::Clean { merged_text, .. } => {
+            assert!(merged_text.contains("Pre-existing iOS notes\n"));
+            assert!(merged_text.contains("Pre-existing Linux notes\n"));
+        }
+        MergeOutcome::Conflict { .. } => panic!("expected SMR-2 clean first-pair union"),
+    }
+}
+
+/* =========================== Stage 1: SPAKE2 + Hybrid PQ + SMR-2 Tests =========================== */
+
+#[test]
+fn spake2_rfc9382_roundtrip_wrong_pin_validation_and_small_order_rejection() {
+    // 1. PIN generator produces uniform 6 ASCII digits.
+    let mut seen = HashSet::new();
+    for _ in 0..128 {
+        let pin = generate_pairing_pin().expect("generate pin");
+        assert_eq!(pin.len(), PAKE_PIN_LEN);
+        assert!(pin.iter().all(u8::is_ascii_digit));
+        seen.insert(pin);
+    }
+    assert!(seen.len() > 100, "PIN generator must not be constant");
+
+    // 2. Reject invalid / non-6-digit PINs.
+    for bad_pin in [&b""[..], b"12345", b"1234567", b"12345a", b"12 456", b"12345\n"] {
+        assert_eq!(PakeState::new_initiator(bad_pin).unwrap_err(), SyncError::InvalidArgument);
+    }
+
+    // 3. Matching 6-digit PIN produces identical pake_psk and 83-byte prologue.
+    let pin = b"482913";
+    let (mut init, init_msg) = PakeState::new_initiator(pin).expect("init");
+    assert_eq!(init_msg.len(), PAKE_MSG_LEN);
+    assert_eq!(init_msg[0], PAKE_FRAME_TAG);
+
+    let (mut resp, resp_msg) = PakeState::new_responder(pin, &init_msg).expect("resp");
+    assert_eq!(resp_msg.len(), PAKE_MSG_LEN);
+    assert_eq!(resp_msg[0], PAKE_FRAME_TAG);
+
+    let (init_psk, init_prol) = init.finish_initiator(&resp_msg).expect("finish init");
+    let (resp_psk, resp_prol) = resp.finish_responder().expect("finish resp");
+    assert!(ct_eq_32(init_psk.as_bytes(), resp_psk.as_bytes()));
+    assert_eq!(init_prol, resp_prol);
+    assert_eq!(init_prol.len(), PAKE_PROLOGUE_LEN);
+    assert_eq!(&init_prol[..19], PAKE_NOISE_PROLOGUE_PREFIX);
+    assert_eq!(&init_prol[19..51], &init_msg[1..33]);
+    assert_eq!(&init_prol[51..83], &resp_msg[1..33]);
+
+    // Double finish rejected (single-use secret scrub).
+    assert_eq!(init.finish_initiator(&resp_msg).unwrap_err(), SyncError::InvalidState);
+    assert_eq!(resp.finish_responder().unwrap_err(), SyncError::InvalidState);
+
+    // 4. Wrong PIN yields different pake_psk and fails Noise_XXpsk3 msg3!
+    let (mut wrong_init, wrong_init_msg) = PakeState::new_initiator(b"111111").expect("init wrong");
+    let (mut wrong_resp, wrong_resp_msg) =
+        PakeState::new_responder(b"222222", &wrong_init_msg).expect("resp wrong");
+    let (wrong_init_psk, wrong_init_prol) =
+        wrong_init.finish_initiator(&wrong_resp_msg).expect("fin iw");
+    let (wrong_resp_psk, wrong_resp_prol) = wrong_resp.finish_responder().expect("fin rw");
+    assert_eq!(wrong_init_prol, wrong_resp_prol);
+    assert!(!ct_eq_32(wrong_init_psk.as_bytes(), wrong_resp_psk.as_bytes()));
+
+    let (alice_sk, _) = generate_identity_keypair().unwrap();
+    let (bob_sk, _) = generate_identity_keypair().unwrap();
+    let mut alice_pair = PairSession::new_pake_initiator(
+        alice_sk.as_bytes(),
+        wrong_init_psk.as_bytes(),
+        &wrong_init_prol,
+    )
+    .unwrap();
+    let mut bob_pair = PairSession::new_pake_responder(
+        bob_sk.as_bytes(),
+        wrong_resp_psk.as_bytes(),
+        &wrong_resp_prol,
+    )
+    .unwrap();
+    let mut hs_buf = [0u8; 2048];
+    let n1 = alice_pair.write_handshake(&mut hs_buf).unwrap();
+    bob_pair.read_handshake(&hs_buf[..n1]).unwrap();
+    let n2 = bob_pair.write_handshake(&mut hs_buf).unwrap();
+    alice_pair.read_handshake(&hs_buf[..n2]).unwrap();
+    let n3 = alice_pair.write_handshake(&mut hs_buf).unwrap();
+    assert_eq!(bob_pair.read_handshake(&hs_buf[..n3]).unwrap_err(), SyncError::CryptoFailure);
+
+    // 5. Reject identity and ALL 8 small-order torsion points!
+    for torsion_pt in &EIGHT_TORSION {
+        let mut bad_msg = [0u8; PAKE_MSG_LEN];
+        bad_msg[0] = PAKE_FRAME_TAG;
+        bad_msg[1..].copy_from_slice(&torsion_pt.compress().to_bytes());
+        assert_eq!(
+            PakeState::new_responder(pin, &bad_msg).unwrap_err(),
+            SyncError::CryptoFailure
+        );
+        let (mut init_t, _) = PakeState::new_initiator(pin).unwrap();
+        assert_eq!(
+            init_t.finish_initiator(&bad_msg).unwrap_err(),
+            SyncError::CryptoFailure
+        );
+    }
+
+    // Reject bad frame tag and wrong length.
+    let mut bad_tag = init_msg;
+    bad_tag[0] = 0x04;
+    assert_eq!(PakeState::new_responder(pin, &bad_tag).unwrap_err(), SyncError::WireFormat);
+    assert_eq!(PakeState::new_responder(pin, &init_msg[..32]).unwrap_err(), SyncError::WireFormat);
+
+    // Confirm MontgomeryPoint::mul_base_clamped matches snow identity public key.
+    let (sk_chk, pk_chk) = generate_identity_keypair().unwrap();
+    assert_eq!(
+        MontgomeryPoint::mul_base_clamped(*sk_chk.as_bytes()).to_bytes(),
+        pk_chk
+    );
+
+    let id_pt: EdwardsPoint = EIGHT_TORSION[0];
+    assert!(id_pt.is_small_order());
+}
+
+#[allow(clippy::similar_names)]
+#[test]
+fn spake2_pake_to_xxpsk3_mlkem1024_to_ikpsk2_full_roundtrip_rust() {
+    let pin_bytes = generate_pairing_pin().unwrap();
+    let (alice_sk, alice_pk) = generate_identity_keypair().unwrap();
+    let (bob_sk, bob_pk) = generate_identity_keypair().unwrap();
+
+    let (mut pake_alice, msg_from_alice) = PakeState::new_initiator(&pin_bytes).unwrap();
+    let (mut pake_bob, msg_from_bob) = PakeState::new_responder(&pin_bytes, &msg_from_alice).unwrap();
+    let (alice_pake_psk, alice_prologue) = pake_alice.finish_initiator(&msg_from_bob).unwrap();
+    let (bob_pake_psk, bob_prologue) = pake_bob.finish_responder().unwrap();
+    assert!(ct_eq_32(alice_pake_psk.as_bytes(), bob_pake_psk.as_bytes()));
+    assert_eq!(alice_prologue, bob_prologue);
+
+    let mut pair_alice = PairSession::new_pake_initiator(
+        alice_sk.as_bytes(),
+        alice_pake_psk.as_bytes(),
+        &alice_prologue,
+    )
+    .unwrap();
+    let mut pair_bob = PairSession::new_pake_responder(
+        bob_sk.as_bytes(),
+        bob_pake_psk.as_bytes(),
+        &bob_prologue,
+    )
+    .unwrap();
+
+    let mut buf = [0u8; 4096];
+    let n1 = pair_alice.write_handshake(&mut buf).unwrap();
+    assert_eq!(n1, 48);
+    pair_bob.read_handshake(&buf[..n1]).unwrap();
+    let n2 = pair_bob.write_handshake(&mut buf).unwrap();
+    pair_alice.read_handshake(&buf[..n2]).unwrap();
+    let n3 = pair_alice.write_handshake(&mut buf).unwrap();
+    pair_bob.read_handshake(&buf[..n3]).unwrap();
+    assert!(pair_alice.is_handshake_done() && pair_bob.is_handshake_done());
+    assert_eq!(pair_alice.sas_words().unwrap(), pair_bob.sas_words().unwrap());
+
+    let nonce_from_alice = pair_alice.encrypt_frame(MsgType::PairNonce, 0, &[], &mut buf).unwrap();
+    let _ = pair_bob.decrypt_frame(&buf[..nonce_from_alice]).unwrap();
+    let nonce_from_bob = pair_bob.encrypt_frame(MsgType::PairNonce, 0, &[], &mut buf).unwrap();
+    let _ = pair_alice.decrypt_frame(&buf[..nonce_from_bob]).unwrap();
+
+    let pq_ek = pair_alice.build_pq_ek_frame().unwrap();
+    let pq_ct = pair_bob.process_pq_ek_and_build_ct_frame(&pq_ek).unwrap();
+    pair_alice.process_pq_ct_frame(&pq_ct).unwrap();
+
+    let confirm_from_alice = pair_alice.encrypt_frame(MsgType::PairConfirm, 0, &[], &mut buf).unwrap();
+    let _ = pair_bob.decrypt_frame(&buf[..confirm_from_alice]).unwrap();
+    let confirm_from_bob = pair_bob.encrypt_frame(MsgType::PairConfirm, 0, &[], &mut buf).unwrap();
+    let _ = pair_alice.decrypt_frame(&buf[..confirm_from_bob]).unwrap();
+
+    let creds_alice = pair_alice.finalize_credentials().unwrap();
+    let creds_bob = pair_bob.finalize_credentials().unwrap();
+    assert_eq!(creds_alice.remote_pk, bob_pk);
+    assert_eq!(creds_bob.remote_pk, alice_pk);
+    assert!(ct_eq_32(creds_alice.session_psk.as_bytes(), creds_bob.session_psk.as_bytes()));
+    assert!(!ct_eq_32(creds_alice.session_psk.as_bytes(), alice_pake_psk.as_bytes()));
+
+    let mut sync_alice =
+        SyncSession::new_initiator(&alice_sk, &alice_pk, &bob_pk, &creds_alice.session_psk).unwrap();
+    let mut sync_bob = SyncSession::new_responder(&bob_sk, &bob_pk).unwrap();
+    let m1 = sync_alice.initiator_write_msg1(&mut buf).unwrap();
+    assert_eq!(m1, 96);
+    assert_eq!(sync_bob.responder_read_msg1_extract_peer_pk(&buf[..m1]).unwrap(), alice_pk);
+    let m2 = sync_bob.responder_accept_with_psk(&creds_bob.session_psk, &mut buf).unwrap();
+    sync_alice.initiator_read_msg2(&buf[..m2]).unwrap();
+    let sync_ek = sync_alice.build_pq_kem_ek_frame().unwrap();
+    let sync_ct = sync_bob.process_pq_kem_ek_and_build_ct_frame(&sync_ek).unwrap();
+    sync_alice.process_pq_kem_ct_frame(&sync_ct).unwrap();
+    let nh = sync_alice.encrypt_ssy1_frame(MsgType::Hello, 0, b"pake-pq-hello", &mut buf).unwrap();
+    let (_, hbody) = sync_bob.decrypt_ssy1_frame(&buf[..nh]).unwrap();
+    assert_eq!(hbody, b"pake-pq-hello");
+}
+
+#[allow(clippy::similar_names, clippy::too_many_lines)]
+#[test]
+fn spake2_pake_to_xxpsk3_mlkem1024_full_roundtrip_ffi() {
+    let (alice_sk, alice_pk) = generate_identity_keypair().unwrap();
+    let (bob_sk, bob_pk) = generate_identity_keypair().unwrap();
+
+    let mut buf = [0u8; 4096];
+    let mut pin_buf = [0i8; 7];
+    let mut alice_share = [0u8; PAKE_MSG_LEN];
+    let mut bob_share = [0u8; PAKE_MSG_LEN];
+    let mut alice_psk = [0u8; KEY_LEN];
+    let mut bob_psk = [0u8; KEY_LEN];
+    let mut alice_prol = [0u8; PAKE_PROLOGUE_LEN];
+    let mut bob_prol = [0u8; PAKE_PROLOGUE_LEN];
+    let mut hs_len = 0usize;
+    let mut pl_buf = [0u8; 128];
+    let mut pl_len = 0usize;
+    let mut mtype = 0u8;
+    let mut mflags = 0u16;
+    let mut alice_peer_id = [0i8; 33];
+    let mut bob_peer_id = [0i8; 33];
+    let mut alice_got_pk = [0u8; KEY_LEN];
+    let mut bob_got_pk = [0u8; KEY_LEN];
+    let mut alice_sess_psk = [0u8; KEY_LEN];
+    let mut bob_sess_psk = [0u8; KEY_LEN];
+    let mut alice_sas_ptr: *mut u8 = ptr::null_mut();
+    let mut alice_sas_len = 0usize;
+    let mut bob_sas_ptr: *mut u8 = ptr::null_mut();
+    let mut bob_sas_len = 0usize;
+
+    // SAFETY: All stack buffers match exact C ABI requirements and handles are freed below.
+    unsafe {
+        assert_eq!(ffi::scratchsync_generate_pin(pin_buf.as_mut_ptr(), 6), SyncError::BufferTooSmall.code());
+        assert_eq!(ffi::scratchsync_generate_pin(pin_buf.as_mut_ptr(), pin_buf.len()), 0);
+        let pake_alice = ffi::scratchpake_new_initiator(pin_buf.as_ptr(), alice_share.as_mut_ptr(), alice_share.len());
+        assert!(!pake_alice.is_null());
+        let pake_bob = ffi::scratchpake_new_responder(
+            pin_buf.as_ptr(),
+            alice_share.as_ptr(),
+            alice_share.len(),
+            bob_share.as_mut_ptr(),
+            bob_share.len(),
+        );
+        assert!(!pake_bob.is_null());
+        assert_eq!(
+            ffi::scratchpake_finish_initiator(
+                pake_alice,
+                bob_share.as_ptr(),
+                bob_share.len(),
+                alice_psk.as_mut_ptr(),
+                alice_prol.as_mut_ptr(),
+                alice_prol.len(),
+            ),
+            0
+        );
+        assert_eq!(
+            ffi::scratchpake_finish_responder(
+                pake_bob,
+                bob_psk.as_mut_ptr(),
+                bob_prol.as_mut_ptr(),
+                bob_prol.len(),
+            ),
+            0
+        );
+        assert_eq!(alice_psk, bob_psk);
+        assert_eq!(alice_prol, bob_prol);
+        ffi::scratchpake_free(pake_alice);
+        ffi::scratchpake_free(pake_bob);
+
+        let pair_alice = ffi::scratchpair_new_pake_initiator(
+            alice_sk.as_bytes().as_ptr(),
+            alice_psk.as_ptr(),
+            alice_prol.as_ptr(),
+            alice_prol.len(),
+        );
+        let pair_bob = ffi::scratchpair_new_pake_responder(
+            bob_sk.as_bytes().as_ptr(),
+            bob_psk.as_ptr(),
+            bob_prol.as_ptr(),
+            bob_prol.len(),
+        );
+        assert!(!pair_alice.is_null() && !pair_bob.is_null());
+
+        assert_eq!(ffi::scratchpair_write_handshake(pair_alice, buf.as_mut_ptr(), buf.len(), &raw mut hs_len), 0);
+        assert_eq!(ffi::scratchpair_read_handshake(pair_bob, buf.as_ptr(), hs_len), 0);
+        assert_eq!(ffi::scratchpair_write_handshake(pair_bob, buf.as_mut_ptr(), buf.len(), &raw mut hs_len), 0);
+        assert_eq!(ffi::scratchpair_read_handshake(pair_alice, buf.as_ptr(), hs_len), 0);
+        assert_eq!(ffi::scratchpair_write_handshake(pair_alice, buf.as_mut_ptr(), buf.len(), &raw mut hs_len), 0);
+        assert_eq!(ffi::scratchpair_read_handshake(pair_bob, buf.as_ptr(), hs_len), 0);
+
+        assert_eq!(ffi::scratchpair_encrypt_frame(pair_alice, 0x01, 0, ptr::null(), 0, buf.as_mut_ptr(), buf.len(), &raw mut hs_len), 0);
+        assert_eq!(ffi::scratchpair_decrypt_frame(pair_bob, buf.as_ptr(), hs_len, &raw mut mtype, &raw mut mflags, pl_buf.as_mut_ptr(), pl_buf.len(), &raw mut pl_len), 0);
+        assert_eq!(ffi::scratchpair_encrypt_frame(pair_bob, 0x01, 0, ptr::null(), 0, buf.as_mut_ptr(), buf.len(), &raw mut hs_len), 0);
+        assert_eq!(ffi::scratchpair_decrypt_frame(pair_alice, buf.as_ptr(), hs_len, &raw mut mtype, &raw mut mflags, pl_buf.as_mut_ptr(), pl_buf.len(), &raw mut pl_len), 0);
+
+        let mut short_len = 0usize;
+        assert_eq!(
+            ffi::scratchpair_build_pq_ek(pair_alice, buf.as_mut_ptr(), 16, &raw mut short_len),
+            SyncError::BufferTooSmall.code()
+        );
+        assert_eq!(short_len, PAIR_PQ_FRAME_LEN);
+
+        let mut pq_ek_buf = [0u8; 2048];
+        let mut pq_ct_buf = [0u8; 2048];
+        let mut pq_ek_len = 0usize;
+        let mut pq_ct_len = 0usize;
+        assert_eq!(ffi::scratchpair_build_pq_ek(pair_alice, pq_ek_buf.as_mut_ptr(), pq_ek_buf.len(), &raw mut pq_ek_len), 0);
+        assert_eq!(ffi::scratchpair_process_pq_ek_build_ct(pair_bob, pq_ek_buf.as_ptr(), pq_ek_len, pq_ct_buf.as_mut_ptr(), pq_ct_buf.len(), &raw mut pq_ct_len), 0);
+        assert_eq!(ffi::scratchpair_process_pq_ct(pair_alice, pq_ct_buf.as_ptr(), pq_ct_len), 0);
+
+        assert_eq!(ffi::scratchpair_encrypt_frame(pair_alice, 0x02, 0, ptr::null(), 0, buf.as_mut_ptr(), buf.len(), &raw mut hs_len), 0);
+        assert_eq!(ffi::scratchpair_decrypt_frame(pair_bob, buf.as_ptr(), hs_len, &raw mut mtype, &raw mut mflags, pl_buf.as_mut_ptr(), pl_buf.len(), &raw mut pl_len), 0);
+        assert_eq!(ffi::scratchpair_encrypt_frame(pair_bob, 0x02, 0, ptr::null(), 0, buf.as_mut_ptr(), buf.len(), &raw mut hs_len), 0);
+        assert_eq!(ffi::scratchpair_decrypt_frame(pair_alice, buf.as_ptr(), hs_len, &raw mut mtype, &raw mut mflags, pl_buf.as_mut_ptr(), pl_buf.len(), &raw mut pl_len), 0);
+
+        assert_eq!(ffi::scratchpair_finalize_credentials(pair_alice, alice_peer_id.as_mut_ptr(), alice_got_pk.as_mut_ptr(), alice_sess_psk.as_mut_ptr(), &raw mut alice_sas_ptr, &raw mut alice_sas_len), 0);
+        assert_eq!(ffi::scratchpair_finalize_credentials(pair_bob, bob_peer_id.as_mut_ptr(), bob_got_pk.as_mut_ptr(), bob_sess_psk.as_mut_ptr(), &raw mut bob_sas_ptr, &raw mut bob_sas_len), 0);
+        assert_eq!(alice_sess_psk, bob_sess_psk);
+        assert_eq!(alice_got_pk, bob_pk);
+        assert_eq!(bob_got_pk, alice_pk);
+        ffi::scratchsync_free_bytes(alice_sas_ptr, alice_sas_len);
+        ffi::scratchsync_free_bytes(bob_sas_ptr, bob_sas_len);
+        ffi::scratchpair_free(pair_alice);
+        ffi::scratchpair_free(pair_bob);
+    }
+}
+
+#[allow(clippy::similar_names)]
+#[test]
+fn identity_safety_words_symmetry_and_ffi() {
+    let (_, alice_pk) = generate_identity_keypair().unwrap();
+    let (_, bob_pk) = generate_identity_keypair().unwrap();
+    let (_, carol_pk) = generate_identity_keypair().unwrap();
+
+    let words_ab = compute_identity_safety_words(&alice_pk, &bob_pk).unwrap();
+    let words_ba = compute_identity_safety_words(&bob_pk, &alice_pk).unwrap();
+    let words_ac = compute_identity_safety_words(&alice_pk, &carol_pk).unwrap();
+    assert_eq!(words_ab, words_ba);
+    assert_eq!(words_ab.split(' ').count(), 6);
+    assert_ne!(words_ab, words_ac);
+    assert_eq!(
+        compute_identity_safety_words(&[0u8; 32], &bob_pk).unwrap_err(),
+        SyncError::WeakKey
+    );
+
+    let mut out_first = [0i8; 64];
+    let mut out_second = [0i8; 64];
+    // SAFETY: Stack buffers valid and sized.
+    unsafe {
+        assert_eq!(
+            ffi::scratchsync_identity_safety_words(alice_pk.as_ptr(), bob_pk.as_ptr(), out_first.as_mut_ptr(), 4),
+            SyncError::BufferTooSmall.code()
+        );
+        assert_eq!(
+            ffi::scratchsync_identity_safety_words(alice_pk.as_ptr(), bob_pk.as_ptr(), out_first.as_mut_ptr(), out_first.len()),
+            0
+        );
+        assert_eq!(
+            ffi::scratchsync_identity_safety_words(bob_pk.as_ptr(), alice_pk.as_ptr(), out_second.as_mut_ptr(), out_second.len()),
+            0
+        );
+        let first_str = CStr::from_ptr(out_first.as_ptr()).to_str().unwrap();
+        let second_str = CStr::from_ptr(out_second.as_ptr()).to_str().unwrap();
+        assert_eq!(first_str, words_ab);
+        assert_eq!(first_str, second_str);
+    }
+}
+
+#[allow(clippy::similar_names)]
+#[test]
+fn pq_mlkem1024_pairing_implicit_rejection_and_invalid_ek() {
+    let (alice_sk, alice_pk) = generate_identity_keypair().unwrap();
+    let (bob_sk, bob_pk) = generate_identity_keypair().unwrap();
+    let qr_psk = Psk32::from_bytes(*generate_random_32().unwrap().as_bytes()).unwrap();
+
+    // 1. Corrupted ML-KEM-1024 ct triggers FIPS 203 implicit rejection -> PAIR_CONFIRM fails!
+    let mut init = PairingSession::new_initiator(&alice_sk, &alice_pk, &bob_pk, &qr_psk).unwrap();
+    let mut resp = PairingSession::new_responder(&bob_sk, &bob_pk, &qr_psk).unwrap();
+    let mut buf = [0u8; 4096];
+    let n1 = init.write_handshake(&mut buf).unwrap();
+    resp.read_handshake(&buf[..n1]).unwrap();
+    let n2 = resp.write_handshake(&mut buf).unwrap();
+    init.read_handshake(&buf[..n2]).unwrap();
+    let n3 = init.write_handshake(&mut buf).unwrap();
+    resp.read_handshake(&buf[..n3]).unwrap();
+
+    let nonce_i = init.encrypt_frame(MsgType::PairNonce, 0, &[], &mut buf).unwrap();
+    let _ = resp.decrypt_frame(&buf[..nonce_i]).unwrap();
+    let nonce_r = resp.encrypt_frame(MsgType::PairNonce, 0, &[], &mut buf).unwrap();
+    let _ = init.decrypt_frame(&buf[..nonce_r]).unwrap();
+
+    let pq_ek = init.build_pq_ek_frame().unwrap();
+    let tampered_ct = resp.process_pq_ek_and_build_tampered_ct_for_test(&pq_ek).unwrap();
+    init.process_pq_ct_frame(&tampered_ct).unwrap();
+    let confirm_i = init.encrypt_frame(MsgType::PairConfirm, 0, &[], &mut buf).unwrap();
+    assert_eq!(
+        resp.decrypt_frame(&buf[..confirm_i]).unwrap_err(),
+        SyncError::CryptoFailure
+    );
+    assert_eq!(init.finalize_credentials().unwrap_err(), SyncError::InvalidState);
+
+    // 2. Pairing invalid EK length and invalid FIPS 203 modulus encoding rejected cleanly.
+    for bad_ek_payload in [vec![0x42u8; 100], vec![0xFFu8; MLKEM1024_EK_LEN]] {
+        let mut pair_init = PairingSession::new_initiator(&alice_sk, &alice_pk, &bob_pk, &qr_psk).unwrap();
+        let mut pair_resp = PairingSession::new_responder(&bob_sk, &bob_pk, &qr_psk).unwrap();
+        let n1 = pair_init.write_handshake(&mut buf).unwrap();
+        pair_resp.read_handshake(&buf[..n1]).unwrap();
+        let n2 = pair_resp.write_handshake(&mut buf).unwrap();
+        pair_init.read_handshake(&buf[..n2]).unwrap();
+        let n3 = pair_init.write_handshake(&mut buf).unwrap();
+        pair_resp.read_handshake(&buf[..n3]).unwrap();
+        let nn1 = pair_init.encrypt_frame(MsgType::PairNonce, 0, &[], &mut buf).unwrap();
+        let _ = pair_resp.decrypt_frame(&buf[..nn1]).unwrap();
+        let nn2 = pair_resp.encrypt_frame(MsgType::PairNonce, 0, &[], &mut buf).unwrap();
+        let _ = pair_init.decrypt_frame(&buf[..nn2]).unwrap();
+
+        let bad_frame = pair_init.encrypt_raw_frame_for_test(MsgType::PairPqEk, &bad_ek_payload).unwrap();
+        let err = pair_resp.process_pq_ek_and_build_ct_frame(&bad_frame).unwrap_err();
+        if bad_ek_payload.len() == MLKEM1024_EK_LEN {
+            assert_eq!(err, SyncError::CryptoFailure);
+        } else {
+            assert_eq!(err, SyncError::WireFormat);
+        }
+    }
+}
+
+#[allow(clippy::similar_names)]
+#[test]
+fn pq_mlkem1024_sync_invalid_ek_pre_pq_ciphertext_rejection_and_bidirectional_rekey() {
+    let (alice_sk, alice_pk) = generate_identity_keypair().unwrap();
+    let (bob_sk, bob_pk) = generate_identity_keypair().unwrap();
+    let psk = Psk32::from_bytes(*generate_random_32().unwrap().as_bytes()).unwrap();
+    let mut buf = [0u8; 4096];
+
+    // 1. SyncSession rejects truncated EK and invalid FIPS 203 EK encoding.
+    for bad_payload in [vec![0x11u8; 500], {
+        let mut bad = vec![0xFFu8; PQ_KEM_MSG_LEN];
+        bad[MLKEM1024_EK_LEN..].fill(0x55);
+        bad
+    }] {
+        let mut sync_init = SyncSession::new_initiator(&alice_sk, &alice_pk, &bob_pk, &psk).unwrap();
+        let mut sync_resp = SyncSession::new_responder(&bob_sk, &bob_pk).unwrap();
+        let m1 = sync_init.initiator_write_msg1(&mut buf).unwrap();
+        let _ = sync_resp.responder_read_msg1_extract_peer_pk(&buf[..m1]).unwrap();
+        let m2 = sync_resp.responder_accept_with_psk(&psk, &mut buf).unwrap();
+        sync_init.initiator_read_msg2(&buf[..m2]).unwrap();
+        let bad_f = sync_init.encrypt_raw_pre_pq_frame_for_test(MsgType::PqKemEk, &bad_payload).unwrap();
+        let err = sync_resp.process_pq_kem_ek_and_build_ct_frame(&bad_f).unwrap_err();
+        if bad_payload.len() == PQ_KEM_MSG_LEN {
+            assert_eq!(err, SyncError::CryptoFailure);
+        } else {
+            assert_eq!(err, SyncError::WireFormat);
+        }
+    }
+
+    // 2. Pre-PQ ciphertext rejected after rekey_manually; bidirectional post-PQ traffic works!
+    let mut sync_init = SyncSession::new_initiator(&alice_sk, &alice_pk, &bob_pk, &psk).unwrap();
+    let mut sync_resp = SyncSession::new_responder(&bob_sk, &bob_pk).unwrap();
+    let m1 = sync_init.initiator_write_msg1(&mut buf).unwrap();
+    let _ = sync_resp.responder_read_msg1_extract_peer_pk(&buf[..m1]).unwrap();
+    let m2 = sync_resp.responder_accept_with_psk(&psk, &mut buf).unwrap();
+    sync_init.initiator_read_msg2(&buf[..m2]).unwrap();
+
+    let pre_pq_ek = sync_init.build_pq_kem_ek_frame().unwrap();
+    let pre_pq_ct = sync_resp.process_pq_kem_ek_and_build_ct_frame(&pre_pq_ek).unwrap();
+    sync_init.process_pq_kem_ct_frame(&pre_pq_ct).unwrap();
+
+    assert_eq!(sync_resp.decrypt_ssy1_frame(&pre_pq_ek).unwrap_err(), SyncError::CryptoFailure);
+    assert_eq!(sync_init.decrypt_ssy1_frame(&pre_pq_ct).unwrap_err(), SyncError::CryptoFailure);
+
+    let nh = sync_init.encrypt_ssy1_frame(MsgType::Hello, 0, b"i2r-pq", &mut buf).unwrap();
+    let (_, b1) = sync_resp.decrypt_ssy1_frame(&buf[..nh]).unwrap();
+    assert_eq!(b1, b"i2r-pq");
+    let nr = sync_resp.encrypt_ssy1_frame(MsgType::SyncOffer, 0, b"r2i-pq", &mut buf).unwrap();
+    let (_, b2) = sync_init.decrypt_ssy1_frame(&buf[..nr]).unwrap();
+    assert_eq!(b2, b"r2i-pq");
+}
+
+#[test]
+fn smr2_hlc_monotonicity_merge_lca_symmetry_and_ffi() {
+    let peer_alice = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let peer_bob = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    assert!(hlc_is_valid(""));
+    assert!(!hlc_is_valid("bad-hlc"));
+
+    let h1 = hlc_tick("", 1_700_000_000_000, peer_alice).unwrap();
+    assert_eq!(h1.len(), 54);
+    assert!(hlc_is_valid(&h1));
+    let h2 = hlc_tick(&h1, 1_700_000_000_000, peer_alice).unwrap();
+    let h3 = hlc_tick(&h2, 1_699_999_999_000, peer_alice).unwrap();
+    assert!(h2 > h1);
+    assert!(h3 > h2);
+    let h4 = hlc_tick(&h3, 1_700_000_000_005, peer_bob).unwrap();
+    assert!(h4 > h3);
+    assert!(h4.contains("-0000-"));
+
+    assert_eq!(hlc_merge(&h1, &h4), h4.as_str());
+    assert_eq!(hlc_merge(&h4, &h1), h4.as_str());
+    assert_eq!(hlc_merge(&h4, &h4), h4.as_str());
+    assert_eq!(hlc_merge("", &h1), h1.as_str());
+
+    let sha1 = compute_state_id("s1\n");
+    let sha2 = compute_state_id("s2\n");
+    let sha3 = compute_state_id("s3\n");
+    let sha4 = compute_state_id("s4\n");
+    let anc_alice = vec![sha4.clone(), sha2.clone(), sha1.clone()];
+    let anc_bob = vec![sha3.clone(), sha1.clone(), sha2.clone()];
+    let expected_lca = sha1.clone().min(sha2.clone());
+    assert_eq!(select_symmetric_lca(&anc_alice, &anc_bob), Some(expected_lca.clone()));
+    assert_eq!(select_symmetric_lca(&anc_bob, &anc_alice), Some(expected_lca.clone()));
+
+    let json_alice = format!("[\"{sha4}\",\"{sha2}\",\"{sha1}\"]");
+    let json_bob = format!("[\"{sha3}\",\"{sha1}\",\"{sha2}\"]");
+    let json_disjoint = format!("[\"{sha3}\"]");
+    assert_eq!(select_symmetric_lca_json(&json_alice, &json_bob).unwrap(), Some(expected_lca.clone()));
+    assert_eq!(select_symmetric_lca_json(&json_bob, &json_alice).unwrap(), Some(expected_lca.clone()));
+    assert_eq!(select_symmetric_lca_json(&json_alice, &json_disjoint).unwrap(), None);
+
+    let c_peer = CString::new(peer_alice).unwrap();
+    let c_json_alice = CString::new(json_alice).unwrap();
+    let c_json_bob = CString::new(json_bob).unwrap();
+    let c_json_disjoint = CString::new(json_disjoint).unwrap();
+    let mut hlc_buf = [0i8; 55];
+    let mut sha_buf = [0i8; 65];
+    // SAFETY: Stack buffers sized per C ABI contract.
+    unsafe {
+        assert_eq!(ffi::scratchsync_hlc_tick(ptr::null(), 1_700_000_000_000, c_peer.as_ptr(), hlc_buf.as_mut_ptr(), 54), SyncError::BufferTooSmall.code());
+        assert_eq!(ffi::scratchsync_hlc_tick(ptr::null(), 1_700_000_000_000, c_peer.as_ptr(), hlc_buf.as_mut_ptr(), hlc_buf.len()), 0);
+        assert_eq!(CStr::from_ptr(hlc_buf.as_ptr()).to_str().unwrap(), h1);
+
+        assert_eq!(ffi::scratchsync_select_lca_json(c_json_alice.as_ptr(), c_json_bob.as_ptr(), sha_buf.as_mut_ptr(), sha_buf.len()), 0);
+        assert_eq!(CStr::from_ptr(sha_buf.as_ptr()).to_str().unwrap(), expected_lca);
+
+        assert_eq!(ffi::scratchsync_select_lca_json(c_json_alice.as_ptr(), c_json_disjoint.as_ptr(), sha_buf.as_mut_ptr(), sha_buf.len()), 0);
+        assert_eq!(CStr::from_ptr(sha_buf.as_ptr()).to_str().unwrap(), "");
+    }
+}
+
+#[test]
+fn smr2_eof_missing_newline_bof_fences_and_first_pair() {
+    let peer_alice = "11111111111111111111111111111111";
+    let peer_bob = "22222222222222222222222222222222";
+    let hlc_alice = hlc_tick("", 1_700_000_001_000, peer_alice).unwrap();
+    let hlc_bob = hlc_tick("", 1_700_000_002_000, peer_bob).unwrap();
+    let mut vv_alice = VersionVector::new();
+    vv_alice.increment(peer_alice).unwrap();
+    let mut vv_bob = VersionVector::new();
+    vv_bob.increment(peer_bob).unwrap();
+
+    // 1. EOF missing-newline concurrent appends merge cleanly!
+    let base_no_nl = "line1\nline2";
+    let side_alice = "line1\nline2\nfrom_a\n";
+    let side_bob = "line1\nline2\nfrom_b\n";
+    let merge_ab = merge_buffers_v2(peer_alice, side_alice, &vv_alice, &hlc_alice, peer_bob, side_bob, &vv_bob, &hlc_bob, Some(base_no_nl)).unwrap();
+    let merge_ba = merge_buffers_v2(peer_bob, side_bob, &vv_bob, &hlc_bob, peer_alice, side_alice, &vv_alice, &hlc_alice, Some(base_no_nl)).unwrap();
+    match (merge_ab, merge_ba) {
+        (MergeOutcome::Clean { merged_text: ta, .. }, MergeOutcome::Clean { merged_text: tb, .. }) => {
+            assert_eq!(ta, tb);
+            assert!(ta.starts_with("line1\nline2\n"));
+            assert!(ta.contains("from_a\n") && ta.contains("from_b\n"));
+        }
+        other => panic!("expected clean EOF missing-newline merge, got {other:?}"),
+    }
+
+    // 2. BOF & EOF concurrent inserts merge cleanly!
+    let base_mid = "middle\n";
+    let bof_alice = "header_a\nmiddle\ntail_a\n";
+    let bof_bob = "header_b\nmiddle\ntail_b\n";
+    let merge_bof = merge_buffers_v2(peer_alice, bof_alice, &vv_alice, &hlc_alice, peer_bob, bof_bob, &vv_bob, &hlc_bob, Some(base_mid)).unwrap();
+    let merge_bof_rev = merge_buffers_v2(peer_bob, bof_bob, &vv_bob, &hlc_bob, peer_alice, bof_alice, &vv_alice, &hlc_alice, Some(base_mid)).unwrap();
+    match (merge_bof, merge_bof_rev) {
+        (MergeOutcome::Clean { merged_text: ta, .. }, MergeOutcome::Clean { merged_text: tb, .. }) => {
+            assert_eq!(ta, tb);
+            assert!(ta.contains("header_a\n") && ta.contains("header_b\n"));
+            assert!(ta.contains("middle\n"));
+            assert!(ta.contains("tail_a\n") && ta.contains("tail_b\n"));
+        }
+        other => panic!("expected clean BOF/EOF merge, got {other:?}"),
+    }
+
+    // 3. Fenced Markdown & Org blocks containing internal blank lines stay atomic!
+    let md_fence = "```rust\nfn one() {}\n\nfn two() {}\n```\n";
+    let org_fence = "#+BEGIN_SRC c\nint a = 1;\n\nint b = 2;\n#+END_SRC\n";
+    let merged_fences = merge_same_gap_blocks(md_fence, org_fence);
+    assert_eq!(merged_fences, merge_same_gap_blocks(org_fence, md_fence));
+    assert!(merged_fences.contains("fn one() {}\n\nfn two() {}"));
+    assert!(merged_fences.contains("int a = 1;\n\nint b = 2;"));
+
+    // 4. First-pair blank vs non-blank fast-forwards cleanly without conflict.
+    let blank_ff = merge_buffers_v2(peer_alice, "   \n\n", &vv_alice, &hlc_alice, peer_bob, "Real content\n", &vv_bob, &hlc_bob, None).unwrap();
+    assert!(matches!(
+        blank_ff,
+        MergeOutcome::Clean { ref merged_text, changed: true, .. } if merged_text == "Real content\n"
+    ));
+}
+
+#[test]
+fn smr2_partial_hunk_collision_and_ffi_merge_v2() {
+    let peer_alice = "11111111111111111111111111111111";
+    let peer_bob = "22222222222222222222222222222222";
+    let hlc_alice = hlc_tick("", 1_700_000_001_000, peer_alice).unwrap();
+    let hlc_bob = hlc_tick("", 1_700_000_002_000, peer_bob).unwrap();
+    let mut vv_alice = VersionVector::new();
+    vv_alice.increment(peer_alice).unwrap();
+    let mut vv_bob = VersionVector::new();
+    vv_bob.increment(peer_bob).unwrap();
+
+    let base_col = "shared\nkeep_mid\nfooter\n";
+    let edit_alice = "A_collide\nkeep_mid\nA_footer\n";
+    let edit_bob = "B_collide\nkeep_mid\nfooter\n";
+    let col_ab = merge_buffers_v2(peer_alice, edit_alice, &vv_alice, &hlc_alice, peer_bob, edit_bob, &vv_bob, &hlc_bob, Some(base_col)).unwrap();
+    let col_ba = merge_buffers_v2(peer_bob, edit_bob, &vv_bob, &hlc_bob, peer_alice, edit_alice, &vv_alice, &hlc_alice, Some(base_col)).unwrap();
+    assert_eq!(col_ab, col_ba);
+    match col_ab {
+        MergeOutcome::Conflict {
+            winner_text,
+            archived_loser_text,
+            loser_hash16,
+            ..
+        } => {
+            assert_eq!(winner_text, "B_collide\nkeep_mid\nA_footer\n");
+            assert_eq!(archived_loser_text, edit_alice);
+            assert_eq!(loser_hash16, compute_state_id(edit_alice)[..16]);
+        }
+        MergeOutcome::Clean { .. } => panic!("expected Conflict with partial hunk preservation"),
+    }
+
+    let c_alice_id = CString::new(peer_alice).unwrap();
+    let c_bob_id = CString::new(peer_bob).unwrap();
+    let c_alice_txt = CString::new(edit_alice).unwrap();
+    let c_bob_txt = CString::new(edit_bob).unwrap();
+    let c_alice_vv = CString::new(vv_alice.to_json()).unwrap();
+    let c_bob_vv = CString::new(vv_bob.to_json()).unwrap();
+    let c_alice_hlc = CString::new(hlc_alice).unwrap();
+    let c_bob_hlc = CString::new(hlc_bob).unwrap();
+    let c_base = CString::new(base_col).unwrap();
+    let mut small = [0u8; 8];
+    let mut req_len = 0usize;
+    let mut out_buf = vec![0u8; 4096];
+    let mut out_len = 0usize;
+    // SAFETY: All CStrings and buffers valid.
+    unsafe {
+        assert_eq!(
+            ffi::scratchsync_merge_text_v2(
+                c_alice_id.as_ptr(), c_alice_txt.as_ptr(), c_alice_vv.as_ptr(), c_alice_hlc.as_ptr(),
+                c_bob_id.as_ptr(), c_bob_txt.as_ptr(), c_bob_vv.as_ptr(), c_bob_hlc.as_ptr(),
+                c_base.as_ptr(), small.as_mut_ptr(), small.len(), &raw mut req_len,
+            ),
+            SyncError::BufferTooSmall.code()
+        );
+        assert!(req_len > small.len());
+        assert_eq!(
+            ffi::scratchsync_merge_text_v2(
+                c_alice_id.as_ptr(), c_alice_txt.as_ptr(), c_alice_vv.as_ptr(), c_alice_hlc.as_ptr(),
+                c_bob_id.as_ptr(), c_bob_txt.as_ptr(), c_bob_vv.as_ptr(), c_bob_hlc.as_ptr(),
+                c_base.as_ptr(), out_buf.as_mut_ptr(), out_buf.len(), &raw mut out_len,
+            ),
+            0
+        );
+        assert_eq!(out_len, req_len);
+    }
+    let decoded = decode_merge_outcome(&out_buf[..out_len]).unwrap();
+    assert!(matches!(
+        decoded,
+        MergeOutcome::Conflict { ref winner_text, .. } if winner_text == "B_collide\nkeep_mid\nA_footer\n"
+    ));
+}
+
+#[test]
+fn smr2_all_6_permutations_3peer_gossip_convergence() {
+    let ids = [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "cccccccccccccccccccccccccccccccc",
+    ];
+    let base = "header\n";
+    let init_texts = [
+        "header\npara-alpha\n".to_owned(),
+        "header\npara-beta\n".to_owned(),
+        "header\npara-gamma\n".to_owned(),
+    ];
+    let init_hlcs = [
+        hlc_tick("", 1_000, ids[0]).unwrap(),
+        hlc_tick("", 2_000, ids[1]).unwrap(),
+        hlc_tick("", 3_000, ids[2]).unwrap(),
+    ];
+    let perms: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut converged_results = Vec::new();
+    for perm in perms {
+        let mut texts = init_texts.clone();
+        let mut hlcs = init_hlcs.clone();
+        let mut vvs = [VersionVector::new(), VersionVector::new(), VersionVector::new()];
+        for i in 0..3 {
+            vvs[i].increment(ids[i]).unwrap();
+        }
+        for (x, y) in [(perm[0], perm[1]), (perm[1], perm[2]), (perm[2], perm[0])] {
+            let ox = merge_buffers_v2(ids[x], &texts[x], &vvs[x], &hlcs[x], ids[y], &texts[y], &vvs[y], &hlcs[y], Some(base)).unwrap();
+            let oy = merge_buffers_v2(ids[y], &texts[y], &vvs[y], &hlcs[y], ids[x], &texts[x], &vvs[x], &hlcs[x], Some(base)).unwrap();
+            match (ox, oy) {
+                (
+                    MergeOutcome::Clean { merged_text: tx, merged_vv: vx, .. },
+                    MergeOutcome::Clean { merged_text: ty, merged_vv: vy, .. },
+                ) => {
+                    assert_eq!(tx, ty);
+                    assert_eq!(vx, vy);
+                    let mh = hlc_merge(&hlcs[x], &hlcs[y]).to_owned();
+                    texts[x] = tx;
+                    texts[y] = ty;
+                    vvs[x] = vx;
+                    vvs[y] = vy;
+                    hlcs[x] = mh.clone();
+                    hlcs[y] = mh;
+                }
+                other => panic!("expected Clean convergence, got {other:?}"),
+            }
+        }
+        assert_eq!(texts[0], texts[1]);
+        assert_eq!(texts[1], texts[2]);
+        converged_results.push(texts[0].clone());
+    }
+    for res in &converged_results {
+        assert_eq!(res, &converged_results[0], "all 6 permutations must converge identically");
+    }
+}
+
+#[allow(clippy::similar_names)]
+#[test]
+fn smr2_4peer_diamond_and_3peer_mixed_collision_convergence() {
+    let ids = [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "cccccccccccccccccccccccccccccccc",
+        "dddddddddddddddddddddddddddddddd",
+    ];
+    let base = "header\n";
+
+    let mut vv_alice = VersionVector::new();
+    vv_alice.increment(ids[0]).unwrap();
+    let mut vv_bob = VersionVector::new();
+    vv_bob.increment(ids[1]).unwrap();
+    let mut vv_carol = VersionVector::new();
+    vv_carol.increment(ids[2]).unwrap();
+    let mut vv_dave = VersionVector::new();
+    vv_dave.increment(ids[3]).unwrap();
+
+    let hlc_alice = hlc_tick("", 10_000, ids[0]).unwrap();
+    let hlc_bob = hlc_tick("", 10_001, ids[1]).unwrap();
+    let hlc_carol = hlc_tick("", 10_002, ids[2]).unwrap();
+    let hlc_dave = hlc_tick("", 10_003, ids[3]).unwrap();
+
+    let MergeOutcome::Clean { merged_text: state_ac, merged_vv: vv_ac, .. } = merge_buffers_v2(
+        ids[0], "header\nblock-A\n", &vv_alice, &hlc_alice,
+        ids[2], "header\nblock-C\n", &vv_carol, &hlc_carol,
+        Some(base),
+    )
+    .unwrap() else {
+        panic!("expected clean S_AC");
+    };
+    let hlc_ac = hlc_merge(&hlc_alice, &hlc_carol).to_owned();
+
+    let MergeOutcome::Clean { merged_text: state_bc, merged_vv: vv_bc, .. } = merge_buffers_v2(
+        ids[1], "header\nblock-B\n", &vv_bob, &hlc_bob,
+        ids[2], "header\nblock-C\n", &vv_carol, &hlc_carol,
+        Some(base),
+    )
+    .unwrap() else {
+        panic!("expected clean S_BC");
+    };
+    let hlc_bc = hlc_merge(&hlc_bob, &hlc_carol).to_owned();
+
+    let MergeOutcome::Clean { merged_text: state_abc, merged_vv: vv_abc, .. } =
+        merge_buffers_v2(ids[0], &state_ac, &vv_ac, &hlc_ac, ids[1], &state_bc, &vv_bc, &hlc_bc, Some(base)).unwrap()
+    else {
+        panic!("expected clean diamond S_ABC");
+    };
+    assert_eq!(state_abc.matches("block-A").count(), 1);
+    assert_eq!(state_abc.matches("block-B").count(), 1);
+    assert_eq!(state_abc.matches("block-C").count(), 1);
+
+    let hlc_abc = hlc_merge(&hlc_ac, &hlc_bc).to_owned();
+    let MergeOutcome::Clean { merged_text: state_abcd, .. } = merge_buffers_v2(
+        ids[0], &state_abc, &vv_abc, &hlc_abc,
+        ids[3], "header\nblock-D\n", &vv_dave, &hlc_dave,
+        Some(base),
+    )
+    .unwrap() else {
+        panic!("expected clean S_ABCD");
+    };
+    for blk in ["block-A", "block-B", "block-C", "block-D"] {
+        assert_eq!(state_abcd.matches(blk).count(), 1, "block {blk} duplicated or missing");
+    }
+
+    // 3-peer mixed-collision equal-VV safety net convergence (zero sync loops!).
+    let base3 = "L0\nL1\nL2\n";
+    let mut texts = [
+        "A0\nL1\nA2\n".to_owned(),
+        "B0\nL1\nL2\n".to_owned(),
+        "C0\nC1\nL2\n".to_owned(),
+    ];
+    let mut vvs = [VersionVector::new(), VersionVector::new(), VersionVector::new()];
+    let mut hlcs = [
+        hlc_tick("", 100, ids[0]).unwrap(),
+        hlc_tick("", 200, ids[1]).unwrap(),
+        hlc_tick("", 300, ids[2]).unwrap(),
+    ];
+    for i in 0..3 {
+        vvs[i].increment(ids[i]).unwrap();
+    }
+    for &(x, y) in &[(0usize, 1usize), (1, 2), (0, 2), (0, 1), (1, 2)] {
+        let ox = merge_buffers_v2(ids[x], &texts[x], &vvs[x], &hlcs[x], ids[y], &texts[y], &vvs[y], &hlcs[y], Some(base3)).unwrap();
+        let oy = merge_buffers_v2(ids[y], &texts[y], &vvs[y], &hlcs[y], ids[x], &texts[x], &vvs[x], &hlcs[x], Some(base3)).unwrap();
+        let (tx, vx) = match ox {
+            MergeOutcome::Clean { merged_text, merged_vv, .. } => (merged_text, merged_vv),
+            MergeOutcome::Conflict { winner_text, merged_vv, .. } => (winner_text, merged_vv),
+        };
+        let (ty, vy) = match oy {
+            MergeOutcome::Clean { merged_text, merged_vv, .. } => (merged_text, merged_vv),
+            MergeOutcome::Conflict { winner_text, merged_vv, .. } => (winner_text, merged_vv),
+        };
+        assert_eq!(tx, ty);
+        assert_eq!(vx, vy);
+        let mh = hlc_merge(&hlcs[x], &hlcs[y]).to_owned();
+        texts[x] = tx;
+        texts[y] = ty;
+        vvs[x] = vx;
+        vvs[y] = vy;
+        hlcs[x] = mh.clone();
+        hlcs[y] = mh;
+    }
+    assert_eq!(texts[0], texts[1]);
+    assert_eq!(texts[1], texts[2]);
+    assert_eq!(vvs[0], vvs[1]);
+    assert_eq!(vvs[1], vvs[2]);
+    let noop = merge_buffers_v2(ids[0], &texts[0], &vvs[0], &hlcs[0], ids[2], &texts[2], &vvs[2], &hlcs[2], Some(base3)).unwrap();
+    assert!(matches!(noop, MergeOutcome::Clean { changed: false, .. }));
+}
+
+#[test]
+fn smr2_merge_same_gap_blocks_unclosed_fences_idempotent() {
+    let md_unclosed = "```\ncode\n\n";
+    assert_eq!(merge_same_gap_blocks(md_unclosed, md_unclosed), md_unclosed);
+
+    let tilde_unclosed = "~~~\nline one\n\n";
+    assert_eq!(
+        merge_same_gap_blocks(tilde_unclosed, tilde_unclosed),
+        tilde_unclosed
+    );
+
+    let org_unclosed = "#+begin_src rust\nfn main() {}\n\n";
+    assert_eq!(
+        merge_same_gap_blocks(org_unclosed, org_unclosed),
+        org_unclosed
+    );
+
+    // Closed fence followed by an actual outside trailing blank line still preserves the blank line cleanly.
+    let md_closed_trailing = "```\ncode\n```\n\n";
+    assert_eq!(
+        merge_same_gap_blocks(md_closed_trailing, md_closed_trailing),
+        md_closed_trailing
+    );
 }

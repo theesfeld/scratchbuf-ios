@@ -10,5 +10,6 @@ pub mod error;
 pub mod merge;
 pub mod noise;
 pub mod pairing;
+pub mod spake2;
 pub mod wire;
 pub mod wordlist;

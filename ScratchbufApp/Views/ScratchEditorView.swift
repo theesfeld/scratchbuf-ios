@@ -1194,11 +1194,83 @@ public struct ScratchEditorView: UIViewRepresentable {
             return true
         }
 
+        /// Reconciles a deferred local IME/dictation edit delta against a concurrently updated `store.bufferText`
+        /// (e.g., Peer Sync or iCloud pull that arrived while `markedTextRange != nil`) without clobbering either edit.
+        internal static func mergeDeferredUserDelta(
+            rawRange userRange: NSRange,
+            replacement userReplacement: String,
+            into currentStoreText: String,
+            fromBase baseRawText: String
+        ) -> (mergedText: String, targetCaret: Int) {
+            let currentNS = currentStoreText as NSString
+            let userEnd = userRange.location + userRange.length
+            let userReplLen = (userReplacement as NSString).length
+
+            let targetLoc: Int
+            let targetLen: Int
+            if let extDiff = EditorTextTransforms.minimalUTF16Diff(from: baseRawText, to: currentStoreText) {
+                let extLoc = extDiff.range.location
+                let extLen = extDiff.range.length
+                let extEnd = extLoc + extLen
+                let extReplLen = (extDiff.replacement as NSString).length
+
+                if extEnd <= userRange.location {
+                    // External edit strictly preceded user edit; shift user range by external length delta.
+                    targetLoc = max(0, min(currentNS.length, userRange.location + (extReplLen - extLen)))
+                    targetLen = min(userRange.length, max(0, currentNS.length - targetLoc))
+                } else if extLoc >= userEnd {
+                    // External edit strictly followed user edit; user coordinates remain valid.
+                    targetLoc = max(0, min(currentNS.length, userRange.location))
+                    targetLen = min(userRange.length, max(0, currentNS.length - targetLoc))
+                } else {
+                    // Overlapping edits: preserve external edit and insert user's committed text right after it.
+                    targetLoc = max(0, min(currentNS.length, extLoc + extReplLen))
+                    targetLen = 0
+                }
+            } else {
+                targetLoc = max(0, min(currentNS.length, userRange.location))
+                targetLen = min(userRange.length, max(0, currentNS.length - targetLoc))
+            }
+
+            let clampedRange = NSRange(location: targetLoc, length: targetLen)
+            let mergedText = currentNS.replacingCharacters(in: clampedRange, with: userReplacement)
+            return (mergedText, targetLoc + userReplLen)
+        }
+
         public func textViewDidChange(_ textView: UITextView) {
             guard !isApplyingProgrammaticUpdate, !isWritingToolsActive, let scratchTV = textView as? ScratchUITextView else { return }
             scratchTV.updatePlaceholder(isEmpty: scratchTV.textStorage.length == 0)
             guard scratchTV.markedTextRange == nil else { return }
             let newVisibleText = scratchTV.text ?? ""
+
+            // Guard against stale text clobbering a Peer Sync / iCloud update that arrived while
+            // `markedTextRange != nil` (CJK IME or Voice Dictation) deferred `applyAll`.
+            if lastAppliedRevision != store.bufferRevision {
+                let baseVisible = projection.isIdentity ? lastSyncedRawText : projection.visibleText
+                if let visDiff = EditorTextTransforms.minimalUTF16Diff(from: baseVisible, to: newVisibleText) {
+                    let rawRange = projection.isIdentity ? visDiff.range : projection.visibleToRawRange(visDiff.range)
+                    let merged = Self.mergeDeferredUserDelta(
+                        rawRange: rawRange,
+                        replacement: visDiff.replacement,
+                        into: store.bufferText,
+                        fromBase: lastSyncedRawText
+                    )
+                    if store.updateBufferText(merged.mergedText, preferences: preferences) {
+                        lastSyncedRawText = merged.mergedText
+                        store.requestedCursorLocation = merged.targetCaret
+                        store.shouldScrollToRequestedCursor = false
+                        applyAll(to: scratchTV, palette: palette, forceTextSync: true, allowExternalUndoRegistration: false)
+                        maybeInsertDailyDateDividerOnFirstEdit(in: scratchTV)
+                    } else {
+                        applyAll(to: scratchTV, palette: palette, forceTextSync: true, allowExternalUndoRegistration: false)
+                    }
+                } else {
+                    // IME composition cancelled with no local edit — apply the deferred external text cleanly.
+                    applyAll(to: scratchTV, palette: palette, forceTextSync: true, allowExternalUndoRegistration: false)
+                }
+                return
+            }
+
             var didCommitEdit = false
             if projection.isIdentity {
                 if tryInsertDailyDateDividerBeforeEOFEdit(newVisibleText: newVisibleText, in: scratchTV) {

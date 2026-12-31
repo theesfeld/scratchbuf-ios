@@ -2,6 +2,7 @@
 // Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> — scratchbuf for iOS & iPadOS
 
 import Foundation
+import os
 import ScratchbufSync
 
 // MARK: - Protocol Constants & Enums
@@ -9,7 +10,21 @@ import ScratchbufSync
 public enum ScratchSyncConstants: Sendable {
     public static let keyLength = Int(SCRATCHSYNC_KEY_LEN)
     public static let peerIDHexBufferLength = Int(SCRATCHSYNC_PEER_ID_HEX_BUF_LEN)
+    public static let pinLength = Int(SCRATCHSYNC_PIN_LEN)
+    public static let pinBufferLength = Int(SCRATCHSYNC_PIN_BUF_LEN)
+    public static let pakeMsgLength = Int(SCRATCHSYNC_PAKE_MSG_LEN)
+    public static let pakeFrameTag: UInt8 = UInt8(SCRATCHSYNC_PAKE_FRAME_TAG)
+    public static let pakePrologueLength = Int(SCRATCHSYNC_PAKE_PROLOGUE_LEN)
+    public static let hlcMaxLength = Int(SCRATCHSYNC_HLC_MAX_LEN)
+    public static let hlcBufferLength = Int(SCRATCHSYNC_HLC_BUF_LEN)
+    public static let xxpsk3Msg1Length = Int(SCRATCHSYNC_XXPSK3_MSG1_LEN)
+    public static let ikpsk2Msg1Length = Int(SCRATCHSYNC_IKPSK2_MSG1_LEN)
+    public static let mlkem1024EKLength = Int(SCRATCHSYNC_MLKEM1024_EK_LEN)
+    public static let mlkem1024CTLength = Int(SCRATCHSYNC_MLKEM1024_CT_LEN)
+    public static let pqKemMsgLength = Int(SCRATCHSYNC_PQ_KEM_MSG_LEN)
     public static let ssy1HeaderLength = Int(SCRATCHSYNC_SSY1_HEADER_LEN)
+    public static let pairPQFrameLength = Int(SCRATCHSYNC_SSY1_HEADER_LEN) + Int(SCRATCHSYNC_MLKEM1024_EK_LEN) + 16
+    public static let syncPQFrameLength = Int(SCRATCHSYNC_SSY1_HEADER_LEN) + Int(SCRATCHSYNC_PQ_KEM_MSG_LEN) + 16
     public static let maxHandshakeBytes = Int(SCRATCHSYNC_MAX_HANDSHAKE_BYTES)
     public static let minTransportBytes = Int(SCRATCHSYNC_MIN_TRANSPORT_BYTES)
     public static let maxTransportBytes = Int(SCRATCHSYNC_MAX_TRANSPORT_BYTES)
@@ -32,9 +47,13 @@ public enum ScratchSyncConstants: Sendable {
     public static let blePSMCharacteristicUUID = "73637261-7463-6862-7566-73796e630002"
 }
 
+public typealias ScratchSyncMsgType = SyncMsgType
+
 public enum SyncMsgType: UInt8, Sendable, Equatable {
     case pairNonce = 0x01
     case pairConfirm = 0x02
+    case pairPqEk = 0x05
+    case pairPqCt = 0x06
     case hello = 0x10
     case syncOffer = 0x11
     case syncRequest = 0x12
@@ -43,6 +62,8 @@ public enum SyncMsgType: UInt8, Sendable, Equatable {
     case attachChunk = 0x15
     case attachDone = 0x16
     case syncAck = 0x17
+    case pqKemEk = 0x18
+    case pqKemCt = 0x19
     case rekey = 0x20
     case bye = 0x21
 }
@@ -305,6 +326,8 @@ public struct DecryptedSyncFrame: Sendable, Equatable {
     }
 }
 
+public typealias ScratchMergeResult = MergeOutcome
+
 public enum MergeOutcome: Sendable, Equatable {
     case clean(winnerText: String, mergedVVJSON: String, changed: Bool)
     case conflict(
@@ -369,6 +392,149 @@ private struct ParsedPairingMetaJSON: Decodable, Sendable {
     }
 }
 
+// MARK: - ScratchPakeSession (RFC 9382 SPAKE2 over `edwards25519`)
+
+private struct PakeHandleBox: @unchecked Sendable {
+    var handle: OpaquePointer?
+}
+
+public final class ScratchPakeSession: Sendable {
+    private let state: OSAllocatedUnfairLock<PakeHandleBox>
+    public let localMessage: Data
+
+    public init(initiatorPIN: String) throws {
+        var msgBuf = [UInt8](repeating: 0, count: ScratchSyncConstants.pakeMsgLength)
+        let created: OpaquePointer? = initiatorPIN.withCString { pinCStr in
+            msgBuf.withUnsafeMutableBufferPointer { dst in
+                scratchpake_new_initiator(pinCStr, dst.baseAddress, dst.count)
+            }
+        }
+        guard let created else {
+            throw ScratchSyncError.invalidArgument
+        }
+        self.state = OSAllocatedUnfairLock(initialState: PakeHandleBox(handle: created))
+        self.localMessage = Data(msgBuf)
+    }
+
+    public init(responderPIN: String, peerMsg33: Data) throws {
+        guard peerMsg33.count == ScratchSyncConstants.pakeMsgLength else {
+            throw ScratchSyncError.wireFormat
+        }
+        var msgBuf = [UInt8](repeating: 0, count: ScratchSyncConstants.pakeMsgLength)
+        let created: OpaquePointer? = responderPIN.withCString { pinCStr in
+            peerMsg33.withUnsafeBytes { peerRaw in
+                msgBuf.withUnsafeMutableBufferPointer { dst in
+                    scratchpake_new_responder(
+                        pinCStr,
+                        peerRaw.bindMemory(to: UInt8.self).baseAddress,
+                        peerMsg33.count,
+                        dst.baseAddress,
+                        dst.count
+                    )
+                }
+            }
+        }
+        guard let created else {
+            throw ScratchSyncError.cryptoFailure
+        }
+        self.state = OSAllocatedUnfairLock(initialState: PakeHandleBox(handle: created))
+        self.localMessage = Data(msgBuf)
+    }
+
+    public static func startInitiator(pin: String) throws -> (session: ScratchPakeSession, msg33: Data) {
+        let session = try ScratchPakeSession(initiatorPIN: pin)
+        return (session, session.localMessage)
+    }
+
+    public static func startResponder(
+        pin: String,
+        peerMsg33: Data
+    ) throws -> (session: ScratchPakeSession, msg33: Data) {
+        let session = try ScratchPakeSession(responderPIN: pin, peerMsg33: peerMsg33)
+        return (session, session.localMessage)
+    }
+
+    deinit {
+        close()
+    }
+
+    public func close() {
+        let ptr = state.withLock { box -> OpaquePointer? in
+            let current = box.handle
+            box.handle = nil
+            return current
+        }
+        if let ptr {
+            scratchpake_free(ptr)
+        }
+    }
+
+    public func finishInitiator(peerMsg33: Data) throws -> (pakePSK: Data, prologue: Data) {
+        guard peerMsg33.count == ScratchSyncConstants.pakeMsgLength else {
+            throw ScratchSyncError.wireFormat
+        }
+        var pskBuf = [UInt8](repeating: 0, count: ScratchSyncConstants.keyLength)
+        var prologueBuf = [UInt8](repeating: 0, count: ScratchSyncConstants.pakePrologueLength)
+        defer {
+            for idx in pskBuf.indices {
+                pskBuf[idx] = 0
+            }
+        }
+        let status: Int32 = state.withLock { box in
+            guard let handle = box.handle else {
+                return Int32(SCRATCHSYNC_ERR_INVALID_STATE)
+            }
+            return peerMsg33.withUnsafeBytes { peerRaw in
+                pskBuf.withUnsafeMutableBufferPointer { pskDst in
+                    prologueBuf.withUnsafeMutableBufferPointer { prolDst in
+                        scratchpake_finish_initiator(
+                            handle,
+                            peerRaw.bindMemory(to: UInt8.self).baseAddress,
+                            peerMsg33.count,
+                            pskDst.baseAddress,
+                            prolDst.baseAddress,
+                            prolDst.count
+                        )
+                    }
+                }
+            }
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+        return (pakePSK: Data(pskBuf), prologue: Data(prologueBuf))
+    }
+
+    public func finishResponder() throws -> (pakePSK: Data, prologue: Data) {
+        var pskBuf = [UInt8](repeating: 0, count: ScratchSyncConstants.keyLength)
+        var prologueBuf = [UInt8](repeating: 0, count: ScratchSyncConstants.pakePrologueLength)
+        defer {
+            for idx in pskBuf.indices {
+                pskBuf[idx] = 0
+            }
+        }
+        let status: Int32 = state.withLock { box in
+            guard let handle = box.handle else {
+                return Int32(SCRATCHSYNC_ERR_INVALID_STATE)
+            }
+            return pskBuf.withUnsafeMutableBufferPointer { pskDst in
+                prologueBuf.withUnsafeMutableBufferPointer { prolDst in
+                    scratchpake_finish_responder(
+                        handle,
+                        pskDst.baseAddress,
+                        prolDst.baseAddress,
+                        prolDst.count
+                    )
+                }
+            }
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+        return (pakePSK: Data(pskBuf), prologue: Data(prologueBuf))
+    }
+}
+
 // MARK: - ScratchPairSession (`Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`)
 
 public final class ScratchPairSession: @unchecked Sendable {
@@ -424,6 +590,62 @@ public final class ScratchPairSession: @unchecked Sendable {
                         privRaw.bindMemory(to: UInt8.self).baseAddress,
                         pubRaw.bindMemory(to: UInt8.self).baseAddress,
                         pskRaw.bindMemory(to: UInt8.self).baseAddress
+                    )
+                }
+            }
+        }
+        guard let created else {
+            throw ScratchSyncError.cryptoFailure
+        }
+        self.handle = created
+    }
+
+    public init(
+        pakeInitiatorPrivateKey: Data,
+        pakePSK: Data,
+        prologue: Data
+    ) throws {
+        guard pakeInitiatorPrivateKey.count == ScratchSyncConstants.keyLength,
+              pakePSK.count == ScratchSyncConstants.keyLength,
+              prologue.count == ScratchSyncConstants.pakePrologueLength else {
+            throw ScratchSyncError.invalidLength
+        }
+        let created: OpaquePointer? = pakeInitiatorPrivateKey.withUnsafeBytes { skRaw in
+            pakePSK.withUnsafeBytes { pskRaw in
+                prologue.withUnsafeBytes { prolRaw in
+                    scratchpair_new_pake_initiator(
+                        skRaw.bindMemory(to: UInt8.self).baseAddress,
+                        pskRaw.bindMemory(to: UInt8.self).baseAddress,
+                        prolRaw.bindMemory(to: UInt8.self).baseAddress,
+                        prologue.count
+                    )
+                }
+            }
+        }
+        guard let created else {
+            throw ScratchSyncError.cryptoFailure
+        }
+        self.handle = created
+    }
+
+    public init(
+        pakeResponderPrivateKey: Data,
+        pakePSK: Data,
+        prologue: Data
+    ) throws {
+        guard pakeResponderPrivateKey.count == ScratchSyncConstants.keyLength,
+              pakePSK.count == ScratchSyncConstants.keyLength,
+              prologue.count == ScratchSyncConstants.pakePrologueLength else {
+            throw ScratchSyncError.invalidLength
+        }
+        let created: OpaquePointer? = pakeResponderPrivateKey.withUnsafeBytes { skRaw in
+            pakePSK.withUnsafeBytes { pskRaw in
+                prologue.withUnsafeBytes { prolRaw in
+                    scratchpair_new_pake_responder(
+                        skRaw.bindMemory(to: UInt8.self).baseAddress,
+                        pskRaw.bindMemory(to: UInt8.self).baseAddress,
+                        prolRaw.bindMemory(to: UInt8.self).baseAddress,
+                        prologue.count
                     )
                 }
             }
@@ -566,6 +788,61 @@ public final class ScratchPairSession: @unchecked Sendable {
         )
     }
 
+    public func buildPQEKFrame() throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { throw ScratchSyncError.closedHandle }
+        var outBuf = [UInt8](repeating: 0, count: ScratchSyncConstants.pairPQFrameLength)
+        var outLen: Int = 0
+        let status = outBuf.withUnsafeMutableBufferPointer { dst in
+            scratchpair_build_pq_ek(handle, dst.baseAddress, dst.count, &outLen)
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+        return Data(outBuf.prefix(outLen))
+    }
+
+    public func processPQEKAndBuildCTFrame(_ frame: Data) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { throw ScratchSyncError.closedHandle }
+        var outBuf = [UInt8](repeating: 0, count: ScratchSyncConstants.pairPQFrameLength)
+        var outLen: Int = 0
+        let status: Int32 = frame.withUnsafeBytes { inRaw in
+            outBuf.withUnsafeMutableBufferPointer { dst in
+                scratchpair_process_pq_ek_build_ct(
+                    handle,
+                    inRaw.bindMemory(to: UInt8.self).baseAddress,
+                    frame.count,
+                    dst.baseAddress,
+                    dst.count,
+                    &outLen
+                )
+            }
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+        return Data(outBuf.prefix(outLen))
+    }
+
+    public func processPQCTFrame(_ frame: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { throw ScratchSyncError.closedHandle }
+        let status: Int32 = frame.withUnsafeBytes { inRaw in
+            scratchpair_process_pq_ct(
+                handle,
+                inRaw.bindMemory(to: UInt8.self).baseAddress,
+                frame.count
+            )
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+    }
+
     public func finalizeCredentials() throws -> FinalizedPairCredentials {
         lock.lock()
         defer { lock.unlock() }
@@ -617,6 +894,8 @@ public final class ScratchPairSession: @unchecked Sendable {
 public final class ScratchSyncSession: @unchecked Sendable {
     private let lock = NSLock()
     private var handle: OpaquePointer?
+    private var txScratch: [UInt8] = []
+    private var rxScratch: [UInt8] = []
 
     public init(
         initiatorLocalPrivateKey: Data,
@@ -676,11 +955,23 @@ public final class ScratchSyncSession: @unchecked Sendable {
         close()
     }
 
-    /// Immediately destroy the native Noise transport handle.
+    /// Immediately destroy the native Noise transport handle and scrub scratch buffers.
     public func close() {
         lock.lock()
         let ptr = handle
         handle = nil
+        if !txScratch.isEmpty {
+            txScratch.withUnsafeMutableBytes { buf in
+                _ = buf.initializeMemory(as: UInt8.self, repeating: 0)
+            }
+            txScratch.removeAll(keepingCapacity: false)
+        }
+        if !rxScratch.isEmpty {
+            rxScratch.withUnsafeMutableBytes { buf in
+                _ = buf.initializeMemory(as: UInt8.self, repeating: 0)
+            }
+            rxScratch.removeAll(keepingCapacity: false)
+        }
         lock.unlock()
         if let ptr {
             scratchsync_free(ptr)
@@ -765,6 +1056,61 @@ public final class ScratchSyncSession: @unchecked Sendable {
         }
     }
 
+    public func buildPQKemEKFrame() throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { throw ScratchSyncError.closedHandle }
+        var outBuf = [UInt8](repeating: 0, count: ScratchSyncConstants.syncPQFrameLength)
+        var outLen: Int = 0
+        let status = outBuf.withUnsafeMutableBufferPointer { dst in
+            scratchsync_build_pq_kem_ek(handle, dst.baseAddress, dst.count, &outLen)
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+        return Data(outBuf.prefix(outLen))
+    }
+
+    public func processPQKemEKAndBuildCTFrame(_ frame: Data) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { throw ScratchSyncError.closedHandle }
+        var outBuf = [UInt8](repeating: 0, count: ScratchSyncConstants.syncPQFrameLength)
+        var outLen: Int = 0
+        let status: Int32 = frame.withUnsafeBytes { inRaw in
+            outBuf.withUnsafeMutableBufferPointer { dst in
+                scratchsync_process_pq_kem_ek_build_ct(
+                    handle,
+                    inRaw.bindMemory(to: UInt8.self).baseAddress,
+                    frame.count,
+                    dst.baseAddress,
+                    dst.count,
+                    &outLen
+                )
+            }
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+        return Data(outBuf.prefix(outLen))
+    }
+
+    public func processPQKemCTFrame(_ frame: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { throw ScratchSyncError.closedHandle }
+        let status: Int32 = frame.withUnsafeBytes { inRaw in
+            scratchsync_process_pq_kem_ct(
+                handle,
+                inRaw.bindMemory(to: UInt8.self).baseAddress,
+                frame.count
+            )
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+    }
+
     public func encryptFrame(
         msgType: SyncMsgType,
         flags: UInt16 = 0,
@@ -773,11 +1119,13 @@ public final class ScratchSyncSession: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let handle else { throw ScratchSyncError.closedHandle }
-        let outCap = min(ScratchSyncConstants.maxTransportBytes, payload.count + 64)
-        var outBuf = [UInt8](repeating: 0, count: max(64, outCap))
+        let neededCap = max(64, min(ScratchSyncConstants.maxTransportBytes, payload.count + 64))
+        if txScratch.count < neededCap {
+            txScratch = [UInt8](repeating: 0, count: neededCap)
+        }
         var outLen: Int = 0
         let status: Int32 = payload.withUnsafeBytes { payloadRaw in
-            outBuf.withUnsafeMutableBufferPointer { dst in
+            txScratch.withUnsafeMutableBufferPointer { dst in
                 scratchsync_encrypt_ssy1_frame(
                     handle,
                     msgType.rawValue,
@@ -793,7 +1141,10 @@ public final class ScratchSyncSession: @unchecked Sendable {
         guard status == Int32(SCRATCHSYNC_OK) else {
             throw ScratchSyncError(statusCode: status)
         }
-        return Data(outBuf.prefix(outLen))
+        return txScratch.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress, outLen > 0 else { return Data() }
+            return Data(bytes: base, count: outLen)
+        }
     }
 
     public func decryptFrame(_ ciphertext: Data) throws -> DecryptedSyncFrame {
@@ -803,10 +1154,13 @@ public final class ScratchSyncSession: @unchecked Sendable {
         var msgTypeRaw: UInt8 = 0
         var flags: UInt16 = 0
         var seq: UInt64 = 0
-        var outBuf = [UInt8](repeating: 0, count: max(64, ciphertext.count))
+        let neededCap = max(64, min(ScratchSyncConstants.maxTransportBytes, ciphertext.count))
+        if rxScratch.count < neededCap {
+            rxScratch = [UInt8](repeating: 0, count: neededCap)
+        }
         var payloadLen: Int = 0
         let status: Int32 = ciphertext.withUnsafeBytes { cipherRaw in
-            outBuf.withUnsafeMutableBufferPointer { dst in
+            rxScratch.withUnsafeMutableBufferPointer { dst in
                 scratchsync_decrypt_ssy1_frame(
                     handle,
                     cipherRaw.bindMemory(to: UInt8.self).baseAddress,
@@ -820,17 +1174,29 @@ public final class ScratchSyncSession: @unchecked Sendable {
                 )
             }
         }
+        defer {
+            if payloadLen > 0 && payloadLen <= rxScratch.count {
+                rxScratch.withUnsafeMutableBufferPointer { buf in
+                    guard let base = buf.baseAddress else { return }
+                    base.update(repeating: 0, count: payloadLen)
+                }
+            }
+        }
         guard status == Int32(SCRATCHSYNC_OK) else {
             throw ScratchSyncError(statusCode: status)
         }
         guard let msgType = SyncMsgType(rawValue: msgTypeRaw) else {
             throw ScratchSyncError.wireFormat
         }
+        let payloadData: Data = rxScratch.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress, payloadLen > 0 else { return Data() }
+            return Data(bytes: base, count: payloadLen)
+        }
         return DecryptedSyncFrame(
             msgType: msgType,
             flags: flags,
             seq: seq,
-            payload: Data(outBuf.prefix(payloadLen))
+            payload: payloadData
         )
     }
 
@@ -868,8 +1234,15 @@ public enum ScratchbufSyncBridge: Sendable {
     /// Overwrites every byte of a sensitive `Data` buffer with zero before releasing storage.
     public static func zeroize(_ data: inout Data) {
         guard !data.isEmpty else { return }
-        data.resetBytes(in: 0..<data.count)
+        data.resetBytes(in: data.startIndex..<data.endIndex)
         data.removeAll(keepingCapacity: false)
+    }
+
+    /// CoW-safe in-place zeroization for an optional sensitive `Data` property.
+    public static func zeroizeOptional(_ data: inout Data?) {
+        guard data != nil else { return }
+        zeroize(&data!)
+        data = nil
     }
 
     public static func generateKeypair() throws -> SyncKeypair {
@@ -946,6 +1319,194 @@ public enum ScratchbufSyncBridge: Sendable {
     public static func sha256Hex(_ data: Data) throws -> String {
         let digest = try sha256(data)
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func generatePairingPIN() throws -> String {
+        var pinBuf = [CChar](repeating: 0, count: ScratchSyncConstants.pinBufferLength)
+        defer {
+            for idx in pinBuf.indices {
+                pinBuf[idx] = 0
+            }
+        }
+        let status = pinBuf.withUnsafeMutableBufferPointer { dst in
+            scratchsync_generate_pin(dst.baseAddress, dst.count)
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+        let bytes = pinBuf.prefix(ScratchSyncConstants.pinLength).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    public static func identitySafetyWords(pkA: Data, pkB: Data) throws -> String {
+        guard pkA.count == ScratchSyncConstants.keyLength,
+              pkB.count == ScratchSyncConstants.keyLength else {
+            throw ScratchSyncError.invalidLength
+        }
+        var outBuf = [CChar](repeating: 0, count: 256)
+        let status: Int32 = pkA.withUnsafeBytes { rawA in
+            pkB.withUnsafeBytes { rawB in
+                outBuf.withUnsafeMutableBufferPointer { dst in
+                    scratchsync_identity_safety_words(
+                        rawA.bindMemory(to: UInt8.self).baseAddress,
+                        rawB.bindMemory(to: UInt8.self).baseAddress,
+                        dst.baseAddress,
+                        dst.count
+                    )
+                }
+            }
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+        let bytes = outBuf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    public static func hlcTick(
+        previous: String?,
+        nowUnixMs: UInt64,
+        peerID: String
+    ) throws -> String {
+        var outBuf = [CChar](repeating: 0, count: ScratchSyncConstants.hlcBufferLength)
+        let status: Int32 = withOptionalCString(previous) { prevPtr in
+            peerID.withCString { peerPtr in
+                outBuf.withUnsafeMutableBufferPointer { dst in
+                    scratchsync_hlc_tick(
+                        prevPtr,
+                        nowUnixMs,
+                        peerPtr,
+                        dst.baseAddress,
+                        dst.count
+                    )
+                }
+            }
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+        let bytes = outBuf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    public static func selectSymmetricLCA(
+        localAncestors: [String],
+        remoteAncestors: [String]
+    ) throws -> String? {
+        let encoder = JSONEncoder()
+        let localJSONData = try encoder.encode(Array(localAncestors.prefix(16)))
+        let remoteJSONData = try encoder.encode(Array(remoteAncestors.prefix(16)))
+        let localJSON = String(decoding: localJSONData, as: UTF8.self)
+        let remoteJSON = String(decoding: remoteJSONData, as: UTF8.self)
+
+        var outBuf = [CChar](repeating: 0, count: 65)
+        let status: Int32 = localJSON.withCString { localPtr in
+            remoteJSON.withCString { remotePtr in
+                outBuf.withUnsafeMutableBufferPointer { dst in
+                    scratchsync_select_lca_json(
+                        localPtr,
+                        remotePtr,
+                        dst.baseAddress,
+                        dst.count
+                    )
+                }
+            }
+        }
+        guard status == Int32(SCRATCHSYNC_OK) else {
+            throw ScratchSyncError(statusCode: status)
+        }
+        if outBuf[0] == 0 {
+            return nil
+        }
+        let bytes = outBuf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func withOptionalCString<R>(
+        _ value: String?,
+        _ body: (UnsafePointer<CChar>?) throws -> R
+    ) rethrows -> R {
+        if let value {
+            return try value.withCString { try body($0) }
+        }
+        return try body(nil)
+    }
+
+    public static func mergeTextV2(
+        localPeerID: String,
+        localText: String,
+        localVVJSON: String,
+        localHLC: String?,
+        remotePeerID: String,
+        remoteText: String,
+        remoteVVJSON: String,
+        remoteHLC: String?,
+        baseText: String?
+    ) throws -> ScratchMergeResult {
+        let maxMergeOutputBytes = ScratchSyncConstants.maxBufferBytes * 3 + 131_072
+        let initialCap = min(
+            maxMergeOutputBytes,
+            max(4096, localText.utf8.count + remoteText.utf8.count + localVVJSON.utf8.count + remoteVVJSON.utf8.count + 4096)
+        )
+        var outBuf = [UInt8](repeating: 0, count: initialCap)
+        var outLen: Int = 0
+
+        func invokeMerge(_ buffer: inout [UInt8], _ requiredLen: inout Int) -> Int32 {
+            localPeerID.withCString { localIDPtr in
+                localText.withCString { localTextPtr in
+                    localVVJSON.withCString { localVVPtr in
+                        withOptionalCString(localHLC) { localHLCPtr in
+                            remotePeerID.withCString { remoteIDPtr in
+                                remoteText.withCString { remoteTextPtr in
+                                    remoteVVJSON.withCString { remoteVVPtr in
+                                        withOptionalCString(remoteHLC) { remoteHLCPtr in
+                                            withOptionalCString(baseText) { basePtr in
+                                                buffer.withUnsafeMutableBufferPointer { dst in
+                                                    scratchsync_merge_text_v2(
+                                                        localIDPtr,
+                                                        localTextPtr,
+                                                        localVVPtr,
+                                                        localHLCPtr,
+                                                        remoteIDPtr,
+                                                        remoteTextPtr,
+                                                        remoteVVPtr,
+                                                        remoteHLCPtr,
+                                                        basePtr,
+                                                        dst.baseAddress,
+                                                        dst.count,
+                                                        &requiredLen
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var status = invokeMerge(&outBuf, &outLen)
+        if status == Int32(SCRATCHSYNC_ERR_BUFFER_TOO_SMALL) {
+            guard outLen >= Int(SCRATCHSYNC_MERGE_RESULT_HEADER_LEN),
+                  outLen <= maxMergeOutputBytes else {
+                throw ScratchSyncError.limitExceeded
+            }
+            outBuf = [UInt8](repeating: 0, count: outLen)
+            var retryLen: Int = 0
+            status = invokeMerge(&outBuf, &retryLen)
+            outLen = retryLen
+        }
+        guard status == Int32(SCRATCHSYNC_OK),
+              outLen >= Int(SCRATCHSYNC_MERGE_RESULT_HEADER_LEN),
+              outLen <= outBuf.count else {
+            throw ScratchSyncError(statusCode: status)
+        }
+        return try outBuf.withUnsafeBufferPointer { raw in
+            try decodeMergeResult(UnsafeBufferPointer(rebasing: raw[0..<outLen]))
+        }
     }
 
     public static func isAllowedMDNSIP(_ ip: String) -> Bool {

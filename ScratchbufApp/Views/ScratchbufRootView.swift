@@ -124,6 +124,27 @@ public struct ScratchbufRootView: View {
                     .transition(.opacity)
                 }
 
+                if let pairedBanner = peerSyncManager.recentlyPairedBanner {
+                    PeerSyncRecentlyPairedPill(
+                        banner: pairedBanner,
+                        palette: palette,
+                        onView: {
+                            peerSyncManager.dismissRecentlyPairedBanner()
+                            presentOrQueueSheet(.settings)
+                        },
+                        onUnpair: {
+                            haptics.warning()
+                            peerSyncManager.unpairPeer(peerID: pairedBanner.peerID)
+                            peerSyncManager.dismissRecentlyPairedBanner()
+                            store.showToast("Unpaired \(pairedBanner.peerName)")
+                        },
+                        onDismiss: {
+                            peerSyncManager.dismissRecentlyPairedBanner()
+                        }
+                    )
+                    .transition(.opacity)
+                }
+
                 ToastBannerView(
                     store: store,
                     preferences: preferences,
@@ -945,7 +966,7 @@ private struct TopChromeBar: View {
                             .disabled(!store.hasBufferText)
                         }
 
-                        if !store.headingsForJump.isEmpty {
+                        if store.hasHeadingsForJump {
                             Button {
                                 haptics.subtleTap()
                                 onOpenHeadingJumper()
@@ -1212,15 +1233,15 @@ private struct PeerSyncConflictBannerPill: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
+            Image(systemName: "doc.on.doc.fill")
                 .font(.footnote)
-                .foregroundStyle(palette.ghostFG)
+                .foregroundStyle(palette.accent)
             Text(verbatim: message)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(palette.fgPrimary)
                 .lineLimit(2)
             Button(action: onOpenArchives) {
-                Text("Archives")
+                Text("View Saved Copy")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(palette.accent)
                     .frame(minHeight: 44)
@@ -1235,7 +1256,56 @@ private struct PeerSyncConflictBannerPill: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Dismiss Peer Sync conflict banner")
+            .accessibilityLabel("Dismiss sync notice")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .scratchbufGlassSurface(palette: palette, cornerRadius: 18, interactive: false)
+        .padding(.horizontal, 20)
+    }
+}
+
+private struct PeerSyncRecentlyPairedPill: View {
+    let banner: RecentlyPairedBanner
+    let palette: ScratchbufPalette
+    let onView: @MainActor () -> Void
+    let onUnpair: @MainActor () -> Void
+    let onDismiss: @MainActor () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.footnote)
+                .foregroundStyle(palette.checkboxDone)
+            Text(verbatim: "Paired & synced with \(banner.peerName)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.fgPrimary)
+                .lineLimit(2)
+            Button(action: onView) {
+                Text("View")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(palette.accent)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button(action: onUnpair) {
+                Text("Unpair")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.danger)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(palette.fgSecondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss paired notification")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)

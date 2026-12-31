@@ -1542,4 +1542,167 @@ struct ScratchbufStoreTests {
         #expect(store.requestedCursorLocation == 0)
         #expect(store.liveCursorUTF16 == 0)
     }
+
+    // MARK: - Audit 2 Regressions (hasHeadingsForJump, Peer Sync <-> iCloud/Widget Sync, Deferred IME Merge)
+
+    @Test("hasHeadingsForJump tracks heading presence across format modes without spurious false flips")
+    func hasHeadingsForJumpTracksPresenceAcrossModes() async {
+        let (store, prefs, dir, _, _) = makeIsolatedStore()
+        defer {
+            ScratchbufIPCStore.testOverrideContainerURL = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        prefs.formatMode = .markdown
+        store.updateBufferText("Plain text only", preferences: prefs)
+        #expect(store.hasHeadingsForJump == false)
+
+        store.updateBufferText("# Title\nBody line", preferences: prefs)
+        #expect(store.hasHeadingsForJump == true)
+
+        // Inserting newlines above the heading preserves hasHeadingsForJump == true
+        store.updateBufferText("\n\n# Title\nBody line", preferences: prefs)
+        #expect(store.hasHeadingsForJump == true)
+
+        // Switching formatMode to .none disables headings for jump
+        prefs.formatMode = .none
+        store.reanalyze(preferences: prefs)
+        #expect(store.hasHeadingsForJump == false)
+
+        // Org mode headings
+        prefs.formatMode = .orgMode
+        store.updateBufferText("* Org Heading\nContent", preferences: prefs)
+        #expect(store.hasHeadingsForJump == true)
+
+        await store.waitForPendingLocalWrites()
+    }
+
+    @Test("applyPeerSyncedBufferText pushes to linked file without echoing onLocalBufferEdit, and linked-file pull notifies onLocalBufferEdit")
+    func peerSyncAndLinkedFileBidirectionalPropagationWithoutEcho() async throws {
+        let (store, prefs, dir, _, _) = makeIsolatedStore()
+        defer {
+            store.stopLinkedFilePresenter()
+            ScratchbufIPCStore.testOverrideContainerURL = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let syncFile = dir.appendingPathComponent("linked-peer-sync.md")
+        try Data("Initial baseline".utf8).write(to: syncFile)
+
+        store.updateBufferText("Initial baseline", preferences: prefs)
+        try await store.completeLinkSyncFileAsync(
+            url: syncFile,
+            remoteText: "Initial baseline",
+            choice: .keepLocalAndPush,
+            preferences: prefs
+        )
+        #expect(store.syncState.status == .active)
+
+        let notifiedEdits = OSAllocatedUnfairLock<[String]>(initialState: [])
+        store.onLocalBufferEdit = { text in
+            notifiedEdits.withLock { $0.append(text) }
+        }
+
+        // 1. Peer Sync update MUST NOT echo back to onLocalBufferEdit,
+        //    and MUST push to the linked file while updating lastSyncedSHA256.
+        store.applyPeerSyncedBufferText("Updated via Peer Sync", preferences: prefs)
+        #expect(store.bufferText == "Updated via Peer Sync")
+        #expect(notifiedEdits.withLock { $0.isEmpty })
+
+        let expectedPeerSHA = ScratchbufCodec.sha256Hex("Updated via Peer Sync")
+        for _ in 0..<80 {
+            if store.syncState.lastSyncedSHA256 == expectedPeerSHA {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(store.syncState.lastSyncedSHA256 == expectedPeerSHA)
+        #expect((try String(contentsOf: syncFile, encoding: .utf8)) == "Updated via Peer Sync")
+
+        // 2. External linked-file (iCloud/Files) pull MUST notify onLocalBufferEdit so Peer Sync bumps localVV.
+        try Data("Updated from iCloud Mac".utf8).write(to: syncFile)
+        store.syncWithLinkedFile(preferences: prefs)
+        for _ in 0..<80 {
+            if store.bufferText == "Updated from iCloud Mac" {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(store.bufferText == "Updated from iCloud Mac")
+        #expect(notifiedEdits.withLock { $0 } == ["Updated from iCloud Mac"])
+
+        await store.waitForPendingLocalWrites()
+        await store.unlinkSyncFileAsync(preferences: prefs)
+    }
+
+    @Test("applyDrainedCheckboxToggles fires onLocalBufferEdit so widget toggles propagate to Peer Sync")
+    func drainedWidgetCheckboxToggleNotifiesPeerSync() async {
+        let (store, prefs, dir, _, _) = makeIsolatedStore()
+        defer {
+            ScratchbufIPCStore.testOverrideContainerURL = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        prefs.formatMode = .markdown
+        let initial = "# Today\n- [ ] Buy coffee"
+        store.updateBufferText(initial, preferences: prefs)
+        await store.waitForPendingLocalWrites()
+
+        let notifiedEdits = OSAllocatedUnfairLock<[String]>(initialState: [])
+        store.onLocalBufferEdit = { text in
+            notifiedEdits.withLock { $0.append(text) }
+        }
+
+        let toggle = PendingCheckboxToggle(
+            lineIndex: 1,
+            lineHash: ScratchbufCodec.checkboxLineHash(for: "- [ ] Buy coffee"),
+            targetChecked: true
+        )
+        #expect(ScratchbufIPCStore.enqueueCheckboxToggle(toggle) == true)
+
+        let drained = store.drainPendingCheckboxToggles(preferences: prefs)
+        #expect(drained == 1)
+        #expect(store.bufferText == "# Today\n- [x] Buy coffee")
+        #expect(notifiedEdits.withLock { $0 } == ["# Today\n- [x] Buy coffee"])
+
+        await store.waitForPendingLocalWrites()
+    }
+
+    #if canImport(UIKit)
+    @Test("mergeDeferredUserDelta preserves concurrent Peer Sync edits when IME/dictation commits")
+    func mergeDeferredUserDeltaPreservesConcurrentExternalEdits() {
+        // 1. Peer Sync prepended a header while user was dictating at the end
+        let base = "Line 1\nLine 2"
+        let current = "Peer Header\nLine 1\nLine 2"
+        let appended = ScratchEditorView.Coordinator.mergeDeferredUserDelta(
+            rawRange: NSRange(location: (base as NSString).length, length: 0),
+            replacement: "\n你好",
+            into: current,
+            fromBase: base
+        )
+        #expect(appended.mergedText == "Peer Header\nLine 1\nLine 2\n你好")
+        #expect(appended.targetCaret == (appended.mergedText as NSString).length)
+
+        // 2. Peer Sync modified a later line while user committed an earlier line
+        let currentAfter = "Line 1\nLine 2 (peer)"
+        let earlier = ScratchEditorView.Coordinator.mergeDeferredUserDelta(
+            rawRange: NSRange(location: 6, length: 0),
+            replacement: " local",
+            into: currentAfter,
+            fromBase: base
+        )
+        #expect(earlier.mergedText == "Line 1 local\nLine 2 (peer)")
+        #expect(earlier.targetCaret == 12)
+
+        // 3. Overlapping edits preserve both peer text and user's committed IME text
+        let overlap = ScratchEditorView.Coordinator.mergeDeferredUserDelta(
+            rawRange: NSRange(location: 0, length: 3),
+            replacement: "def",
+            into: "xyz",
+            fromBase: "abc"
+        )
+        #expect(overlap.mergedText == "xyzdef")
+        #expect(overlap.targetCaret == 6)
+    }
+    #endif
 }

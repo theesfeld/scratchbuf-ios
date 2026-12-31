@@ -3,6 +3,21 @@
 All notable changes to `scratchbuf-ios` are documented here.  
 Format: [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) · [SemVer 2.0.0](https://semver.org/).
 
+## [2.2.0] - 2026-12-31
+
+### Added
+- **Hybrid Post-Quantum Encryption (`X25519 + FIPS 203 ML-KEM-1024`, CNSA 2.0 / NIST Category 5):**
+  - Integrated pure-Rust `#![forbid(unsafe_code)]` RustCrypto `ml-kem 0.3.8` (`ML-KEM-1024`) with `BLAKE2b-512` hybrid combiners across BOTH pairing (`PAIR_PQ_EK` / `PAIR_PQ_CT` bound into `session_psk` and constant-time `PAIR_CONFIRM`) and every `IKpsk2` sync session (`PQ_KEM_EK` / `PQ_KEM_CT` at `seq = 0` ratcheting Noise transport keys via `TransportState::rekey_manually` with strict anti-downgrade gates).
+- **Zero-QR Seamless Nearby Pairing (RFC 9382 `SPAKE2` 6-Digit PIN + Bonjour Auto-Discovery):**
+  - Added pure-Rust `#![forbid(unsafe_code)]` RFC 9382 `edwards25519` SPAKE2 with bias-free CSPRNG 6-digit PINs, strict 3-strike lockout, and single-use consumption strictly after `XXpsk3` msg 3.
+  - Redesigned `PeerSyncView` around live Bonjour **`Nearby`** discovery (`bliss · Ready to pair [Pair]`), auto-submitting 6-digit PIN sheet, in-place progress transitions (`Connecting → Securing (ML-KEM-1024) → Syncing → ✓ Paired & synced`), One-Scan zero-tap Camera QR fallback (tucked under **Remote or Manual Pairing…**), deterministic 6-word **Safety Words** in Peer Details, and collapsed **Advanced** settings.
+- **SMR-2 Multi-Device Deterministic Merge Engine (`Core/scratchbuf-sync`):**
+  - Added canonical Hybrid Logical Clock (`HLC`) recency priority, strictly symmetric LCA selection, EOF missing-newline normalization, fence-aware paragraph clump-record merging (lossless concurrent EOF/BOF appends and clean first-pair dual-content union with zero scary conflicts), blank-vs-nonblank fast-forward protection, hunk-partial same-line conflict resolution preserving all disjoint edits, and 2-step mid-sync CAS reconciliation.
+
+### Fixed
+- **Sync & Wire Interop:** Fixed iOS responder mutating buffer/VV before sending `SYNC_BUFFER`, Bonjour `extractHostString` `%en0`/`%awdl0` rejection (`inet_ntop` from `addr.rawValue`), silent overwrite on first sync when `localVV == {}`, `SYNC_BUFFER` 2 MiB JSON cap parity with Linux, `sendAttachments` stream desync, CoW-safe secret zeroization, `TCPFramedChannel` timeouts/cancellation/tracking, `L2CAPStreamFramedChannel` `StreamDelegate` pump rescheduling, BLE multi-peer & reconnect leaks, post-`HELLO` `activeSyncSessions` anti-replay preemption, and mDNS `name=` control-character sanitization.
+- **Lifecycle, Camera & Editor:** Stopped transient `.inactive` permission alerts from killing active pairing when Biometric Lock is off; fixed `LocalPairingQRSheet` 120s expiry spinner; added `AVCaptureDevice.RotationCoordinator` and invalid-QR throttling to `QRScannerSheet`; split `pushLinkedFile` vs `notifyPeerSync` so iCloud pulls, widget toggles, and Peer Sync stay bidirectionally consistent without echo loops; fixed IME/dictation commit clobbering external sync updates; eliminated per-keystroke `@MainActor` disk writes and `base_store` thrashing.
+
 ## [2.1.0] - 2026-12-30
 
 ### Added

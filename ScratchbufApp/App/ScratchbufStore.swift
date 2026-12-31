@@ -184,7 +184,7 @@ public final class ScratchbufStore {
     public private(set) var hasFoldedHeadings: Bool = false
     public private(set) var isAnyHeadingExpanded: Bool = false
     public private(set) var bufferStatsSummary: String = "0 lines · 0 words"
-    public private(set) var headingsForJump: [ScratchbufOrgHeadingDTO] = []
+    public private(set) var hasHeadingsForJump: Bool = false
     public private(set) var completedTaskCount: Int = 0
 
     /// Compatibility alias for `hasFoldableHeadings`.
@@ -1079,16 +1079,9 @@ public final class ScratchbufStore {
             bufferStatsSummary = newSummary
         }
 
-        let newHeadings = (preferences.formatMode != .none) ? analysis.headings : []
-        let headingsChanged = headingsForJump.count != newHeadings.count
-            || zip(headingsForJump, newHeadings).contains { lhs, rhs in
-                lhs.line != rhs.line
-                    || lhs.level != rhs.level
-                    || lhs.kind != rhs.kind
-                    || lhs.headingFingerprint != rhs.headingFingerprint
-            }
-        if headingsChanged {
-            headingsForJump = newHeadings
+        let newHasHeadings = (preferences.formatMode != .none) && !analysis.headings.isEmpty
+        if hasHeadingsForJump != newHasHeadings {
+            hasHeadingsForJump = newHasHeadings
         }
 
         let newCompletedCount = preferences.arrangeAndSweepTasksEnabled
@@ -1177,7 +1170,8 @@ public final class ScratchbufStore {
             clearFolds: true,
             preferences: preferences,
             reloadWidgets: true,
-            pushRemote: true
+            pushLinkedFile: true,
+            notifyPeerSync: true
         )
         ScratchbufSpotlightIndex.clearIndex()
         showToast("Buffer cleared & archived", canUndo: true)
@@ -1197,7 +1191,8 @@ public final class ScratchbufStore {
             clearFolds: false,
             preferences: preferences,
             reloadWidgets: true,
-            pushRemote: true
+            pushLinkedFile: true,
+            notifyPeerSync: true
         )
         showToast("Restored scratch buffer")
     }
@@ -1234,7 +1229,8 @@ public final class ScratchbufStore {
             clearFolds: false,
             preferences: preferences,
             reloadWidgets: true,
-            pushRemote: true
+            pushLinkedFile: true,
+            notifyPeerSync: true
         )
         showToast("Archived section", canUndo: true)
     }
@@ -1258,7 +1254,8 @@ public final class ScratchbufStore {
             clearFolds: false,
             preferences: preferences,
             reloadWidgets: true,
-            pushRemote: true
+            pushLinkedFile: true,
+            notifyPeerSync: true
         )
         showToast(
             "Cleared \(result.removedCount) completed task\(result.removedCount == 1 ? "" : "s")",
@@ -1287,7 +1284,8 @@ public final class ScratchbufStore {
             clearFolds: false,
             preferences: preferences,
             reloadWidgets: true,
-            pushRemote: true
+            pushLinkedFile: true,
+            notifyPeerSync: true
         )
         showToast("Reordered lines", canUndo: true)
     }
@@ -1314,7 +1312,8 @@ public final class ScratchbufStore {
             clearFolds: true,
             preferences: preferences,
             reloadWidgets: true,
-            pushRemote: true
+            pushLinkedFile: true,
+            notifyPeerSync: true
         )
         showToast("Restored snapshot")
     }
@@ -1644,6 +1643,7 @@ public final class ScratchbufStore {
             bufferRevision += 1
             lastBufferModifiedAt = ScratchbufCodec.rfc3339UTC()
             reanalyze(preferences: preferences)
+            onLocalBufferEdit?(finalText)
             // Persist locally BEFORE removing drained IPC toggles off `@MainActor` (zero crash-loss window).
             enqueueBackgroundLocalPersist(
                 preferences: preferences,
@@ -3079,7 +3079,8 @@ public final class ScratchbufStore {
             modifiedAt: now,
             preferences: preferences,
             reloadWidgets: true,
-            pushRemote: false
+            pushLinkedFile: false,
+            notifyPeerSync: true
         )
         updateLinkedFilePresenter(preferences: preferences)
 
@@ -3137,6 +3138,10 @@ public final class ScratchbufStore {
     }
 
     private func drainSerialSyncLoop() async {
+        #if canImport(UIKit)
+        let bgToken = BackgroundTaskToken(name: "scratchbuf.linkedFileSync")
+        defer { bgToken.end() }
+        #endif
         while syncNeedsPullOrSync || syncNeedsFollowUpPush {
             guard let preferences = syncLoopPreferences,
                   preferences.icloudSyncEnabled,
@@ -3234,7 +3239,8 @@ public final class ScratchbufStore {
                     modifiedAt: outcome.read.modifiedAt.map { ScratchbufCodec.rfc3339UTC($0) } ?? now,
                     preferences: preferences,
                     reloadWidgets: true,
-                    pushRemote: false
+                    pushLinkedFile: false,
+                    notifyPeerSync: true
                 )
                 commitSyncSuccess(
                     syncedSHA: remoteSHA,
@@ -3361,7 +3367,8 @@ public final class ScratchbufStore {
                 modifiedAt: remoteModifiedAt.map { ScratchbufCodec.rfc3339UTC($0) } ?? now,
                 preferences: preferences,
                 reloadWidgets: true,
-                pushRemote: false
+                pushLinkedFile: false,
+                notifyPeerSync: true
             )
             commitSyncSuccess(
                 syncedSHA: remoteSHA,
@@ -3732,7 +3739,8 @@ public final class ScratchbufStore {
             clearFolds: false,
             preferences: preferences,
             reloadWidgets: true,
-            pushRemote: false
+            pushLinkedFile: true,
+            notifyPeerSync: false
         )
     }
 
@@ -3743,7 +3751,8 @@ public final class ScratchbufStore {
         modifiedAt: String? = nil,
         preferences: ScratchbufPreferences,
         reloadWidgets: Bool,
-        pushRemote: Bool
+        pushLinkedFile: Bool,
+        notifyPeerSync: Bool
     ) {
         if clearFolds {
             clearFoldedHeadings()
@@ -3762,10 +3771,10 @@ public final class ScratchbufStore {
         enqueueBackgroundLocalPersist(
             preferences: preferences,
             reloadWidgets: reloadWidgets,
-            pushRemote: pushRemote,
+            pushRemote: pushLinkedFile,
             immediateSpotlight: false
         )
-        if pushRemote {
+        if notifyPeerSync {
             onLocalBufferEdit?(newText)
         }
     }

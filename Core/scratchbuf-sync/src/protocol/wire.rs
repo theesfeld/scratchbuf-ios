@@ -66,6 +66,15 @@ pub const REKEY_FRAME_THRESHOLD: u64 = 4_096;
 /// Hard maximum total bytes transferred in one Noise session before mandatory reconnect (64 MiB).
 pub const MAX_SESSION_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Exact FIPS 203 ML-KEM-1024 encapsulation key byte length.
+pub const MLKEM1024_EK_LEN: usize = 1_568;
+
+/// Exact FIPS 203 ML-KEM-1024 ciphertext byte length.
+pub const MLKEM1024_CT_LEN: usize = 1_568;
+
+/// Exact byte length of `PQ_KEM_EK` / `PQ_KEM_CT` payloads (`1568B + 32B k_bind`).
+pub const PQ_KEM_MSG_LEN: usize = 1_600;
+
 /// Maximum length of an IPv6 scope zone identifier (`%en0`, `%wlan0`).
 const MAX_IPV6_ZONE_LEN: usize = 32;
 
@@ -77,7 +86,11 @@ pub enum MsgType {
     PairNonce = 0x01,
     /// Post-SAS mutual pairing confirmation tag.
     PairConfirm = 0x02,
-    /// Mandatory first transport message on a sync session (authenticates initiator).
+    /// Pairing ephemeral ML-KEM-1024 encapsulation key (`1568` bytes).
+    PairPqEk = 0x05,
+    /// Pairing ephemeral ML-KEM-1024 ciphertext (`1568` bytes).
+    PairPqCt = 0x06,
+    /// Mandatory first post-PQ transport message on a sync session (authenticates initiator).
     Hello = 0x10,
     /// Sync state offer carrying version vector and recent ancestor hashes.
     SyncOffer = 0x11,
@@ -93,6 +106,10 @@ pub enum MsgType {
     AttachDone = 0x16,
     /// Acknowledgement of applied sync state.
     SyncAck = 0x17,
+    /// Per-session PQ-PFS ML-KEM-1024 encapsulation key + initiator binding nonce (`1600` bytes).
+    PqKemEk = 0x18,
+    /// Per-session PQ-PFS ML-KEM-1024 ciphertext + responder binding nonce (`1600` bytes).
+    PqKemCt = 0x19,
     /// Synchronized Noise cipher rekey boundary marker.
     Rekey = 0x20,
     /// Clean session teardown.
@@ -105,6 +122,8 @@ impl MsgType {
         match raw {
             0x01 => Ok(Self::PairNonce),
             0x02 => Ok(Self::PairConfirm),
+            0x05 => Ok(Self::PairPqEk),
+            0x06 => Ok(Self::PairPqCt),
             0x10 => Ok(Self::Hello),
             0x11 => Ok(Self::SyncOffer),
             0x12 => Ok(Self::SyncRequest),
@@ -113,6 +132,8 @@ impl MsgType {
             0x15 => Ok(Self::AttachChunk),
             0x16 => Ok(Self::AttachDone),
             0x17 => Ok(Self::SyncAck),
+            0x18 => Ok(Self::PqKemEk),
+            0x19 => Ok(Self::PqKemCt),
             0x20 => Ok(Self::Rekey),
             0x21 => Ok(Self::Bye),
             _ => Err(SyncError::WireFormat),
